@@ -13,10 +13,10 @@ from pathlib import Path
 
 if __package__:
     from . import bench_report
-    from .bench_compare import SPEED_CASES
+    from .bench_compare import SPEED_CASES, unique_json_keys
 else:
     import bench_report
-    from bench_compare import SPEED_CASES
+    from bench_compare import SPEED_CASES, unique_json_keys
 
 ROOT = Path(__file__).resolve().parents[1]
 CLOCKS = ("endpoint_ms", "feedback_ms", "pointer_ms", "action_ms", "answer_ms", "done_ms")
@@ -34,15 +34,6 @@ SPEECH = {
 }
 
 
-def unique(items):
-    obj = {}
-    for key, val in items:
-        if key in obj:
-            raise ValueError("duplicate JSON key")
-        obj[key] = val
-    return obj
-
-
 def finite(raw):
     v = float(raw)
     if not math.isfinite(v):
@@ -52,7 +43,7 @@ def finite(raw):
 
 def read(path):
     return json.loads(
-        path.read_text(encoding="utf-8"), object_pairs_hook=unique, parse_constant=finite, parse_float=finite
+        path.read_text(encoding="utf-8"), object_pairs_hook=unique_json_keys, parse_constant=finite, parse_float=finite
     )
 
 

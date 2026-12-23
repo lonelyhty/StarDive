@@ -29,6 +29,19 @@ class Sample:
     withheld: str | None = None
 
 
+def unique_json_keys(items):
+    obj = {}
+    for key, val in items:
+        if key in obj:
+            raise ValueError("duplicate JSON key")
+        obj[key] = val
+    return obj
+
+
+def read_report(path):
+    return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_json_keys)
+
+
 def percentile(values, q):
     """Inclusive linear interpolation, including for native reports."""
     if not values:
@@ -303,8 +316,8 @@ def main(argv=None):
     p.add_argument("--json", action="store_true")
     args = p.parse_args(argv)
     try:
-        a = normalize(json.loads(args.a.read_text(encoding="utf-8")), args.left, args.metric)
-        b = normalize(json.loads(args.b.read_text(encoding="utf-8")), args.right, args.metric)
+        a = normalize(read_report(args.a), args.left, args.metric)
+        b = normalize(read_report(args.b), args.right, args.metric)
         data = compare(a, b, args.seed)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError) as exc:
         p.error(str(exc) if type(exc) is ValueError else "invalid report or selector")
