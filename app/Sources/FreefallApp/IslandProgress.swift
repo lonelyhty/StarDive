@@ -36,7 +36,7 @@ extension IslandSession {
         case .hidden, .invitation, .ready: return .idle
         case .approval: return .waiting
         case .problem: return .error
-        case .typing: return state.live ? microphoneSignal : .idle
+        case .typing: return (state.live || (state.listeningPaused && state.automaticIslandVoice)) ? microphoneSignal : .idle
         default: break
         }
         if state.waitingForDecision { return .waiting }
@@ -60,6 +60,7 @@ extension IslandSession {
     }
 
     private var microphoneSignal: IslandSignal {
+        if !state.live && state.listeningPaused && state.automaticIslandVoice { return .idle }
         if state.menuBarMicWarning != nil { return .error }
         if state.awaitingLiveStart || (state.live && !state.liveReady) { return .waking }
         return state.micBars == nil ? .waiting : .listening

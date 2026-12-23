@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import SwiftUI
 @testable import FreefallClient
 @testable import FreefallCore
 import Testing
@@ -1751,6 +1753,93 @@ func hostedVoiceConsentStopReconnectAndFreeze() {
     island.toggleLive()
     #expect(state.live && mic.starts == 2)
     island.toggleLive()
+}
+
+@MainActor @Test
+func hostedVoicePauseListeningGuidanceAndIslandLayout() {
+    _ = NSApplication.shared
+    let mic = FakeMic()
+    let island = doubaoIsland(mic)
+    let state = island.state
+    let client = state.session!
+    state.provider = RaixisAccount.providerName
+    state.model = RaixisAccount.defaultModel
+    state.raixisStatus = .signedIn(.init(email: "", displayName: "", credits: 2))
+    state.consent.accept(state.recipients(includeLive: true))
+    let profile = RaixisAccount.Profile.parse(Data(#"{"ok":true,"authenticated":true,"realtime_available":true,"credits":2}"#.utf8))!
+    state.raixisStatus = .signedIn(profile)
+    #expect(state.hostedVoice)
+    #expect(state.seedRealtimeNote.contains(tr("暂停聆听", "pause listening")))
+    #expect(!state.seedRealtimeNote.contains("冻结"))
+    #expect(state.seedRealtimeNote.contains(tr("不说话", "silent")))
+    #expect(state.seedRealtimeNote.localizedCaseInsensitiveContains("token"))
+    state.showDisclosure = {}
+    client.events.connected(SessionCreated(session: "local", provider: state.providerSpec,
+                                           decider: "local", stt: "off", voice_local: false))
+    island.send(.invoke)
+    #expect(state.needsDisclosure && state.disclosureText.contains(state.seedRealtimeNote))
+
+    state.consent.accept(state.shownRecipients)
+    state.needsDisclosure = false
+    island.send(.invoke)
+    defer { if state.live { island.toggleLive() } }
+    client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
+        "on": true, "provider": .string(LiveProviders.raixisRealtime)]))
+    island.refresh()
+    #expect(island.phase == .listening && state.live && state.hostedVoice)
+    // Idle live listening hides the task-stop control so pause listening is the rightmost action.
+    #expect(!AgentIsland.showsTaskStop(phase: island.phase, state: state))
+    let listeningSize = island.size
+    #expect(listeningSize.width >= 412)
+    let listeningView = NSHostingView(rootView: AgentIsland(session: island))
+    #expect(listeningView.fittingSize == listeningSize)
+
+    // While a task is actually running, the compact task-stop icon appears alongside pause listening.
+    client.handle(Envelope(type: EventType.taskUpdated, ts: 2, data: [
+        "task_id": 99, "state": "active", "title": "打开备忘录", "origin": "user"]))
+    island.refresh()
+    #expect(island.phase == .processing || island.phase == .working)
+    #expect(AgentIsland.showsTaskStop(phase: island.phase, state: state))
+    let workingView = NSHostingView(rootView: AgentIsland(session: island))
+    #expect(workingView.fittingSize == island.size)
+    client.handle(Envelope(type: EventType.taskUpdated, ts: 3, data: [
+        "task_id": 99, "state": "done", "title": "打开备忘录", "origin": "user"]))
+
+    // Reply while still listening keeps task-stop hidden.
+    state.showAnswer("已完成")
+    island.refresh()
+    #expect(island.phase == .reply && state.live)
+    #expect(!AgentIsland.showsTaskStop(phase: island.phase, state: state))
+    let replyView = NSHostingView(rootView: AgentIsland(session: island))
+    #expect(replyView.fittingSize == island.size)
+    state.answer = nil
+
+    // Clicking keyboard toggles in-place typing with identical 412x58 geometry and right controls intact.
+    island.toggleEditing()
+    #expect(island.phase == .typing && state.live && island.size == listeningSize)
+    #expect(!AgentIsland.showsTaskStop(phase: island.phase, state: state))
+    let liveTypingView = NSHostingView(rootView: AgentIsland(session: island))
+    #expect(liveTypingView.fittingSize == island.size)
+    // Clicking keyboard again returns smoothly to live listening.
+    island.toggleEditing()
+    #expect(island.phase == .listening && state.live && island.size == listeningSize)
+
+    // Pausing stays in-place on .listening (zero view/phase switch, no mode chip, no extra close button).
+    island.toggleLive()
+    island.refresh()
+    #expect(state.listeningPaused && !state.live && island.phase == .listening)
+    #expect(!AgentIsland.showsTaskStop(phase: island.phase, state: state))
+    #expect(island.size == listeningSize)
+    let pausedView = NSHostingView(rootView: AgentIsland(session: island))
+    #expect(pausedView.fittingSize == island.size)
+
+    // In-place typing while paused also keeps identical geometry and toggles right back to paused listening.
+    island.toggleEditing()
+    #expect(island.phase == .typing && state.listeningPaused && !state.live && island.size == listeningSize)
+    let pausedTypingView = NSHostingView(rootView: AgentIsland(session: island))
+    #expect(pausedTypingView.fittingSize == island.size)
+    island.toggleEditing()
+    #expect(island.phase == .listening && state.listeningPaused && !state.live && island.size == listeningSize)
 }
 
 private final class FakeSpeechForSkydive: SpeechEngine {
