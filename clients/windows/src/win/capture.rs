@@ -307,10 +307,10 @@ impl Stream {
             d3d.read(&texture, content)
         })();
         let _ = f.Close();
-        if content.Width != self.size.Width || content.Height != self.size.Height {
-            if self.pool.Recreate(&d3d.winrt, FORMAT, 2, content).is_ok() {
-                self.size = content;
-            }
+        if (content.Width != self.size.Width || content.Height != self.size.Height)
+            && self.pool.Recreate(&d3d.winrt, FORMAT, 2, content).is_ok()
+        {
+            self.size = content;
         }
         if let Ok(img) = read {
             let changed = self.last.as_ref() != Some(&img);

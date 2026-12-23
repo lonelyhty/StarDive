@@ -1211,7 +1211,7 @@ mod placement_tests {
             WindowPlacement::Hidden
         );
         assert_eq!(
-            classify_placement(&[other.clone()], target, 1, &start),
+            classify_placement(std::slice::from_ref(&other), target, 1, &start),
             WindowPlacement::Hidden
         );
         // Not running / PID reused
@@ -1220,7 +1220,7 @@ mod placement_tests {
             start_time: 999,
         };
         assert_eq!(
-            classify_placement(&[mine.clone()], reused, 2, &start),
+            classify_placement(std::slice::from_ref(&mine), reused, 2, &start),
             WindowPlacement::NotRunning
         );
         // Store app CoreWindow foreground matches too

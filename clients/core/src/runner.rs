@@ -549,7 +549,7 @@ impl PaintChecks {
     }
 
     fn due(&mut self, now: Duration) -> bool {
-        if !self.next.is_some_and(|at| now >= at) {
+        if self.next.is_none_or(|at| now < at) {
             return false;
         }
         self.next = self.follow_up.then_some(now + Duration::from_millis(280));
