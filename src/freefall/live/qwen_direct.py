@@ -1767,7 +1767,7 @@ class QwenDirectLiveAgent:
             resolved = selection() if callable(selection) else selection
             if resolved is None:
                 await self._emit_reply("共享画面已变，位置没有送出。请在同一画面重新指一次。", text_input=True)
-                if not self._closed:
+                if not self._closed and not self.s.stopping:
                     await self.s.label("Listening")
                 self._busy = False
                 return
@@ -2452,7 +2452,9 @@ class QwenDirectLiveAgent:
             try:
                 # Listening invalidates pending client input. A slow model
                 # disconnect must not let a cancelled click reach the desktop.
-                if not self._closed:
+                # Skip it while Session.stop() is already ending this turn so
+                # clients observe Paused directly instead of Listening -> Paused.
+                if not self._closed and not self.s.stopping:
                     await self.s.label("Listening")
                 if self._cancel_event.is_set() and self._streaming_ink_active:
                     await self.s.emit("ink.draw", shape="clear", params={})
