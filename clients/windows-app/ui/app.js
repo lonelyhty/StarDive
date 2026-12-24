@@ -1131,16 +1131,22 @@ function island(){
     const gen=++generation, id=crypto.randomUUID(), sources=new Set();
     startLog("session_start");
     const current=()=>gen===generation;
+    const call={close,gateway};
+    let submitted=false;
     let reply="";
     let ctx, mic, signal, processor, connected=false, unlisten, cursor=0, queued=0, tail=Promise.resolve();
     const flush=()=>{for(const s of sources){s.onended=null;s.stop();s.disconnect();}sources.clear();cursor=0;};
-    function close(){
-      stopSpeech();reply="";
-      connected=false;unlisten?.();unlisten=null;flush();
-      if(processor){processor.onaudioprocess=null;processor.disconnect();}
+    function close(finished=false){
+      // Permission and listener registration can resolve after Stop, even during a new call.
+      connected=false;unlisten?.();unlisten=null;
+      mic?.getTracks().forEach(t=>t.stop());mic=null;
+      if(live!==call)return;
+      stopSpeech();reply="";flush();
+      if(processor){processor.onaudioprocess=null;processor.disconnect();processor=null;}
       signal?.close();signal=null;voiceSignal("idle");
-      mic?.getTracks().forEach(t=>t.stop());
       if(ctx&&ctx.state!=="closed")ctx.close();
+      // Only a request already sent to the native bridge must wait for it to finish.
+      if(!submitted||finished){live=null;state(false);}
     }
     function receive({payload:m}){
       if(!current()||m.stream!==id)return;
@@ -1227,7 +1233,7 @@ function island(){
         cursor=Math.max(cursor,ctx.currentTime+.025);s.start(cursor);cursor+=buffer.duration;
       }
     }
-    live={close,gateway};state(true);panel("clear");stopSpeech();
+    live=call;state(true);panel("clear");stopSpeech();
     voiceSignal("loading");say("正在加载语音",destination(p));
     try{
       ctx=new AudioContext({sampleRate:24000});await ctx.resume();
@@ -1257,6 +1263,7 @@ function island(){
       processor.connect(ctx.destination);
       unlisten=await listen("live",receive);
       if(!current())return;
+      submitted=true;
       const end=await request("live",{...p,stream:id,journalId});
       if(current())say("通话已结束",end?.limit?end.text:"已停止语音和画面共享");
     }catch(e){
@@ -1266,7 +1273,10 @@ function island(){
         else say(gateway?"连续语音中断":"实时音视频中断",String(e),"failure_visible");
       }
     }
-    finally{close();live=null;state(false);localStorage.setItem("raixisBalanceRefresh",String(Date.now()));}
+    finally{
+      close(true);
+      if(submitted)localStorage.setItem("raixisBalanceRefresh",String(Date.now()));
+    }
   }
   addEventListener("pagehide",()=>{
     if(recording){generation++;recording.cancel();}
