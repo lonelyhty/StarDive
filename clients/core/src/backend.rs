@@ -49,6 +49,10 @@ pub trait Capture {
     fn display_bounds(&self, display: u32) -> Option<[f64; 4]>;
     /// Top-level windows with their owning process (for Private mode).
     fn windows(&self) -> Vec<WindowInfo>;
+    /// Windows for capture planning and rechecking in a bound input session.
+    fn bound_capture_windows(&self) -> Vec<WindowInfo> {
+        self.windows()
+    }
     /// Capture what `plan` allows: its region, masked to `plan.keep` when set.
     /// Windows: Windows.Graphics.Capture (per window in Private mode).
     /// Linux: X11 per-window capture, or the ScreenCast portal on Wayland.
@@ -60,11 +64,10 @@ pub trait Capture {
     fn has_pending_frame(&mut self) -> bool {
         false
     }
-    /// Conservative capture instant of the pixels returned by the most recent
-    /// single-window `grab`. Defaults to `Unsupported` for backends that do not
-    /// track per-frame capture times.
-    fn last_single_window_captured_at(&self) -> FrameCaptureTime {
-        FrameCaptureTime::Unsupported
+    /// Request a conservative capture time with this single-window frame.
+    fn grab_with_time(&mut self, display: u32, plan: &CapturePlan) -> Result<(Frame, FrameCaptureTime), String> {
+        self.grab(display, plan)
+            .map(|frame| (frame, FrameCaptureTime::Unsupported))
     }
 }
 
@@ -84,7 +87,31 @@ pub enum ElementSource {
     Object(String, String, &'static [&'static str]),
 }
 
+/// A local one-shot reference. Implementations never return the draft or
+/// fall back to keystrokes, even when verification fails after a write.
+pub trait BoundText {
+    fn caret(&self) -> [u32; 4];
+    fn valid(&self) -> bool;
+    /// Return the instant of the actual write, before the synchronous readback.
+    fn insert(self: Box<Self>, text: &str) -> Result<Instant, String>;
+}
+
 pub trait Accessibility {
+    fn supports_bound_type(&self) -> bool {
+        false
+    }
+
+    /// Bind only the focused edit at the global click point. No edit at the
+    /// point is distinct from a known edit whose safety cannot be established.
+    fn bind_text(
+        &mut self,
+        _target: TargetBinding,
+        _mapping: crate::plan::Mapping,
+        _point: [f64; 2],
+    ) -> Result<Option<Box<dyn BoundText>>, String> {
+        Ok(None)
+    }
+
     /// Resolve a row against the most recent tree, including candidates
     /// beyond the numbered table. An ambiguous row is never actionable.
     fn element_source(&self, _element: &AxElement) -> ElementSource {
@@ -139,6 +166,15 @@ pub trait Input {
     fn observe_private_frame(&mut self, _target: TargetBinding, _region: [f64; 4], _seq: u32) {}
 
     fn reset_private_frames(&mut self) {}
+
+    /// Keep the bound field on its native window. No fallback to screen input.
+    fn post_native_background(
+        &mut self,
+        _events: &[PlannedEvent],
+        _target: TargetBinding,
+    ) -> Result<&'static str, String> {
+        Err("focus_unverified".into())
+    }
 
     /// Verify the original receiver through the latest shared frame and post once.
     fn guarded_click(

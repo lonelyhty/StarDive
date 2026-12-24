@@ -917,6 +917,19 @@ impl Input for WinInput {
         self.private_frames.reset();
     }
 
+    fn post_native_background(
+        &mut self,
+        events: &[PlannedEvent],
+        target: TargetBinding,
+    ) -> Result<&'static str, String> {
+        self.posted_at = None;
+        self.private_frames.reset();
+        // Like guarded_click, hit-test the real receiver and keep its dispatch time.
+        let (via, posted_at) = background(events, target, None)?;
+        self.posted_at = posted_at;
+        Ok(via)
+    }
+
     fn guarded_click(
         &mut self,
         events: &[PlannedEvent],
@@ -982,15 +995,13 @@ impl Input for WinInput {
         mode: Mode,
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String> {
+        if let (Mode::Background, Some(target)) = (mode, target) {
+            return self.post_native_background(events, target);
+        }
         self.posted_at = None;
         // A background message can change the target without moving the physical pointer.
         self.private_frames.reset();
         match mode {
-            Mode::Background if target.is_some() => {
-                let (via, posted_at) = background(events, target.unwrap(), None)?;
-                self.posted_at = posted_at;
-                Ok(via)
-            }
             Mode::Background => {
                 if std::env::var_os("STARDIVE_DISPLAY").is_none() {
                     return Err("no_target_app".into());
