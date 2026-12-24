@@ -65,6 +65,16 @@ def errors(env: dict) -> list[str]:
 
 
 # ------------------------------------------------------------------ the spec itself
+def test_verified_insertion_receipt_is_ax_only_and_contains_no_field_data():
+    observed = {"via": "ax-value", "ax_result": "insertion_verified"}
+    result = {"cmd_id": "c_5", "ok": True, "at": 1.5, "observed": observed}
+    msg = envelope("computer.command.results", {"results": [result]})
+    assert not errors(msg)
+    for invalid in ({"value": "draft"}, {"title": "draft"}, {"via": "hid-events"}):
+        result["observed"] = observed | invalid
+        assert errors(msg)
+
+
 def test_schema_is_valid_and_examples_validate():
     Draft202012Validator.check_schema(SPEC)
     checked = 0
@@ -96,6 +106,28 @@ def test_envelope_enum_and_dispatch_cover_every_event_once():
     assert routed == {**c2b, **b2c}
 
 
+def test_guarded_private_click_is_only_a_plain_background_click():
+    cmd = dict(cmd_id="c", line="click 12 8", seq=21, frame_seq=21, private_click_seq=23, mode="background")
+    assert not errors(envelope("computer.commands", {"cmds": [cmd]}))
+    for key in ("seq", "frame_seq", "mode"):
+        assert errors(envelope("computer.commands", {"cmds": [{k: v for k, v in cmd.items() if k != key}]}))
+    for invalid in [
+        {"mode": "drive"},
+        {"line": "double 12 8"},
+        {"line": "click 12 8 right"},
+        {"line": "click 12 8\ntype x"},
+        {"private_click_seq": None},
+        {"private_click_seq": False},
+        {"private_click_seq": 0},
+        {"private_click_seq": 2**32},
+        {"target": {"x": 12, "y": 8}},
+        {"single_window": True},
+        {"after_click": "previous"},
+        {"ax_only": True},
+    ]:
+        assert errors(envelope("computer.commands", {"cmds": [cmd | invalid]})), invalid
+
+
 def test_bad_frames_are_rejected():
     assert errors(envelope("session.create", {"mode": "turbo", "modes": []}))
     assert errors(envelope("computer.commands", {"cmds": [{"line": "click 1 2"}]}))  # no cmd_id
@@ -120,6 +152,7 @@ def test_media_header_and_modes_match_the_brain():
     assert media["header_bytes"] == HEADER.size
     assert set(SPEC["x-modes"]) == MODES
     assert SPEC["x-default-mode"] == "dry-run"
+    assert "cdp" in SPEC["x-observed-via"]
 
 
 # ------------------------------------------------------------------ Python brain (static)

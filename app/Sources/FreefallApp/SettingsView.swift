@@ -113,7 +113,7 @@ struct SettingsView: View {
                     SetupSegments(label: selected.title(edition: state.edition),
                                   options: selected.destinations.map { ($0, $0.tabTitle(edition: state.edition)) },
                                   selection: Binding(get: { selected }, set: { state.settingsPane = $0 }))
-                        .frame(width: 248)
+                        .frame(width: selected.section == .models && !SeedLanguage.chinese ? 320 : 248)
                         .padding(.horizontal, 24)
                         .padding(.top, 16)
                 }
@@ -211,6 +211,15 @@ struct SettingsView: View {
                     .foregroundStyle(P.ink3)
                 statusDot
                 Button {
+                    state.showFeedback(UserFeedback.Context(source: .settings))
+                } label: {
+                    Label(tr("反馈与报障…", "Feedback…"), systemImage: "bubble.left.and.exclamationmark.bubble.right")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(SeedSecondaryButton())
+                .padding(.top, 4)
+                Button {
                     state.quitApp()
                 } label: {
                     Label(tr("退出 StarDive", "Quit StarDive"), systemImage: "power")
@@ -218,7 +227,6 @@ struct SettingsView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .buttonStyle(SeedSecondaryButton())
-                .padding(.top, 4)
             }
             .padding(.horizontal, 8)
             .padding(.bottom, 16)
@@ -268,6 +276,7 @@ struct SettingsView: View {
     private var currentProviderLabel: String {
         if state.usesRaixis { return tr("星图锐识", "Raixis") }
         if state.usesArk { return tr("火山方舟", "Volcengine Ark") }
+        if state.provider == Bailian.name { return tr("千问", "Qwen (China)") }
         if state.provider == "Local" { return tr("本地模型", "Local") }
         return state.provider
     }
@@ -275,6 +284,7 @@ struct SettingsView: View {
     private func providerPickerLabel(_ item: BrainLaunch.Provider) -> String {
         if item.vendor == "raixis" { return tr("星图锐识", "Raixis") }
         if item.vendor == "ark" { return tr("火山方舟", "Volcengine Ark") }
+        if item.name == Bailian.name { return tr("千问", "Qwen (China)") }
         if item.name == "Local" { return tr("本地模型 (Ollama)", "Local (Ollama)") }
         return item.name
     }
@@ -343,6 +353,12 @@ struct SettingsView: View {
                 if !showsDirectBanner {
                     destination(firstTitle, firstDetail, .models,
                                 dot: (state.needsRaixisSignIn || lowCreditProfile != nil) ? P.hold : nil)
+                    SeedInsetDivider(leading: 16)
+                }
+                if state.edition == .openSource {
+                    let detail = state.usesRaixis ? accountVoiceTitle
+                        : state.usesSkydive ? tr("多步任务", "Multi-step tasks") : tr("标准", "Standard")
+                    destination(tr("连续语音", "Live voice"), detail, .voice)
                     SeedInsetDivider(leading: 16)
                 }
                 destination(tr("共享范围", "Sharing scope"), state.sharingScope, .privacy,
@@ -535,6 +551,7 @@ struct SettingsView: View {
     }
     private func selectProvider(_ name: String) {
         guard state.edition.allows(providerName: name), state.provider != name else { return }
+        guard name != RaixisAccount.providerName || state.testRun == nil else { return }
         state.providerPickedForMe = false
         state.provider = name
         state.model = ModelChoice.preselectedModel(provider: name, edition: state.edition)
@@ -546,7 +563,8 @@ struct SettingsView: View {
     }
 
     private func keyAccountLabel(_ account: String) -> String {
-        account == Doubao.realtimeKey ? AppState.recipientLabel(Disclosure.seedRealtimeRecipient) : account
+        if account == Bailian.key { return tr("千问", "Qwen (China)") }
+        return account == Doubao.realtimeKey ? AppState.recipientLabel(Disclosure.seedRealtimeRecipient) : account
     }
 
     var savedKeyStatus: Bool? {
@@ -594,6 +612,9 @@ struct SettingsView: View {
                         )
                     )
                     .frame(width: 296)
+                    .disabled(state.testRun != nil)
+                    .help(state.testRun == nil ? tr("选择接入方式", "Choose a connection")
+                          : tr("请先停止本机录制，再切换接入方式。", "Stop local recording before switching connections."))
                 }
             }
             if state.usesRaixis {
@@ -603,7 +624,8 @@ struct SettingsView: View {
                 }
             } else {
                 let currentNeedsKey = BrainLaunch.provider(named: state.provider, edition: state.edition).keyAccount != nil
-                PreferenceGroup(tr("当前模型", "Current model"), icon: "square.stack.3d.up") {
+                PreferenceGroup(qwenVoiceModel == nil ? tr("桌面模型", "Desktop model")
+                                                      : tr("桌面与语音模型", "Desktop and voice models"), icon: "square.stack.3d.up") {
                     HStack(spacing: 12) {
                         SeedMark(size: 32)
                         VStack(alignment: .leading, spacing: 4) {
@@ -675,7 +697,7 @@ struct SettingsView: View {
                             }
                         }
                     }
-                    PreferenceRow(tr("模型", "Model")) {
+                    PreferenceRow(tr("桌面模型 · 常规任务", "Desktop model · Regular tasks")) {
                         ModelSelectorControl(
                             state: state,
                             provider: state.provider,
@@ -683,7 +705,16 @@ struct SettingsView: View {
                             onApply: { state.brainSettingsChanged() }
                         )
                     }
-                    if !state.usesArk { ModelPicksNote(provider: state.provider, model: state.model) }
+                    if let id = qwenVoiceModel {
+                        PreferenceRow(state.usesSkydive ? tr("实时语音 · 多步任务", "Live voice · Multi-step tasks")
+                                                        : tr("实时语音 · 标准", "Live voice · Standard")) {
+                            Text(verbatim: id).font(T.mono)
+                            Button(tr("语音设置", "Voice settings")) { state.settingsPane = .voice }
+                                .buttonStyle(SeedActionLink()).fixedSize()
+                        }
+                    } else if !state.usesArk {
+                        ModelPicksNote(provider: state.provider, model: state.model)
+                    }
                 }
                 if currentNeedsKey {
                     PreferenceGroup(tr("API 密钥", "API keys"), icon: "key") {

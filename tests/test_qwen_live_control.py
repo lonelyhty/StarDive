@@ -94,13 +94,15 @@ def test_live_input_requires_result_and_fresh_screen(outcome, tmp_path):
             assert not s.pending and not s.acting
             if outcome == "success":
                 assert client.commands == ["click 320 200", 'type "correct"']
-                assert client.answers == ["verified"]
+                assert client.answers == ["未能核实文字是否写入目标输入框。\n模型回复「verified」"]
             else:
                 assert client.commands == ([] if outcome in {"no_consent", "dry-run"} else ["click 320 200"])
                 assert "false" not in client.answers
         finally:
             await agent.close()
         rows = [json.loads(line) for line in agent.flywheel.trajectory_path.read_text().splitlines()]
+        if outcome == "success":
+            assert [r["payload"]["status"] for r in rows if r["kind"] == "turn_end"] == ["unknown"]
         if outcome == "takeover":
             assert agent.stats["takeovers"] == 1
             assert [r["payload"]["scope"] for r in rows if r["kind"] == "takeover"] == ["input"]
@@ -489,8 +491,16 @@ def test_click_observes_followup_render_before_planning(tmp_path, monkeypatch, b
     asyncio.run(run())
 
 
+@pytest.fixture
+def without_local_asr(monkeypatch):
+    # Onset-only interruption must not depend on the host's installed speech models.
+    from freefall.audio import local_speech
+
+    monkeypatch.setattr(local_speech, "is_bundled", lambda _: False)
+
+
 @pytest.mark.parametrize("after_takeover", [False, True])
-def test_voice_burst_supersedes_a_queued_turn_before_the_worker_runs(after_takeover):
+def test_voice_burst_supersedes_a_queued_turn_before_the_worker_runs(without_local_asr, after_takeover):
     from freefall.live.base import resample_pcm16
     from test_qwen_direct_session import _pcm24k_tone
 
@@ -532,10 +542,21 @@ def test_voice_burst_supersedes_a_queued_turn_before_the_worker_runs(after_takeo
 
 
 @pytest.mark.parametrize("voice", [True, False])
-def test_barge_in_and_recording_agree_after_background_noise(voice):
+@pytest.mark.parametrize("bundled", [False, True])
+def test_barge_in_and_recording_agree_after_background_noise(monkeypatch, voice, bundled):
     import struct
 
+    from freefall.audio import local_speech
     from test_qwen_direct_session import _pcm24k_tone
+
+    checked = []
+
+    async def transcribe(self, pcm, rate):
+        checked.append((pcm, rate))
+        return "改点这里"
+
+    monkeypatch.setattr(local_speech, "is_bundled", lambda _: bundled)
+    monkeypatch.setattr(local_speech.LocalTranscription, "transcribe", transcribe)
 
     async def run():
         client = Client("success")
@@ -550,6 +571,11 @@ def test_barge_in_and_recording_agree_after_background_noise(voice):
             else:
                 agent.feed_audio(struct.pack("<h", 1500) * (480 * 20))
             agent.flush_audio()
+            if bundled and voice:
+                assert agent.stats["barge_ins"] == 0
+                assert not agent._speech_ready.is_set()
+                (check,) = agent._speech_checks
+                await check
             assert agent.stats["barge_ins"] == int(voice)
             pending = []
             while not agent._queue.empty():
@@ -558,6 +584,7 @@ def test_barge_in_and_recording_agree_after_background_noise(voice):
                     pending.append(payload[0])
             assert len(pending) == 1
             (pcm,) = pending
+            assert checked == ([(pcm, 16000)] if bundled and voice else [])
             peak = max(struct.unpack(f"<{len(pcm) // 2}h", pcm))
             assert 400 < peak <= 480 if voice else peak > 4000
         finally:
@@ -566,7 +593,7 @@ def test_barge_in_and_recording_agree_after_background_noise(voice):
     asyncio.run(run())
 
 
-def test_sustained_voice_interrupts_blocked_response_without_losing_new_audio():
+def test_sustained_voice_interrupts_blocked_response_without_losing_new_audio(without_local_asr):
     from freefall.live.base import resample_pcm16
     from test_qwen_direct_session import _pcm24k_tone
 
@@ -651,7 +678,7 @@ def test_guide_keeps_marks_without_claiming_blocked_input(tmp_path, tail, capsys
 
 
 @pytest.mark.parametrize("case", ["ready", "late", "takeover", "stop", "reject", "hold", "stalled_hold"])
-def test_voice_correction_prepares_only_the_connection(monkeypatch, case):
+def test_voice_correction_prepares_only_the_connection(without_local_asr, monkeypatch, case):
     import base64
 
     from freefall.live.base import resample_pcm16
@@ -765,7 +792,7 @@ def test_voice_correction_prepares_only_the_connection(monkeypatch, case):
     asyncio.run(run())
 
 
-def test_voice_barge_in_stops_pending_client_input_before_model_socket_close():
+def test_voice_barge_in_stops_pending_client_input_before_model_socket_close(without_local_asr):
     from freefall.skydive.adapters.qwen_realtime import QwenRealtimeAdapter
     from test_qwen_direct_session import _pcm24k_tone
 
@@ -1054,21 +1081,40 @@ def test_pending_live_audio_is_discarded_on_interrupt(stop):
     asyncio.run(run())
 
 
+def test_bound_legacy_value_must_not_be_a_truncated_preview():
+    from freefall.server.dispatch import _bound_text_verified
+
+    text = "字" * 200
+    legacy = {"via": "ax-insert", "value": text}
+    assert not _bound_text_verified(legacy, text)
+    assert not _bound_text_verified(dict(legacy, value="abc", truncated=True), "abc")
+    assert _bound_text_verified(dict(legacy, value=text[:-1]), text[:-1])
+    assert _bound_text_verified({"via": "ax-insert", "ax_result": "insertion_verified"}, text)
+
+
 @pytest.mark.parametrize(
-    "via,value,screen,platform,verified",
+    "via,evidence,screen,platform,verified",
     [
-        ("", "", "changed", "macos", False),
-        ("ax-value", "abc", "same", "macos", True),
-        ("ax-value", "abc", "same", "implicit", True),
-        ("ax-insert", "abc", "same", "macos", True),
-        ("ax-value", "abcd", "same", "macos", False),
-        ("pid-events", "abc", "same", "macos", False),
-        ("ax-value", "abc", "absent", "macos", False),
-        ("ax-value", "abc", "same", None, False),
+        ("", {"value": ""}, "changed", "macos", False),
+        ("ax-value", {"value": "abc"}, "same", "macos", True),
+        ("ax-value", {"value": "abc"}, "same", "implicit", True),
+        ("ax-insert", {"value": "abc"}, "same", "macos", True),
+        ("ax-value", {"value": "abcd"}, "same", "macos", False),
+        ("pid-events", {"value": "abc"}, "same", "macos", False),
+        ("ax-value", {"value": "abc"}, "absent", "macos", False),
+        ("ax-value", {"value": "abc"}, "same", None, False),
+        ("ax-value", {"ax_result": "insertion_verified"}, "same", "macos", True),
+        ("ax-insert", {"ax_result": "insertion_verified"}, "same", "implicit", True),
+        ("ax-insert", {"ax_result": "insertion_verified"}, "absent", "macos", False),
+        ("ax-insert", {"ax_result": "insertion_verified"}, "same", None, False),
+        ("pid-events", {"ax_result": "insertion_verified"}, "same", "macos", False),
+        ("ax-value", {"ax_result": "insertion_verified"}, "same", "linux", False),
+        ("ax-value", {"ax_result": "insertion_verified", "value": "abc"}, "same", "macos", False),
+        ("ax-value", {"ax_result": "unverified", "value": "abc"}, "same", "macos", False),
     ],
 )
 def test_background_type_follows_bound_click_on_unchanged_heartbeat(
-    via, value, screen, platform, verified, monkeypatch
+    via, evidence, screen, platform, verified, monkeypatch
 ):
     from brain_host import as_brain_host
 
@@ -1089,7 +1135,7 @@ def test_background_type_follows_bound_click_on_unchanged_heartbeat(
                 result["observed"] = {"text_target": "bound"}
                 image = _jpeg(640, 400, (20, 20, 20))
             else:
-                result["observed"] = {"via": via, "value": value}
+                result["observed"] = {"via": via, **evidence}
                 image = _jpeg(640, 400, (70 if screen == "changed" else 20, 20, 20))
             self.session.resolve(item["cmd_id"], result)
             if seq == 2 or screen != "absent":
@@ -1116,8 +1162,11 @@ def test_background_type_follows_bound_click_on_unchanged_heartbeat(
             assert write["after_click"] == click["cmd_id"]
             assert write["frame_seq"] > click["frame_seq"]
             if screen == "changed" or verified:
-                assert client.answers == ["verified"]
+                assert client.answers == (
+                    ["verified"] if verified else ["未能核实文字是否写入目标输入框。\n模型回复「verified」"]
+                )
                 assert ("type->field_value_verified" in agent.adapter.turn_texts[-1]) is verified
+                assert ("核对目标输入框" in agent.adapter.turn_texts[-1]) is (not verified)
             else:
                 assert agent.stats["last_error"] == "effect_unknown"
         finally:
@@ -1485,8 +1534,8 @@ def test_replay_pins_actual_model_view_and_evidence_when_diff_skips_both(tmp_pat
     assert (episode / "frames/evidence_000001.jpg").read_bytes() == evidence
 
 
-@pytest.mark.parametrize("case", ["whole", "cropped", "app", "unknown", "invalid"])
-def test_sei_uses_current_shared_frame_bounds(case):
+@pytest.mark.parametrize("case", ["whole", "cropped", "app", "unknown", "invalid", "outside"])
+def test_model_grid_uses_current_shared_bounds_without_exposing_desktop_geometry(case):
     views = []
 
     class Model(_StubAdapter):
@@ -1508,17 +1557,22 @@ def test_sei_uses_current_shared_frame_bounds(case):
             frame.meta["region"] = [-1500, 50, 960 if case != "invalid" else 0, 600]
         if case == "app":
             s.capture_mode = "app"
-        agent.update_pointer(500, 200, display_size=(800, 600))
+            s.target_app = "FixtureApp"
+        agent.update_pointer(500 if case == "outside" else -1440, 200, vx=9, vy=-4, display_size=(800, 600))
         try:
             await agent._run_utterance(None)
             assert len(adapter.turn_texts) == len(views) == 2
-            for text, view in zip(adapter.turn_texts, views, strict=True):
-                assert "sei_cursor_pt=" not in text
-                if case in ("unknown", "invalid", "app"):
-                    assert "display_origin" not in text
-                    continue
-                x, y, w, h = (-1500, 50, 960, 600) if case == "cropped" else (-1920, -40, 1920, 1080)
-                assert f"display_origin=({x},{y}) pt_per_px=({w / view.width:.2f},{h / view.height:.2f})" in text
+            assert [view.tier for view in views] == ["cruise", "inspect"]
+            assert all(view.frame_ts == frame.t for view in views)
+            for text in adapter.turn_texts:
+                assert "grid=0..1000" in text
+                assert not any(key in text for key in ("sei_cursor_pt", "display_origin", "pt_per_px", "vel=", "-1440"))
+                if case == "whole":
+                    assert "cursor=(250,222)" in text
+                elif case == "cropped":
+                    assert "cursor=(62,250)" in text
+                else:
+                    assert "cursor=" not in text
         finally:
             await agent.close()
 
@@ -1550,6 +1604,7 @@ def test_audio_samples_shared_cursor_at_speech_end(case):
         s.displays = {7: dict(origin=[-1600, 0], width_pt=1600, height_pt=800)}
         if case == "app":
             s.capture_mode = "app"
+            s.target_app = "FixtureApp"
         agent = s.live = QwenDirectLiveAgent(s, adapter=Model(["click 500 500\n", "done ok\n"]))
 
         async def report(x):
@@ -1584,7 +1639,7 @@ def test_audio_samples_shared_cursor_at_speech_end(case):
             if case == "moved":
                 assert not marked[1]
                 assert "cursor=(250,500)" in sent[0]
-                assert "display_origin=(-1600,0)" in sent[0]
+                assert all("display_origin" not in text and "pt_per_px" not in text for text in sent)
                 assert "指代" in sent[0] and "click" in sent[0]
                 assert "cursor=" not in sent[1]
             else:
@@ -1598,12 +1653,9 @@ def test_audio_samples_shared_cursor_at_speech_end(case):
 @pytest.mark.parametrize("pending", [False, True])
 @pytest.mark.parametrize("transcript", ["嗯", "", "改点这里", None])
 @pytest.mark.parametrize("late", [False, True])
-def test_barge_in_waits_for_this_responses_transcript(monkeypatch, pending, transcript, late):
-    from freefall.audio import local_speech
+def test_barge_in_waits_for_this_responses_transcript(without_local_asr, pending, transcript, late):
     from freefall.skydive.adapters.qwen_realtime import QwenRealtimeAdapter
     from test_qwen_direct_session import _pcm24k_tone
-
-    monkeypatch.setattr(local_speech, "is_bundled", lambda _: False)
 
     async def run():
         client = Client("takeover" if pending else "missing")
@@ -1612,9 +1664,16 @@ def test_barge_in_waits_for_this_responses_transcript(monkeypatch, pending, tran
         correction = dict(type="response.text.delta", delta="click 250 500\n")
         event = "conversation.item.input_audio_transcription.completed"
         text = [] if transcript is None else [dict(type=event, item_id="new", transcript=transcript)]
+        # To exercise takeover *during* an input, make the old utterance
+        # eligible for dispatch. The new utterance may still have no ASR.
+        old_input = [
+            dict(type="input_audio_buffer.committed", item_id="old"),
+            dict(type=event, item_id="old", transcript="点一下这里"),
+            click,
+        ]
         batches = iter(
             [
-                [click] if pending else [],
+                old_input if pending else [],
                 [
                     dict(type="conversation.item.created", item=dict(id="new", role="user")),
                     *([] if late else text),
@@ -1890,7 +1949,8 @@ def test_filler_keeps_the_pending_click_and_resumes_only_the_next_step(monkeypat
                 release.set()
                 await old
                 assert client.commands == ["click 320 200", 'type "next"']
-                assert client.answers == ["ok"] and agent.stats["turns"] == 1
+                assert client.answers == ["未能核实文字是否写入目标输入框。\n模型回复「ok」"]
+                assert agent.stats["turns"] == 1
         finally:
             release.set()
             await agent.close()
@@ -1898,11 +1958,8 @@ def test_filler_keeps_the_pending_click_and_resumes_only_the_next_step(monkeypat
     asyncio.run(run())
 
 
-def test_correction_evidence_does_not_confirm_the_interrupted_click(monkeypatch):
-    from freefall.audio import local_speech
+def test_correction_evidence_does_not_confirm_the_interrupted_click(without_local_asr):
     from test_qwen_direct_session import _pcm24k_tone
-
-    monkeypatch.setattr(local_speech, "is_bundled", lambda _: False)
 
     async def run():
         client = Client("takeover")

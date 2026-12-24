@@ -127,6 +127,7 @@ public struct SessionEvents {
     public var stoppedInput: () -> Void = {}
     public var frame: (CapturedFrame) -> Void = { _ in }
     public var liveState: (LiveState) -> Void = { _ in }
+    public var skydiveStopped: () -> Void = {}
     public var liveTranscript: (LiveTranscript) -> Void = { _ in }
     public var liveActivity: (LiveActivity) -> Void = { _ in }
     public var axQuery: (AXQuery, Int, Double) -> Void = { _, _, _ in }  // (query, elements, ms)
@@ -168,8 +169,10 @@ public final class ClientSession {
     // turn a planned folder gesture into an unchecked coordinate command.
     private var hostedVoice: Bool { live?.provider == LiveProviders.raixisRealtime }
     private var seedActions: Bool { seedLive && !(hostedVoice && activeTaskID != nil) }
-    private var seedBlocked: Bool {
-        seedReply == .takingOver || seedReply == .interrupted || pendingDoubaoStops.contains(where: { $0 == LiveProviders.seedRealtime })
+    private var liveBlocked: Bool {
+        seedReply == .takingOver || seedReply == .interrupted || pendingLiveStops.contains {
+            $0 == LiveProviders.seedRealtime || LiveProviders.isSkydive($0)
+        }
     }
     private var seedResponding: Bool {
         seedLive && overlay?.model.confirm == nil && (seedReply == .active || clock.now() < seedAudioUntil)
@@ -178,7 +181,7 @@ public final class ClientSession {
         seedLive && seedReply == .interrupted && overlay != nil
     }
     private var ordinaryTakeover = false
-    private var takeoverPending: Bool { ordinaryTakeover || seedBlocked }
+    private var takeoverPending: Bool { ordinaryTakeover || liveBlocked }
     var acceptsTakeover: Bool {
         config.interruptsOnInput && !takeoverPending && !stopped &&
             (planning || seedResponding || busy || !executor.held.isEmpty)
@@ -237,12 +240,15 @@ public final class ClientSession {
     let work = DispatchQueue(label: "com.starixs.StarDive.exec")
     let axWork = DispatchQueue(label: "com.starixs.StarDive.ax")
     public private(set) var live: LiveState? {
-        didSet { if skipsElementTables { retireElementTables() } }
+        didSet {
+            if skipsElementTables { retireElementTables() }
+            syncSkydiveSampling()
+        }
     }
-    // The brain processes these controls in order. Each stopped Doubao
+    // The brain processes these controls in order. Each tracked Live
     // request ends with one off, even when startup itself was refused.
-    private var requestedDoubaoProvider: String?
-    private var pendingDoubaoStops: [String] = []
+    private var requestedLiveProvider: String?
+    private var pendingLiveStops: [String] = []
     // Sequence numbers only. Never keep approval audio or reuse it across cards.
     private var decisionAudio: Set<UInt32> = []
     /// Whether the app's microphone is capturing right now (push to talk
@@ -282,12 +288,27 @@ public final class ClientSession {
         return (win, owner.map { SecureFields.rects(pid: $0) } ?? [])
     }
 
-    public init(config: SessionConfig, overlay: OverlayController? = nil) {
+    private var skydive: Bool { LiveProviders.isSkydive(live?.provider) }
+    private var skydiveSamplingActive: Bool { skydive && config.linkedDisplays == nil && !closed }
+
+    private func syncSkydiveSampling() {
+        guard config.linkedDisplays == nil else { return }
+        capturer?.setSkydiveSampling(skydiveSamplingActive)
+    }
+    private var localReview: (id: String, resolve: (Bool) -> Void)?
+    var readClickTarget: (CGPoint) -> AXTargetSnapshot? = LocalAXGuard.systemAXRead
+    var readAppClickTarget: (pid_t, CGPoint) -> AXTargetSnapshot? = LocalAXGuard.appAXRead
+
+    public convenience init(config: SessionConfig, overlay: OverlayController? = nil) {
+        self.init(config: config, overlay: overlay, poster: nil)
+    }
+
+    init(config: SessionConfig, overlay: OverlayController?, poster: EventPoster?) {
         self.config = config
         confirmCountdown = config.confirmCountdown
         speakLive = config.speakLive
         self.overlay = overlay
-        executor = Executor(mode: config.mode, targetApp: config.targetApp, clock: clock)
+        executor = Executor(mode: config.mode, targetApp: config.targetApp, poster: poster, clock: clock)
         executor.linkedDisplay = config.linkedDisplays?.geometries.first
         executor.restrictClicksToTarget = config.captureMode.restrictsClicks(targetApp: config.targetApp)
         simulation.targetApp = config.targetApp  // element commands check the target even in dry-run
@@ -384,7 +405,8 @@ public final class ClientSession {
             let t = UserInputTap(clock: clock)
             t.tolerance = config.takeoverTolerance
             t.agentBusy = { [weak self] in self?.acceptsTakeover ?? false }
-            t.onDecision = { [weak self] d, _ in
+            t.onDecision = { [weak self] d, input in
+                if self?.isReviewInteraction(d, input) == true { return }
                 DispatchQueue.main.async { self?.userInput(d) }
             }
             t.onEscape = { [weak self] in
@@ -413,8 +435,8 @@ public final class ClientSession {
     }
 
     func receiveMedia(_ frame: MediaFrame) {
-        guard mayTalk, frame.kind == .voice, !seedBlocked, seedReply != .manual, seedReply != .playbackCanceled,
-              live != nil, speakLive, !stopped,
+        guard mayTalk, frame.kind == .voice, !liveBlocked, seedReply != .manual, seedReply != .playbackCanceled,
+              live != nil, live?.provider != LiveProviders.raixisSkydive, speakLive, !stopped,
               overlay?.model.confirm?.voice != true else { return }
         if seedLive {
             seedAudioUntil = max(clock.now(), seedAudioUntil) + Double(frame.payload.count) / Self.seedPCMBytesPerSecond
@@ -433,6 +455,11 @@ public final class ClientSession {
         overlay?.model.onConfirm = { [weak self] id, ok in
             self?.decisionAudio.removeAll()
             self?.events.confirmationAnswered(id, ok)
+            if let self, let review = self.localReview, review.id == id {
+                self.localReview = nil
+                review.resolve(ok)
+                return
+            }
             self?.send(EventType.confirmReply, ConfirmReply(confirmID: id, approved: ok))
         }
         overlay?.drawing.store.hasDrawingTask = { [weak self] in self?.activeTaskID != nil }
@@ -458,6 +485,8 @@ public final class ClientSession {
             live = nil
             awaitingManualInput = false
             seedReply = .idle
+        } else if skydive {
+            live = nil
         }
         connection.onMedia = nil
         connection.onEvent = nil
@@ -627,6 +656,7 @@ public final class ClientSession {
         windowProofs.removeAll()
         invalidThrough = history.latest?.seq
         generationLock.withLock { _surfaceEpoch = epoch }
+        if skydive { overlay?.model.clearInk() }
     }
 
     /// Cheap enough to check during view layout. Only query real window
@@ -714,6 +744,7 @@ public final class ClientSession {
             }
         }
         c.seq = max(c.seq, lastFrameSeq)
+        if skydiveSamplingActive { c.setSkydiveSampling(true) }
         return c
     }
 
@@ -931,6 +962,16 @@ public final class ClientSession {
         ]
     }
 
+    private var recordingDisplay: UInt32?
+
+    /// A manual recorder and this session must make a single pointer-screen
+    /// choice, including when the recorder starts before the first frame.
+    public func pinDisplayForRecording() -> UInt32? {
+        guard config.captureEnabled, config.captureMode == .screen, config.linkedDisplays == nil else { return nil }
+        recordingDisplay = configCapture().displayID
+        return recordingDisplay
+    }
+
     func configCapture(pointerDisplay: () -> UInt32? = { Displays.containing(Displays.pointer)?.id }) -> CaptureOptions {
         var o = config.capture
         if o.targetApp == nil { o.targetApp = config.targetApp }
@@ -938,7 +979,7 @@ public final class ClientSession {
         if o.mode == .screen {
             // “Pointer screen at start” selects once. A restart must wait for
             // that display if missing, even if the pointer moved during sleep.
-            o.displayID = config.sharedDisplayID ?? capturer?.options.displayID ?? pointerDisplay() ?? o.displayID
+            o.displayID = config.sharedDisplayID ?? capturer?.options.displayID ?? recordingDisplay ?? pointerDisplay() ?? o.displayID
         }
         return o
     }
@@ -1034,6 +1075,7 @@ public final class ClientSession {
         request.guide_points = references
         resumeManualInput()
         send(EventType.inputTextAppend, request)
+        if skydiveSamplingActive { capturer?.noteSkydiveBoundary() }
         return true
     }
 
@@ -1186,6 +1228,7 @@ public final class ClientSession {
             pointer = .init(x: p.x.rounded(), y: p.y.rounded())
         }
         send(EventType.inputAudioEnd, End(pointer: pointer, guide_points: references), id: id)
+        if skydiveSamplingActive { capturer?.noteSkydiveBoundary() }
         return true
     }
 
@@ -1229,16 +1272,24 @@ public final class ClientSession {
         return "off_target_app: Private mode inserts only into \(app); switch to it and try again"
     }
 
+    public var canRecordSkydive: Bool {
+        !closed && brainVerified && expectedBrainProof != nil && config.ownerToken?.isEmpty == false
+            && BrainLaunch.localEndpoint(config.brainURL.absoluteString) != nil
+    }
+
     /// Start Live. Send audio to the brain with `sendAudio`; no `endAudio` needed.
-    public func startLive(provider: String? = nil) {
+    public func startLive(provider: String? = nil, recordReplay: Bool = false) {
+        if recordReplay {
+            guard provider == LiveProviders.qwenDirect, canRecordSkydive else { return }
+        }
         // Switching to continuous audio retires a delayed push-to-talk retry.
         invalidateTalk()
         resumeInput()
-        if mayTalk, LiveProviders.isDoubao(provider) || LiveProviders.isSeedStream(provider) {
-            requestedDoubaoProvider = provider
+        if mayTalk, LiveProviders.isDoubao(provider) || LiveProviders.isSeedStream(provider) || LiveProviders.isSkydive(provider) {
+            requestedLiveProvider = provider
         }
-        let speak = LiveProviders.isDoubao(provider) ? speaksDoubaoReplies : speakLive
-        send(EventType.liveStart, LiveStart(provider: provider, speak: speak))
+        let speak = provider != LiveProviders.raixisSkydive && (LiveProviders.isDoubao(provider) ? speaksDoubaoReplies : speakLive)
+        send(EventType.liveStart, LiveStart(provider: provider, speak: speak, record_replay: recordReplay ? true : nil))
     }
 
     private func endSeedReply() {
@@ -1249,13 +1300,16 @@ public final class ClientSession {
     }
 
     public func stopLive() {
+        if skydive || LiveProviders.isSkydive(requestedLiveProvider) { halt(nack: nil) }
         endSeedReply()
         decisionAudio.removeAll()
-        if let requestedDoubaoProvider {
-            pendingDoubaoStops.append(requestedDoubaoProvider)
-            self.requestedDoubaoProvider = nil
+        // An in-flight command can still arrive after halt() cleared the queue.
+        // Keep it blocked until this run's off acknowledgement.
+        if let provider = requestedLiveProvider ?? (skydive ? live?.provider : nil) {
+            pendingLiveStops.append(provider)
+            requestedLiveProvider = nil
         }
-        if LiveProviders.isDoubao(live?.provider) || seedLive {
+        if LiveProviders.isDoubao(live?.provider) || seedLive || skydive {
             stopSpeaking()
             live = nil
         }
@@ -1457,7 +1511,7 @@ public final class ClientSession {
         captureRecovered()
         lastFrameSeq = max(lastFrameSeq, f.seq)
         if latest != f.mapping { invalidateSharedSurface() }
-        history.record(seq: f.seq, ts: f.ts, changedRect: f.changedRect)
+        history.record(seq: f.seq, ts: f.ts, changedRect: f.changedRect, grid: f.lumaGrid)
         frames[f.seq] = f.mapping
         if frames.count > 64, let oldest = frames.keys.min() { frames[oldest] = nil }
         latest = f.mapping
@@ -1707,11 +1761,26 @@ public final class ClientSession {
             frontPID: front?.processIdentifier, keysPID: executor.targetPID(at: nil, waitForLaunch: false)) : nil
         s.frames_held = framesHeld?.why.rawValue
         s.frames_held_since = framesHeld?.since
-        // Only on change, and the pointer only coarsely, to keep traffic low.
-        var coarse = s
-        coarse.pointer = .init(x: (p.x / 50).rounded() * 50, y: (p.y / 50).rounded() * 50)
         let focusPID = config.targetApp == nil ? front?.processIdentifier : targetPID
-        guard reports.shouldSend(coarse, focusApp: mayRefresh ? focusPID.flatMap(ProcessIdentity.of) : nil) else { return }
+        sendState(s, pointer: p, at: clock.now(), focusApp: mayRefresh ? focusPID.flatMap(ProcessIdentity.of) : nil,
+                  focusPID: focusPID, currentPreview: currentPreview)
+    }
+
+    func sendState(_ state: ClientState, pointer p: CGPoint, at now: Double, focusApp: @autoclosure () -> ProcessIdentity?,
+                   focusPID: pid_t? = nil, currentPreview: InitialTextFocus? = nil) {
+        // A 50 pt bucket can straddle two displays. While a spoken reference
+        // can use the pointer, keep its exact position fresh even at rest.
+        var s = state
+        var comparison = state
+        if skydive, !liveBlocked, !stopped, config.captureMode == .screen, framesHeld == nil {
+            s.pointer = .init(x: p.x, y: p.y)
+            comparison.pointer = s.pointer
+            if now - reports.lastSentAt >= 1 { reports.last = nil }
+        } else {
+            comparison.pointer = .init(x: (p.x / 50).rounded() * 50, y: (p.y / 50).rounded() * 50)
+        }
+        guard reports.shouldSend(comparison, focusApp: focusApp()) else { return }
+        reports.lastSentAt = now
         var data = (try? JSONValue.from(s)) ?? [:]
         if case .object(var o) = data {
             o["drive_consent"] = .bool(config.driveConsent)
@@ -1779,7 +1848,7 @@ public final class ClientSession {
                     events.log("cmd \(cmd.cmd_id): delivered again, not run")
                     return false
                 }
-                if seedBlocked {
+                if liveBlocked {
                     let refused = ExecOutcome(ok: false, error: "stale_target", via: "none")
                     if !fresh.isEmpty {
                         send(EventType.commandResults, CommandResults(results: fresh.map { commandResult($0, refused) }))
@@ -1807,11 +1876,11 @@ public final class ClientSession {
             guard !takeoverPending || canAskManuallyAfterInterrupt else { return }
             if let r = try? env.payload(ConfirmRequest.self) { confirm(r) }
         case EventType.inkDraw:
-            guard !seedBlocked else { return }
+            guard !liveBlocked else { return }
             if let i = try? env.payload(InkDraw.self) { ink(i) }
         case EventType.say:
             readingAnswerID = nil
-            guard !seedBlocked else { return }
+            guard !liveBlocked else { return }
             if let s = try? env.payload(SayEvent.self) { say(s.text) }
         case EventType.taskUpdated:
             readingAnswerID = nil
@@ -1841,18 +1910,25 @@ public final class ClientSession {
         case EventType.liveState:
             if let l = try? env.payload(LiveState.self) {
                 // A stopped run may still deliver its on/off pair after a restart.
-                if let provider = l.provider, let index = pendingDoubaoStops.firstIndex(of: provider) {
-                    if !l.on { pendingDoubaoStops.remove(at: index) }
+                if let provider = l.provider, let index = pendingLiveStops.firstIndex(of: provider) {
+                    if !l.on {
+                        pendingLiveStops.remove(at: index)
+                        if provider == LiveProviders.qwenDirect && !pendingLiveStops.contains(provider) {
+                            events.skydiveStopped()
+                        }
+                    }
                     return
                 }
-                if let requestedDoubaoProvider {
-                    guard l.provider == requestedDoubaoProvider || (!l.on && l.provider == nil) else { return }
-                    if !l.on { self.requestedDoubaoProvider = nil }
-                } else if l.on && LiveProviders.isSeedStream(l.provider) {
+                if !l.on, l.provider == nil, !pendingLiveStops.isEmpty { return }
+                if let requestedLiveProvider {
+                    guard l.provider == requestedLiveProvider || (!l.on && l.provider == nil) else { return }
+                    if !l.on { self.requestedLiveProvider = nil }
+                } else if l.provider == LiveProviders.raixisSkydive || (l.on && LiveProviders.isSeedStream(l.provider)) {
                     return
                 }
                 if !l.on && LiveProviders.isDoubao(live?.provider) { stopSpeaking() }
                 if !l.on { endSeedReply() }
+                if skydive && (!l.on || l.provider != live?.provider) { halt(nack: nil) }
                 live = l.on ? l : nil
                 if !l.on { flushVoice() }
                 overlay?.model.set(state: l.on && config.sendsMicrophone ? .listening : .idle)
@@ -1861,12 +1937,15 @@ public final class ClientSession {
             }
         case EventType.liveTranscript:
             if let t = try? env.payload(LiveTranscript.self) {
-                guard (!seedBlocked && seedReply != .manual) || t.role == "user" else { return }
+                guard (!liveBlocked && seedReply != .manual) || t.role == "user" else { return }
                 if t.confirm_id != nil || t.audio_seq != nil {
                     receiveSpokenDecision(t)
                     return
                 }
-                if t.role == "user", t.final == true { linkedCapture?.prioritize(t.text) }
+                if t.role == "user", t.final == true {
+                    linkedCapture?.prioritize(t.text)
+                    if skydiveSamplingActive { capturer?.noteSkydiveBoundary() }
+                }
                 if t.role == "user" {
                     if acceptsLiveCaption?() != false { overlay?.model.showLiveCaption(t.text) }
                 } else {
@@ -1876,6 +1955,9 @@ public final class ClientSession {
             }
         case EventType.liveActivity:
             if let a = try? env.payload(LiveActivity.self) {
+                if skydiveSamplingActive, a.who == "user", !a.active {
+                    capturer?.noteSkydiveBoundary()
+                }
                 if a.manual_input == true {
                     // Stay muted until the next real voice reply. A manual
                     // command still goes through the normal confirmation gate.
@@ -1965,9 +2047,9 @@ public final class ClientSession {
     }
 
     private var canHearDecision: Bool {
-        let matchingStream = hostedVoice && requestedDoubaoProvider == LiveProviders.raixisRealtime
-        let dictation = LiveProviders.isDoubao(requestedDoubaoProvider) && LiveProviders.isDoubao(live?.provider)
-        return mayTalk && !stopped && !takeoverPending && (matchingStream || dictation) && pendingDoubaoStops.isEmpty
+        let matchingStream = hostedVoice && requestedLiveProvider == LiveProviders.raixisRealtime
+        let dictation = LiveProviders.isDoubao(requestedLiveProvider) && LiveProviders.isDoubao(live?.provider)
+        return mayTalk && !stopped && !takeoverPending && (matchingStream || dictation) && pendingLiveStops.isEmpty
             && microphoneCapturing && overlay?.islandMode == true
     }
 
@@ -1982,6 +2064,7 @@ public final class ClientSession {
     }
 
     func confirm(_ r: ConfirmRequest) {
+        if localReview != nil { overlay?.model.answerConfirm(false) }
         decisionAudio.removeAll()
         if let o = overlay {
             let spoken = r.voice == true && canHearDecision
@@ -2001,15 +2084,45 @@ public final class ClientSession {
     }
 
     func ink(_ i: InkDraw) {
-        guard let o = overlay, let m = latest else { return }
-        let x = i.params["x"]?.double ?? 0, y = i.params["y"]?.double ?? 0
-        let w = i.params["w"]?.double ?? i.params["r"].map { ($0.double ?? 10) * 2 } ?? 40
-        let h = i.params["h"]?.double ?? w
-        let a = m.toGlobal(x, y), b = m.toGlobal(x + w, y + h)
-        let color = Theme.Palette.brand
-        o.model.draw(.init(shape: i.shape, rect: CGRect(x: a.x, y: a.y, width: b.x - a.x, height: b.y - a.y), color: color,
-                           until: BuddyModel.now + Double(i.ttl_ms ?? 1200) / 1000, text: i.params["text"]?.string,
-                           clip: inkClip(m)))
+        guard let o = overlay else { return }
+        if i.shape == "clear" {
+            o.model.clearInk()
+            return
+        }
+        guard !stopped, framesHeld == nil, let m = latest else { return }
+        if let seq = i.frame_seq {
+            guard frames[seq] == m, invalidThrough.map({ seq > $0 }) ?? true else { return }
+        }
+        let rect: CGRect
+        var end: CGPoint?
+        if i.shape == "line" || i.shape == "arrow" {
+            guard let x1 = i.params["x1"]?.double, let y1 = i.params["y1"]?.double,
+                  let x2 = i.params["x2"]?.double, let y2 = i.params["y2"]?.double else { return }
+            let a = m.toGlobal(x1, y1), b = m.toGlobal(x2, y2)
+            rect = CGRect(x: a.x, y: a.y, width: 0, height: 0)
+            end = CGPoint(x: b.x, y: b.y)
+        } else {
+            let x = i.params["x"]?.double ?? 0, y = i.params["y"]?.double ?? 0
+            let a = m.toGlobal(x, y)
+            if skydive, i.shape == "circle", let radius = i.params["r"]?.double, radius > 0 {
+                // Clip the ink, not its center.
+                let (rx, ry) = m.scaleDelta(radius, radius)
+                rect = CGRect(x: a.x - rx, y: a.y - ry, width: 2 * rx, height: 2 * ry)
+            } else if skydive, i.shape == "text" {
+                rect = CGRect(x: a.x, y: a.y, width: 0, height: 0)
+            } else {
+                let w = i.params["w"]?.double ?? i.params["r"].map { ($0.double ?? 10) * 2 } ?? 40
+                let h = i.params["h"]?.double ?? w
+                let b = m.toGlobal(x + w, y + h)
+                rect = CGRect(x: a.x, y: a.y, width: b.x - a.x, height: b.y - a.y)
+            }
+        }
+        let text = i.params["text"]?.string ?? i.params["label"]?.string
+        let tone: BuddyModel.Ink.CalloutTone? = (skydive && i.shape == "text") ? .init(wireColor: i.color) : nil
+        o.model.draw(.init(shape: i.shape, rect: rect, color: tone?.color ?? Theme.Palette.brand,
+                           until: BuddyModel.now + Double(i.ttl_ms ?? 1200) / 1000, text: text,
+                           end: end, clip: inkClip(m), calloutTone: tone),
+                     streaming: skydive)
     }
 
     /// A `say` line: the bubble, and the voice unless Live is talking itself.
@@ -2021,7 +2134,7 @@ public final class ClientSession {
         overlay?.model.say(hint ?? text)
         // Doubao Live returns text. Use only the opted-in local voice here.
         // Keep a late line out of the new voice until the old run acknowledges Stop.
-        let ordinary = live == nil && requestedDoubaoProvider == nil && pendingDoubaoStops.isEmpty
+        let ordinary = live == nil && requestedLiveProvider == nil && pendingLiveStops.isEmpty
         let localReply = (LiveProviders.isDoubao(live?.provider) || hostedVoice) && speaksDoubaoReplies
         if !stopped && overlay?.model.confirm?.voice != true && (ordinary || localReply) { speaker?.speak(controlHint == nil ? text : "请确认小岛上的目标。") }
         if let hint, let show = events.directoryClarification {
@@ -2253,18 +2366,30 @@ public final class ClientSession {
         return entries[index].ts
     }
 
-    private func seedTargetsUnchanged(_ command: Command, since seq: UInt32) -> Bool {
+    private func liveTargetsUnchanged(_ command: Command, since seq: UInt32, reviewMapping: Mapping? = nil) -> Bool {
         guard let point = command.point else { return false }
         var targets = [CGPoint(x: point.x, y: point.y)]
         if case .drag(_, _, let x, let y) = command { targets.append(CGPoint(x: x, y: y)) }
         let entries = history.entries
         guard let first = entries.firstIndex(where: { $0.seq == seq }) else { return false }
-        for entry in entries.dropFirst(first + 1) {
+        for index in entries.indices.dropFirst(first + 1) {
+            let entry = entries[index]
             guard let r = entry.changedRect else { return false }
             if r.isEmpty { continue }
             guard r.count == 4 else { return false }
             let changed = CGRect(x: r[0], y: r[1], width: r[2], height: r[3]).insetBy(dx: -8, dy: -8)
-            if targets.contains(where: { changed.contains($0) }) { return false }
+            guard targets.contains(where: { changed.contains($0) }) else { continue }
+            // Two distant changes can span a stable button. Only a reviewed
+            // Skydive click can use this evidence. Check every intervening
+            // change against both the model frame and its immediate predecessor.
+            guard let mapping = reviewMapping, let base = entries[first].grid,
+                  let prior = entries[index - 1].grid, let current = entry.grid,
+                  base.width == mapping.shotW, base.height == mapping.shotH,
+                  (0..<base.width).contains(point.x), (0..<base.height).contains(point.y) else { return false }
+            for reference in [base, prior] {
+                if reference.targetChanged(comparedTo: current, around: point,
+                                           lumaThreshold: FrameGate().threshold, allowCaretBlink: false) { return false }
+            }
         }
         return true
     }
@@ -2303,6 +2428,10 @@ public final class ClientSession {
         overlay?.model.cancelPreview(commandID: cmd.cmd_id)
         busy = true
         events.commandBegan(cmd)
+        if cmd.private_click_seq != nil {
+            finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+            return
+        }
         if refuseTarget {
             var out = ExecOutcome(ok: false, error: "read_only_display", via: "none")
             out.localNote = tr("请指定操作屏。参考屏只能读取。", "Choose the input display. Reference screens are read-only.")
@@ -2372,7 +2501,11 @@ public final class ClientSession {
                 return
             }
         }
-        let liveID = seedActions ? cmd.cmd_id : nil
+        // Only full-screen Background can bind a live open. Private folder
+        // gestures must retain their normal directory and selection checks.
+        let liveBackground = backend.mode == .background && backend.targetApp == nil
+        let liveID = seedActions || (skydive && (liveBackground || command.verb == "click" || command.verb == "open"))
+            ? cmd.cmd_id : nil
         let directPixels = (seedActions || linkedSelection != nil) && command.point != nil && !command.isGuideSafe
         // A bound directory gesture requires both a table entry and a
         // point. Never degrade a missing reference to a pixel double-click.
@@ -2404,7 +2537,7 @@ public final class ClientSession {
             folder = entry
         } else { folder = nil; scoped = nil }
         if let prior = cmd.after_click {
-            guard case .type = command, seedActions, backend.mode == .background,
+            guard case .type = command, seedActions || skydive, backend.mode == .background,
                   prior == reports.command, framesHeld == nil, let original, original == latest,
                   let seq = cmd.frame_seq, invalidThrough.map({ seq > $0 }) ?? true,
                   let base = history.entries.first(where: { $0.seq == seq }),
@@ -2463,36 +2596,115 @@ public final class ClientSession {
             finish(cmd, out)
             return
         }
-        work.async { [weak self] in
-            // Stopped while this waited on the queue: post nothing.
-            guard let self, self.generation == ticket else { return }
+        let reviewClick = skydive && (backend.mode == .drive || backend.mode == .background)
+            && (command.verb == "click" || command.verb == "double")
+        let point = reviewClick ? command.point.flatMap { p in
+            mapping.map { m in
+                let g = m.toGlobal(Double(p.x), Double(p.y))
+                return CGPoint(x: g.x, y: g.y)
+            }
+        } : nil
+        if reviewClick {
+            guard let seq = cmd.frame_seq, original != nil, original == latest, framesHeld == nil,
+                  invalidThrough.map({ seq > $0 }) ?? true, point != nil else {
+                finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+                return
+            }
+        }
+        // Keep the original ticket and frame across the prompt. No command
+        // has entered Executor yet, and neither queue waits for the user.
+        @Sendable func dispatch(_ approved: AXTargetSnapshot?, process: ProcessIdentity? = nil) {
+            guard self.generation == ticket else { return }
+            let scopedClick = backend.mode == .background || self.config.isPrivate
+            let owner = scopedClick ? point.flatMap(backend.clickProcess) : nil
+            let target: AXTargetSnapshot?
+            if let point, scopedClick {
+                if let owner, process == nil || owner == process {
+                    target = self.readAppClickTarget(owner.pid, point)
+                } else {
+                    target = nil
+                }
+            } else {
+                target = point.flatMap(self.readClickTarget)
+            }
+            guard self.generation == ticket else { return }
             let out: ExecOutcome
-            if let selected = self.config.linkedDisplays, command.verb != "release",
+            if reviewClick && ((scopedClick && owner == nil) || self.surfaceEpoch != surface ||
+                (approved != nil && target != approved) ||
+                cmd.frame_seq.map({ self.liveTargetsUnchanged(command, since: $0, reviewMapping: mapping) }) != true) {
+                out = ExecOutcome(ok: false, error: "stale_target", via: "none")
+            } else if let selected = self.config.linkedDisplays, command.verb != "release",
                self.inventory() != selected.layout || self.surfaceEpoch != surface {
                 out = ExecOutcome(ok: false, error: "stale_target", via: "none")
             } else if let frameDeadline, let mapping, let seq = cmd.frame_seq,
                (backend.mode != .dryRun && !self.displayStillShared(mapping.display)) ||
                 self.surfaceEpoch != surface || self.clock.now() > frameDeadline ||
-                (directPixels && !self.seedTargetsUnchanged(command, since: seq)) {
+                (directPixels && !self.liveTargetsUnchanged(command, since: seq)) {
                 out = ExecOutcome(ok: false, error: "stale_target", via: "none")
+            } else if approved == nil, let target, let keyword = LocalAXGuard.matchRiskKeyword(in: target) {
+                self.onMainIfCurrent(ticket) { session in
+                    session.askForClick(cmd, keyword: keyword, ticket: ticket) {
+                        session.work.async { dispatch(target, process: owner) }
+                    }
+                }
+                return
             } else {
                 guard self.generation == ticket else { return }
                 if let scoped {
-                    guard self.surfaceEpoch == surface, self.displayStillShared(scoped.mapping.display) else {
-                        DispatchQueue.main.async { self.finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none")) }
-                        return
+                    if self.surfaceEpoch == surface, self.displayStillShared(scoped.mapping.display) {
+                        out = scoped.perform(command)
+                    } else {
+                        out = ExecOutcome(ok: false, error: "stale_target", via: "none")
                     }
-                    out = scoped.perform(command)
                 } else {
                     out = backend.execute(command, mapping: mapping, directPixels: directPixels,
                                       commandID: liveID, afterClick: cmd.after_click,
-                                      folder: folder, singleWindow: windowCheck)
+                                      folder: folder, reviewedProcess: owner, singleWindow: windowCheck)
                 }
             }
-            DispatchQueue.main.async {
-                guard self.generation == ticket else { return }
-                if out.ok, scoped != nil, command.isShow { self.show(command, mapping: mapping, outcome: out) }
-                self.finish(cmd, out)
+            let show = scoped != nil && command.isShow
+            self.onMainIfCurrent(ticket) { session in
+                if out.ok, show { session.show(command, mapping: mapping, outcome: out) }
+                session.finish(cmd, out)
+            }
+        }
+        work.async { dispatch(nil) }
+    }
+
+    // A stop can retire the command between the worker's check and the UI callback.
+    private func onMainIfCurrent(_ ticket: UUID, _ apply: @escaping @MainActor (ClientSession) -> Void) {
+        DispatchQueue.main.async {
+            guard self.generation == ticket else { return }
+            apply(self)
+        }
+    }
+
+    private func askForClick(_ cmd: WireCommand, keyword: String, ticket: UUID, proceed: @escaping () -> Void) {
+        let refusal = ExecOutcome(ok: false, error: "local_ax_guard_cancelled", via: "none")
+        guard let model = overlay?.model, model.confirm == nil, skydive else {
+            finish(cmd, refusal)
+            return
+        }
+        let id = UUID().uuidString
+        let seconds = max(1, Self.confirmWait(requested: LocalAXGuard.defaultCountdown, limit: confirmCountdown))
+        let summary = tr("要点击含「\(keyword)」的控件吗？", "Click the control containing “\(keyword)”?")
+        localReview = (id, { [weak self] ok in
+            guard let self, self.generation == ticket else { return }
+            if ok, self.skydive, let frame = cmd.frame_seq.flatMap({ self.frames[$0] }), frame == self.latest {
+                proceed()
+            } else {
+                self.finish(cmd, refusal)
+            }
+        })
+        model.requestConfirm(id: id, summary: summary, countdown: seconds, manualOnly: true)
+        events.confirmationShown(ConfirmRequest(confirmID: id, cmdID: cmd.cmd_id, summary: summary, countdown: seconds))
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
+            guard let self, self.localReview?.id == id else { return }
+            if self.overlay?.model.confirm?.id == id {
+                self.overlay?.model.answerConfirm(false)
+            } else {
+                self.localReview = nil
+                self.finish(cmd, refusal)
             }
         }
     }
@@ -2560,9 +2772,21 @@ public final class ClientSession {
     func finish(_ cmd: WireCommand, _ out: ExecOutcome) {
         guard inFlight?.cmd_id == cmd.cmd_id else { return }  // NACKed meanwhile
         inFlight = nil
+        // A queued keystroke may depend on focus from this click.
+        if skydive, !out.ok, !queue.isEmpty {
+            let skipped = queue
+            queue.removeAll()
+            let stale = ExecOutcome(ok: false, error: "stale_target", via: "none")
+            send(EventType.commandResults, CommandResults(results: skipped.map { commandResult($0, stale) }))
+        }
         busy = !queue.isEmpty
         reports.finished(cmd.cmd_id, at: clock.now())
         send(EventType.commandResults, CommandResults(results: [commandResult(cmd, out)]))
+        if skydiveSamplingActive {
+            let realAction = out.ok && out.via != "noop" && out.via != "overlay" && out.via != "none"
+            capturer?.noteSkydiveBoundary(after: realAction ? (out.postedAt ?? clock.now()) : nil,
+                                          allowUnchanged: realAction)
+        }
         // The local note may name another app: log and show it, never send it.
         // While the model may see StarDive the pill can land in a frame, so
         // it then shows the error without the name.
@@ -2587,6 +2811,20 @@ public final class ClientSession {
         let announce = !announcedStopHint
         announcedStopHint = true
         model.showStoppedHint(announce: announce)
+    }
+
+    // The listen-only tap runs before AppKit delivers the approval click.
+    // While waiting, allow pointing at the card and clicking our own UI.
+    // Outside clicks, drags, scrolling, typing and Escape still interrupt.
+    func isReviewInteraction(_ decision: InputArbiter.Decision, _ input: ObservedInput) -> Bool {
+        guard decision == .interrupt, let review = localReview,
+              overlay?.model.confirm?.id == review.id else { return false }
+        if input.kind == .mouseMove { return true }
+        guard input.kind == .mouseDown, let x = input.x, let y = input.y else { return false }
+        if overlay?.model.pillRect?.contains(CGPoint(x: x, y: y)) == true { return true }
+        let location = CGPoint(x: x, y: CGDisplayBounds(CGMainDisplayID()).height - y)
+        let number = NSWindow.windowNumber(at: location, belowWindowWithWindowNumber: 0)
+        return number > 0 && NSApp?.window(withWindowNumber: number) != nil
     }
 
     func userInput(_ d: InputArbiter.Decision) {
@@ -2641,6 +2879,10 @@ public final class ClientSession {
         inFlight = nil
         busy = false
         generation = UUID()
+        if let review = localReview, overlay?.model.confirm?.id == review.id {
+            overlay?.model.answerConfirm(false)
+        }
+        localReview = nil
         windowProofs.removeAll()
         readingAnswerID = nil
         reports.discardRead()
@@ -2668,6 +2910,7 @@ public final class ClientSession {
             released = exec.releaseAll()
         }
         guard let scope else { return }
+        if skydiveSamplingActive, !stopped { capturer?.noteSkydiveBoundary() }
         if forceNack || interruptPlan || !ids.isEmpty || scope == .escape || !released.isEmpty {
             if scope == .userInput {
                 if seedLive {
@@ -2744,6 +2987,7 @@ public final class ClientSession {
 /// Records the same coarse state used by the existing half-second publisher.
 struct ClientStateReports {
     var last: ClientState?
+    var lastSentAt = 0.0
     private(set) var command: String?
     private var refreshAfter: Double?
     private var observation: ProcessIdentity?

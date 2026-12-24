@@ -495,6 +495,8 @@ def live_problem(code, message, refusal=None):
         "当前任务已变化，请重新说明需求。",
     ):
         return message
+    if code == "max_turns":
+        return max_turns_notice(message)
     return {
         "voice_task": "本次语音指令未提交，请核对当前任务。",
         "instant": "快捷操作未得到执行确认，请核对目标窗口。",
@@ -590,6 +592,19 @@ REASONS = {
     "max_turns": "已达到操作步数上限，请核对结果。",
     "refused": "操作被拒绝，未确认最终效果。",
 }
+
+MAX_TURNS_RE = re.compile(r"\bStopped after (\d+) turns?\b(?:\s*\(extended (\d+)\))?", re.I)
+
+
+def max_turns_notice(message):
+    match = MAX_TURNS_RE.search(message or "")
+    if not match:
+        return REASONS["max_turns"]
+    turns = int(match.group(1))
+    extended = int(match.group(2)) if match.group(2) else 0
+    if extended > 0:
+        return f"已执行 {turns} 步（已自动延长 {extended} 步），仍未完成，请核对当前画面。"
+    return f"已执行 {turns} 步，达到当前步数上限，请核对当前画面。"
 
 
 def terminal(output, code):
@@ -696,6 +711,8 @@ class Task:
                 raise Failure(self.failure)
         if state != "done":
             self.record("stopped_after_approval" if state == "approval_stale" else state)
+            if state == "max_turns" and self.failure:
+                raise Failure(self.failure)
             if state in ("refused", "task_stopped") and self.refusal in REFUSAL_DETAILS:
                 raise Failure(REFUSAL_DETAILS[self.refusal])
             raise Failure(REASONS[state])
@@ -1045,7 +1062,9 @@ class Task:
                 emit("step", verb="待确认位置", point=msg.get("point"), surface=msg.get("surface"))
             elif event == "problem":
                 self.problem_code = msg.get("code")
-                self.failure = problem(text, self.provider)
+                self.failure = (
+                    max_turns_notice(text) if self.problem_code == "max_turns" else problem(text, self.provider)
+                )
                 if self.live_id and self.provider == "raixis":
                     self.record("live_turn_error")
                     if self.problem_code == "timeout":
@@ -1623,11 +1642,36 @@ def run(req, extra=b""):
             current=current,
             files=out.get("files", 0),
         )
+    if op == "update_download":
+        return download_windows_installer(req)
+    if op == "history":
+        return handle_history(req)
+    if op == "diagnostic_report":
+        return build_diagnostic_report(req)
     if op == "screens":
         return screens()
     if op == "apps":
         return apps()
-    if op in ("task", "live"):
+    if op == "task":
+        started = time.time()
+        try:
+            res = Task(extra).run(req)
+        except Failure as exc:
+            record_history_entry(
+                req,
+                status="stopped" if str(exc).startswith(("已停止", "已取消", "已连续")) else "error",
+                result=str(exc),
+                started=started,
+            )
+            raise
+        record_history_entry(
+            req,
+            status="needs_input" if res.get("needs_input") else "done",
+            result=str(res.get("text") or ""),
+            started=started,
+        )
+        return res
+    if op == "live":
         return Task(extra).run(req)
     if op == "voice":
         timeline = Timeline("voice")
@@ -1642,6 +1686,206 @@ def run(req, extra=b""):
         finally:
             timeline.close()
     return account(op, extra)
+
+
+WINDOWS_INSTALLER_NAME = "StarDive-windows-x64.exe"
+WINDOWS_PUBLISHER = "Beijing Starixs Technology Co., Ltd"
+HISTORY_LIMIT = 60
+
+
+def _history_path():
+    return Path.home() / ".stardive" / "task-history.json"
+
+
+def _load_history():
+    path = _history_path()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def _save_history(entries):
+    path = _history_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(entries[:HISTORY_LIMIT], ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def record_history_entry(req, *, status, result, started):
+    try:
+        from freefall.redact import redact
+
+        title = redact(str(req.get("text") or "").strip())[:200]
+        if not title:
+            return
+        entry = dict(
+            id=f"{int(started * 1000)}-{os.getpid()}",
+            title=title,
+            status=status,
+            mode=str(req.get("mode") or "dry-run"),
+            provider=str(req.get("provider") or "raixis"),
+            scope=str(req.get("label") or req.get("scope") or ""),
+            result=redact(str(result or "").strip())[:600],
+            startedAt=int(started * 1000),
+            durationMs=max(0, int((time.time() - started) * 1000)),
+        )
+        items = _load_history()
+        items.insert(0, entry)
+        _save_history(items)
+    except Exception:
+        pass
+
+
+def handle_history(req):
+    action = req.get("action") or "list"
+    if action == "clear":
+        try:
+            _save_history([])
+        except OSError:
+            raise Failure("无法清空任务记录，请检查本机存储权限。") from None
+        return dict(items=[])
+    if action == "list":
+        return dict(items=_load_history())
+    raise Failure("不支持的任务记录操作。")
+
+
+def _verify_windows_installer(file_path, expected_version):
+    script = (
+        "$ErrorActionPreference='Stop';"
+        "$s=Get-AuthenticodeSignature -LiteralPath $env:STARDIVE_INSTALLER;"
+        "if($s.Status -ne 'Valid' -or !$s.TimeStamperCertificate -or "
+        "$s.SignerCertificate.GetNameInfo('SimpleName',$false) -cne 'Beijing Starixs Technology Co., Ltd'){exit 1};"
+        "if((Get-Item -LiteralPath $env:STARDIVE_INSTALLER).VersionInfo.FileVersion -ne ($env:STARDIVE_VERSION + '.0')){exit 2};"
+        "exit 0"
+    )
+    ps_exe = (
+        Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    )
+    env = {
+        **os.environ,
+        "STARDIVE_INSTALLER": str(file_path),
+        "STARDIVE_VERSION": expected_version,
+    }
+    proc = sp.run(
+        [str(ps_exe), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+        env=env,
+        capture_output=True,
+        timeout=60,
+        creationflags=getattr(sp, "CREATE_NO_WINDOW", 0),
+    )
+    if proc.returncode != 0:
+        raise Failure("安装包数字签名或版本号校验未通过，已自动删除。")
+
+
+def download_windows_installer(req):
+    from freefall import __version__, hotfix, update
+
+    st = hotfix.runtime_status(brain_dir=ROOT / "brain")
+    current = st["effective_version"] or __version__
+    cur4 = hotfix.parse_version4(current)
+    base_current_3 = f"{cur4[0]}.{cur4[1]}.{cur4[2]}"
+    expected = str(req.get("version") or "").strip()
+    if expected and not re.fullmatch(r"\d+\.\d+\.\d+", expected):
+        raise Failure("无效的目标版本号。")
+
+    desktop_feeds = [
+        update.Feed.starixs_mirror(update.OFFICIAL_OSS_BASE + "/windows"),
+        update.Feed.starixs_mirror(update.OFFICIAL_MIRROR_BASE + "/windows"),
+    ]
+    checked = None
+    active_feed = None
+    last_err = None
+    for idx, feed in enumerate(desktop_feeds):
+        try:
+            checked = update.check(base_current_3, "windows-x64", feed=feed)
+            active_feed = feed
+            break
+        except update.UpdateError as exc:
+            if not exc.recoverable or idx == len(desktop_feeds) - 1:
+                raise Failure(f"检查安装包失败：{exc}") from None
+            last_err = exc
+    if checked is None or active_feed is None:
+        raise Failure(f"检查安装包失败：{last_err or '无法连接更新服务'}")
+    if checked.get("status") != "available":
+        raise Failure("当前已是最新版本，无需下载安装包。")
+    asset = checked.get("asset") or {}
+    version = str(checked.get("version") or "")
+    if asset.get("name") != WINDOWS_INSTALLER_NAME or asset.get("publisher") != WINDOWS_PUBLISHER:
+        raise Failure("更新清单中的安装包名称或发布者不受信任，已取消下载。")
+    if expected and version != expected:
+        raise Failure(f"线上最新版本已更新为 {version}，请重新检查更新后再下载。")
+
+    out_dir = Path.home() / ".stardive" / "updates" / version
+    out_dir.mkdir(parents=True, exist_ok=True)
+    last_pct = [-1]
+
+    def on_progress(got, total):
+        pct = int(got * 100 // max(total, 1))
+        if pct != last_pct[0]:
+            last_pct[0] = pct
+            emit("update_progress", got=int(got), total=int(total), percent=pct, version=version)
+
+    try:
+        saved = update.download(base_current_3, out_dir, "windows-x64", feed=active_feed, progress=on_progress)
+    except update.UpdateError as exc:
+        raise Failure(f"下载安装包失败：{exc}") from None
+    saved_asset = saved.get("asset") or {}
+    final_path = Path(saved.get("path") or "")
+    if (
+        saved.get("version") != version
+        or saved_asset.get("name") != WINDOWS_INSTALLER_NAME
+        or saved_asset.get("publisher") != WINDOWS_PUBLISHER
+        or final_path.resolve() != (out_dir / WINDOWS_INSTALLER_NAME).resolve()
+    ):
+        final_path.unlink(missing_ok=True)
+        raise Failure("下载完成后文件校验不匹配，已删除。")
+    try:
+        _verify_windows_installer(final_path, version)
+    except Exception:
+        final_path.unlink(missing_ok=True)
+        raise
+    receipt = dict(
+        version=version,
+        name=WINDOWS_INSTALLER_NAME,
+        sha256=saved_asset.get("sha256"),
+        size=saved_asset.get("size"),
+        publisher=WINDOWS_PUBLISHER,
+    )
+    (out_dir / "verified.json").write_text(json.dumps(receipt, ensure_ascii=False, indent=2), encoding="utf-8")
+    return dict(
+        status="downloaded",
+        version=version,
+        sha256=saved_asset.get("sha256"),
+        size=saved_asset.get("size"),
+        path=str(final_path),
+    )
+
+
+def build_diagnostic_report(req):
+    import platform as _plat
+    from freefall import __version__, hotfix
+
+    st = hotfix.runtime_status(brain_dir=ROOT / "brain")
+    lines = [
+        "StarDive Diagnostic Report (Windows)",
+        f"edition: {'official' if is_official_build() else 'open-source'}",
+        f"effective_version: {st.get('effective_version') or __version__}",
+        f"bundled_version: {st.get('bundled_version') or __version__}",
+        f"patch_version: {st.get('patch_version') or 'none'}",
+        f"patch_healthy: {bool(st.get('patch_healthy'))}",
+        f"os: {_plat.system()} {_plat.release()} ({_plat.machine()})",
+        f"python: {sys.version.split()[0]}",
+        f"mode: {req.get('mode') or 'unknown'}",
+        f"provider: {req.get('provider') or 'unknown'}",
+        f"scope: {req.get('scope') or 'unknown'}",
+        f"speech: {req.get('speech') or 'unknown'}",
+        f"confirm_risky: {bool(req.get('confirmRisky', True))}",
+        "excluded: API keys, prompt text, screenshots, personal notes",
+    ]
+    return dict(report="\n".join(lines))
 
 
 def speech_language(req):

@@ -23,6 +23,8 @@
 pub mod background;
 pub mod brain;
 pub mod catalog;
+pub mod cdp;
+pub mod draw;
 pub mod frame;
 pub mod hooks;
 pub mod keys;

@@ -275,6 +275,23 @@ def _stopped_summary(result) -> str:
     return result.summary
 
 
+def _max_turns_outcome(result) -> str:
+    """Sanitized continuation context when a planned task stops at its turn cap."""
+    turns = getattr(result, "turns", 0) or 0
+    ext = getattr(result, "extensions", 0) or 0
+    actions = getattr(result, "progress_actions", None) or []
+    parts = [f"{turns} {'turn' if turns == 1 else 'turns'}"]
+    if ext > 0:
+        parts.append(f"extended {ext}")
+    if actions:
+        sanitized = ", ".join(redact(a) for a in actions[-6:])
+        parts.append(f"ran: {sanitized}")
+    parts.append(
+        "verify current screen before continuing and do not repeat any already-completed send, payment, or deletion"
+    )
+    return f"not finished (max_turns, {'; '.join(parts)})"
+
+
 def failure_message(result) -> str:
     """What the user sees when a planned task ends without `done`: the
     status in plain words, plus the error when there is one (keys scrubbed,
@@ -289,7 +306,9 @@ def failure_message(result) -> str:
             text = "Task failed" + (f": {reason}" if reason else "")
     elif result.status == "max_turns":
         unit = "turn" if result.turns == 1 else "turns"
-        text = f"Stopped after {result.turns} {unit} without finishing"
+        ext = getattr(result, "extensions", 0) or 0
+        extra = f" (extended {ext})" if ext > 0 else ""
+        text = f"Stopped after {result.turns} {unit}{extra} without finishing"
     elif result.status == "timeout":
         text = "Task exceeded its time limit"
     elif result.status == "stuck" and (result.error or "").startswith((MIXED_STUCK, UNREAD_STUCK, REFUSED_STUCK)):
@@ -365,6 +384,9 @@ TALK_PACKET_GAP_S = 12.0
 
 
 class Session:
+    private_click_negotiated = False
+    private_table_span = None
+
     def __init__(self, cfg, ws=None, task_ids=None):
         self.ws = ws
         self.local = ws is None
@@ -589,6 +611,7 @@ class Session:
     async def label(self, value, *, nack_id=None):
         if value in ("Paused", "Listening"):
             self.held.clear()
+            self.private_table_span = None
         # Two stops can bracket new PCM even when the label has not changed.
         if value != self.status or (value == "Paused" and "audio.fallback_id" in self.capabilities):
             self.status = value
@@ -692,6 +715,16 @@ class Session:
                 self.capabilities.add("draw")
                 if os.environ.get("STARDIVE_LIVE") == "1" and self.cfg.provider.startswith("ark:"):
                     self.capabilities.add("seed.direct")
+                if (
+                    self.private_capture
+                    and capture == "app"
+                    and "input.private_click" in self.capabilities
+                    and self.ring.newest() is None
+                ):
+                    from .windows_click import PRIVATE_CLICK_MAX_FRAMES
+
+                    self.private_click_negotiated = True
+                    self.ring = FrameRing(max(self.cfg.ring_size, PRIVATE_CLICK_MAX_FRAMES))
         if data.get("app_notes") is False:
             self.app_notes = False
         if data.get("instructions") is False:
@@ -836,6 +869,7 @@ class Session:
                 table = self.elements.latest
                 if invalidated and table is not None and table.frame_seq >= seq:
                     self.elements.clear()
+                    self.private_table_span = None
         if self._frame_generation:
             meta["hold_generation"] = self._frame_generation if self.frames_held is None else -1
         pushed = self.ring.push(
@@ -1171,7 +1205,14 @@ class Session:
                     "display" in d and (type(d["display"]) is not int or not 0 <= d["display"] <= 0xFFFFFFFF)
                 ):
                     raise ValueError("invalid frame metadata")
-                for f in self.ring.latest(self.cfg.ring_size):
+                from .windows_click import PRIVATE_CLICK_MAX_FRAMES
+
+                limit = (
+                    max(self.cfg.ring_size, PRIVATE_CLICK_MAX_FRAMES)
+                    if self.private_click_negotiated
+                    else self.cfg.ring_size
+                )
+                for f in self.ring.latest(limit):
                     if f.seq == d["seq"]:
                         f.meta.update(
                             {k: d[k] for k in ("display", "scale", "changed_rect", "region", "windows") if k in d}
@@ -1379,7 +1420,21 @@ class Session:
                 # that app's elements and nothing else (PROTOCOL.md).
                 if not self.target_app or self.local:
                     raise ValueError("element tables need a client with a target app")
-                self.elements.receive(d, ordered=True)
+                # The client starts its chain in live mode. An in-flight
+                # command can still change focus before its acknowledgement.
+                if not (
+                    self.private_click_negotiated
+                    and self.mode == "background"
+                    and self.live is not None
+                    and self.sent_cmd_id not in self.pending
+                ):
+                    self.elements.receive(d, ordered=True)
+                else:
+                    before_table = self.elements.latest
+                    before_received = self.elements.received
+                    self.elements.receive(d, ordered=True)
+                    if self.elements.received > before_received:
+                        self._note_private_table(before_table, d["frame_seq"], d.get("unchanged") is True)
             case "task.activate" | "task.dismiss" | "task.finish":
                 task = self._lookup_task(d["task_id"])
                 if task is None:
@@ -1400,6 +1455,22 @@ class Session:
                     await self.publish_tasks()
             case _:
                 raise ValueError("unknown event")
+
+    def _note_private_table(self, before_table, seq: int, unchanged: bool) -> None:
+        current = self.elements.latest
+        if current is None or current.truncated:
+            self.private_table_span = None
+            return
+        span = self.private_table_span
+        if span is not None and seq <= span[2]:
+            self.private_table_span = (None, span[2], span[2])
+        elif unchanged and current is before_table:
+            if span is not None and span[0] is current and seq == span[2] + 1:
+                self.private_table_span = (current, span[1], seq)
+            else:
+                self.private_table_span = (current, seq, seq)
+        else:
+            self.private_table_span = (current, seq, seq)
 
     def draw_event(self, d):
         """`draw.event` from the client: the user cleared or dismissed drawings,
@@ -1530,6 +1601,12 @@ class Session:
         sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider))
         sink.sync_held()
         guide = self.mode == "guide"
+        gate = WireGate(
+            self,
+            decision,
+            direct=self.direct_live_client and (current_action.get() is not None or live_step is not None),
+        )
+        sink.gate = gate
         b = SessionBrain(
             provider=model or get_provider(provider or cfg.provider, cfg),
             decider=decision,
@@ -1537,11 +1614,7 @@ class Session:
             executor=sink,
             clock=self.clock,
             tasks=self.tasks,
-            gate=WireGate(
-                self,
-                decision,
-                direct=self.direct_live_client and (current_action.get() is not None or live_step is not None),
-            ),
+            gate=gate,
             printer=lambda _: None,
             pointer=None if guide else self.pointer(),  # the pointer lane clicks: never in Guide
             elements=self.elements if self.target_app and not self.local else None,
@@ -1554,7 +1627,8 @@ class Session:
             frame_ready=lambda f: self._frame_ready(f, self._fresh_cutoff),
             config=BrainConfig(
                 dry_run=self.mode == "dry-run",
-                max_turns=cfg.turns_for(self.mode),
+                max_turns=cfg.turn_limits_for(self.mode)[0],
+                max_turns_hard=cfg.turn_limits_for(self.mode)[1],
                 max_seconds=cfg.max_seconds,
                 max_tokens=cfg.max_tokens,
                 frames_per_turn=cfg.frames_per_turn,
@@ -2163,6 +2237,7 @@ class Session:
             raise ValueError("invalid frames_held")
         if self.frames_held is None:
             self._frame_generation += 1
+            self.private_table_span = None
             if self.display_inbox:
                 self.display_inbox.clear()
         self.frames_held = (reason, self.frames_held[1] if self.frames_held else self.clock.now())
@@ -2416,7 +2491,10 @@ class Session:
                 trace("feedback", cause=job.voice_cause)
             if t.id in self._conversation_tasks and self._conversation_tasks[t.id] == self.voice_context.owner:
                 summary = (result.summary or "").strip()
-                self.voice_context.remember("task", f"{t.title[:300]} — {result.status} {summary[:400]}")
+                voice_outcome = (
+                    _max_turns_outcome(result) if result.status == "max_turns" else f"{result.status} {summary[:400]}"
+                )
+                self.voice_context.remember("task", f"{t.title[:300]} — {voice_outcome[:400]}")
                 if (
                     result.status in ("done", "asked")
                     and not options
@@ -2434,13 +2512,16 @@ class Session:
                 del self._guide_history_times[:-GUIDE_HISTORY]
             else:
                 said = " ".join(b.said[-2:])
-                outcome = result.summary or said or result.status
-                if result.status != "done":
-                    outcome = (
-                        f"not finished ({result.status}); {outcome}"
-                        if outcome != result.status
-                        else f"not finished ({result.status})"
-                    )
+                if result.status == "max_turns":
+                    outcome = _max_turns_outcome(result)
+                else:
+                    outcome = result.summary or said or result.status
+                    if result.status != "done":
+                        outcome = (
+                            f"not finished ({result.status}); {outcome}"
+                            if outcome != result.status
+                            else f"not finished ({result.status})"
+                        )
                 self.remember(t, outcome)
             if self.desktop_memory is not None:
                 self.desktop.save_context(self)
@@ -2833,7 +2914,7 @@ class Session:
             and isinstance(spec, str)
             and split_spec(spec)[0] == "qwen-direct"
         ):
-            reason = "录制需要使用 macOS 开源版 StarDive 启动的本机服务，并选择 Skydive 模式。"
+            reason = "录制需要使用 macOS 开源版 StarDive 启动的本机服务，并在语音设置中选择「多步任务」。"
             await self.emit("live.state", on=False, error=reason)
             raise LiveStartError(reason)
         if not spec or (
@@ -2856,7 +2937,7 @@ class Session:
         if spec == RAIXIS_SKYDIVE and not (
             self.owner and raixis_auth.is_raixis_provider(cfg.provider) and is_ark_live_spec(cfg.provider)
         ):
-            reason = "Skydive 需要由本机所有者使用锐识桌面模型启动。"
+            reason = "请在本机 StarDive 中登录锐识账号后开启实时语音。"
             await self.emit("live.state", on=False, provider=spec, error=reason)
             raise LiveStartError(reason)
         if voice_stays_local(cfg) and split_spec(spec)[0] != "fake":
@@ -2878,7 +2959,7 @@ class Session:
                 error=f"{why}: Live mode would stream your voice to its model",
             )
             if spec == RAIXIS_SKYDIVE:
-                raise LiveStartError("Skydive is off while voice stays on this Mac")
+                raise LiveStartError("Live voice is off while audio stays on this Mac")
             if spec in REALTIME_SPECS:
                 raise LiveStartError("Seed-Realtime is off while voice stays on this Mac")
             raise ValueError("live mode is off while voice stays on this Mac")
@@ -3054,7 +3135,12 @@ class Session:
                     self._skydive_start = None
                 # Say why (no key, a dead proxy) instead of a bare "cannot start".
                 # redact() scrubs URL credentials and the proxy passwords in use.
-                reason = " ".join(redact(f"{type(exc).__name__}: {exc}").split())[:300]
+                detail = (
+                    str(exc)
+                    if candidate == RAIXIS_SKYDIVE and isinstance(exc, ProviderError)
+                    else f"{type(exc).__name__}: {exc}"
+                )
+                reason = " ".join(redact(detail).split())[:300]
                 if self.owner and isinstance(exc, MissingLiveKey):
                     reason = f"Add {exc.account} in Settings > Models > API keys, then try Live again."
                 first_reason = first_reason or reason
@@ -3095,6 +3181,7 @@ class Session:
         opening, self._skydive_start = self._skydive_start, None
         agent, self.live = self.live, None
         self.click_history = None
+        self.private_table_span = None
         if agent is None:
             # Retire the unpublished attempt before yielding. No commands can
             # originate from it, and the client waits for a provider-matched off.
@@ -3237,11 +3324,17 @@ class Session:
                 action = current_action.get()
                 if action and not action.valid():
                     return ["denied: stale_view"]
+                from .windows_click import is_plain_left_click_line
+
                 windows_step = step is not None and self.platform == "windows"
                 if step and (
                     len(lines) != 1
                     or self.local
-                    or not step.valid(self, windows_click=windows_step and lines[0].startswith("click "))
+                    or not step.valid(
+                        self,
+                        windows_click=windows_step and lines[0].startswith("click "),
+                        private_click=windows_step and is_plain_left_click_line(lines[0]),
+                    )
                 ):
                     return ["denied: stale_view"]
                 brain = self.brain(direct=True, live_step=step) if step else self.brain(direct=True)
@@ -3307,6 +3400,7 @@ class Session:
             self.control_question = None
             self.stopping = True
             self._invalidate_observations()
+            self.private_table_span = None
             if self.display_inbox:
                 self.display_inbox.clear()
             try:
@@ -3530,6 +3624,8 @@ class Session:
                         # withdrawn while the cancelled transcription drains.
                         self.idle()
                         self.validate_mode(mode)
+                    if mode != self.mode:
+                        self.private_table_span = None
                     self.mode = mode
                     return dict(mode=self.mode)
             case "stop":
