@@ -65,7 +65,7 @@ extension SettingsView {
             }
         }
         PreferenceGroup(tr("中断与取消", "Stop and dismiss"), icon: "stop.circle") {
-            PreferenceRow(tr("立即停止所有任务", "Stop everything")) {
+            PreferenceRow(tr("暂停聆听并停止任务", "Pause listening & stop tasks")) {
                 StopShortcutHint()
             }
             PreferenceRow(tr("另一组停止快捷键", "Also stop with")) {
@@ -77,6 +77,10 @@ extension SettingsView {
                 SeedKeycap(text: "Return"); SeedKeycap(text: "Esc")
             }
             if let note = state.shortcutNote { PreferenceHint(note, color: P.danger) }
+            if state.automaticIslandVoice, let key = state.workingOpenShortcut {
+                PreferenceHint(tr("暂停聆听后小岛片刻后会自动收起；按 \(key.display) 唤起小岛即可解除暂停并恢复聆听。",
+                                  "The island hides automatically after pausing; press \(key.display) to summon it and resume listening."))
+            }
         }
     }
 

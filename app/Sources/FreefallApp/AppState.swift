@@ -961,6 +961,7 @@ final class AppState: ObservableObject {
     var quitApp: () -> Void = {}
     var releaseCommandFocus: () -> Void = {}
     var dismissIsland: () -> Void = {}
+    var onEscapePause: () -> Void = {}
     var arkPermissionNote: String? { disclosureAccepted ? nil : tr("请先确认画面和语音的数据去向。", "Confirm who receives your screen and voice first.") }
     func retryArkAccess() {
         if needsScreenPermissionHelp {
@@ -1115,6 +1116,20 @@ final class AppState: ObservableObject {
             endAudioCapture()
             overlay.model.setMicLevel(0)
         }
+    }
+
+    /// Double-Esc pause/stop shortcut: cancels any active task, approval, or
+    /// capture input and—when continuous voice was active or starting—marks
+    /// listening paused so the island stays on the unified paused pill instead
+    /// of falling back to any legacy resting view.
+    func handleEscapePause() {
+        let wasVoiceActive = live || awaitingLiveStart || wantsLive
+        cancelCaptureInput()
+        if label == .thinking || label == .working { label = .paused }
+        if usesUnifiedIsland && wasVoiceActive {
+            listeningPaused = true
+        }
+        onEscapePause()
     }
     /// One line about the brain: who runs it, or what went wrong, in plain words.
     @Published var brainNote: String?
@@ -2290,7 +2305,7 @@ final class AppState: ObservableObject {
         }
         s.events.stoppedInput = { [weak self, weak s] in
             guard let self, let s, self.session === s else { return }
-            self.cancelCaptureInput()
+            self.handleEscapePause()
         }
         s.acceptsLiveCaption = { [weak self, weak s] in
             guard let self, let s else { return false }
@@ -3075,9 +3090,19 @@ final class AppState: ObservableObject {
         }
     }
 
-    var canInvokeLive: Bool {
-        onboarded && !firstLook && automaticIslandVoice && !listeningPaused && !canStop && !waitingForDecision
+    var canResumeFromInvoke: Bool {
+        onboarded && !firstLook && automaticIslandVoice && !canStop && !waitingForDecision
             && !needsRaixisSignIn && !needsScreenPermissionHelp && arkCaptureIssue != ScreenCapturer.sharingStopped
+    }
+
+    var canInvokeLive: Bool {
+        canResumeFromInvoke && !listeningPaused
+    }
+
+    /// Explicit user invoke (such as the global summon shortcut) lifts a prior
+    /// pause so the island immediately resumes listening.
+    func clearListeningPause() {
+        listeningPaused = false
     }
 
     /// Returns false when automatic voice wake could not start because no
