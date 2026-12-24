@@ -163,6 +163,23 @@ def test_media_and_pacing(peer, monkeypatch):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(
+    "size,expected",
+    [
+        ((2880, 1800), (1152, 720)),
+        ((2881, 1801), (1152, 720)),
+        ((900, 2400), (720, 1920)),
+        ((900, 900), (720, 720)),
+    ],
+)
+def test_frame_picture_is_bounded_by_its_short_edge(size, expected):
+    out = io.BytesIO()
+    Image.new("RGB", size, "#f0f4f7").save(out, "JPEG", quality=85)
+    picture = base64.b64decode(seed._jpeg(out.getvalue()))
+    with Image.open(io.BytesIO(picture), formats=["JPEG"]) as image:
+        assert image.size == expected
+
+
 def test_seed_frame_pacing_counts_a_blocking_send_from_its_start(monkeypatch):
     async def run():
         clock = {"now": 0.0}
