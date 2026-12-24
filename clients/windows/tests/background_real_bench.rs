@@ -20,11 +20,12 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::Input;
+use freefall_client_core::backend::{Accessibility, Input};
 use freefall_client_core::lines::Button;
 use freefall_client_core::plan::PlannedEvent;
 use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::Mode;
+use freefall_windows::win::ax::WinAx;
 use freefall_windows::win::input::WinInput;
 use freefall_windows::win::probe;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
@@ -572,6 +573,101 @@ fn real_app_background_benchmark_suite() {
     let tmp_root = PathBuf::from(r"I:\StarDive\tmp\task-win-bg-chord-cdp");
     let _ = std::fs::create_dir_all(&tmp_root);
 
+    // Spawn foreground anchor first so Feishu & subsequent targets stay strictly in background.
+    let (mut anchor_hwnd, _) = spawn_foreground_anchor(&mut guard);
+
+    // =========================================================================
+    // CASE 0: Real Running Feishu (Feishu.exe, Electron WITHOUT debug port)
+    // Strictly non-destructive: Quick Search (Ctrl+K) -> type -> Ctrl+A ->
+    // Backspace -> Escape (never sends any message, never restarts Feishu).
+    // =========================================================================
+    println!("\n=== CASE 0: Real Running Feishu (Background, Non-Destructive) ===");
+    let feishu_binding_opt = freefall_windows::win::prepare_target("Feishu", None, true).ok();
+    let feishu_target = feishu_binding_opt.and_then(|binding| {
+        probe::windows()
+            .into_iter()
+            .find(|(_, info)| info.on_screen && info.owner == binding)
+    });
+    if let Some((fs_hwnd, fs_info)) = feishu_target {
+        let fs_binding = fs_info.owner;
+        ensure_background(&mut guard, &mut anchor_hwnd, fs_binding.pid, false);
+
+        let mut ax = WinAx::new(true).ok();
+        let region = fs_info.rect;
+        let frame = [
+            (region[2].max(1.0) as u32).min(1280),
+            (region[3].max(1.0) as u32).min(1280),
+        ];
+        let count_tree_matches = |ax: &mut Option<WinAx>, needle: &str| -> (usize, bool) {
+            let Some(ax) = ax.as_mut() else {
+                return (0, false);
+            };
+            let Ok(nodes) = ax.tree(fs_binding, region, frame) else {
+                return (0, false);
+            };
+            let table = freefall_client_core::privacy::element_table(&nodes, fs_binding, frame).0;
+            let hit = table.iter().any(|e| {
+                e.value.as_deref().is_some_and(|v| v.contains(needle))
+                    || e.title.as_deref().is_some_and(|t| t.contains(needle))
+            });
+            (table.len(), hit)
+        };
+
+        let (uia_before, _) = count_tree_matches(&mut ax, "StarDive后台测试");
+        let fs_rect = window_rect(fs_hwnd);
+        let (r1, m1, f1, c1) = run_bg_op(&mut input, fs_binding, &press_keys(&["ctrl", "k"]), 180);
+        let (r2, m2, f2, c2) = run_bg_op(
+            &mut input,
+            fs_binding,
+            &[PlannedEvent::Unicode {
+                text: "StarDive后台测试".into(),
+            }],
+            180,
+        );
+        let (uia_after_type, text_seen) = count_tree_matches(&mut ax, "StarDive后台测试");
+        let (r3, m3, f3, c3) = run_bg_op(&mut input, fs_binding, &press_keys(&["ctrl", "a"]), 80);
+        let (r4, m4, f4, c4) = run_bg_op(&mut input, fs_binding, &press_keys(&["backspace"]), 80);
+        let (r5, m5, f5, c5) = run_bg_op(&mut input, fs_binding, &press_keys(&["escape"]), 120);
+        let still_same_process = probe::start_time(fs_binding.pid) == Some(fs_binding.start_time);
+
+        logs.push(OpLog {
+            case: "Case0-Feishu(NoDebugPort)",
+            op: "ctrl+k+type+ctrl+a+esc",
+            via: format!("{r1:?}/{r2:?}/{r3:?}"),
+            ms: m1 + m2 + m3 + m4 + m5,
+            verified: r1.is_ok()
+                && r2.is_ok()
+                && r3.is_ok()
+                && r4.is_ok()
+                && r5.is_ok()
+                && still_same_process
+                && text_seen,
+            detail: format!(
+                "pid={} same_proc={} uia={}->{} text_in_uia={} rect={}x{}",
+                fs_binding.pid,
+                still_same_process,
+                uia_before,
+                uia_after_type,
+                text_seen,
+                fs_rect.right - fs_rect.left,
+                fs_rect.bottom - fs_rect.top
+            ),
+            fg_ok: f1 && f2 && f3 && f4 && f5,
+            cursor_ok: c1 && c2 && c3 && c4 && c5,
+        });
+    } else {
+        logs.push(OpLog {
+            case: "Case0-Feishu(NoDebugPort)",
+            op: "ctrl+k+type+ctrl+a+esc",
+            via: "skipped".into(),
+            ms: 0,
+            verified: false,
+            detail: "Feishu not on_screen (minimized/hidden)".into(),
+            fg_ok: true,
+            cursor_ok: true,
+        });
+    }
+
     // =========================================================================
     // CASE 1: Real Win32 Notepad (C:\Windows\system32\notepad.exe)
     // =========================================================================
@@ -586,8 +682,7 @@ fn real_app_background_benchmark_suite() {
     move_window(np_hwnd, 420, 80, 620, 420);
     let edit_hwnd = find_child_class(np_hwnd, "Edit").expect("notepad Edit child");
 
-    // Spawn foreground anchor AFTER target Notepad so target is strictly in background!
-    let (mut anchor_hwnd, _) = spawn_foreground_anchor(&mut guard);
+    // Put Notepad strictly in background behind our anchor window!
     ensure_background(&mut guard, &mut anchor_hwnd, np_pid, false);
 
     let np_rect = window_rect(np_hwnd);
@@ -842,8 +937,8 @@ fn real_app_background_benchmark_suite() {
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--disable-extensions",
-                &format!("http://127.0.0.1:{http_port}/edge_bg"),
                 &format!("http://127.0.0.1:{http_port}/edge_active"),
+                &format!("http://127.0.0.1:{http_port}/edge_bg"),
             ])
             .spawn()
             .expect("spawn edge");

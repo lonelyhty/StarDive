@@ -45,6 +45,8 @@ pub struct WinInput {
     activated: Option<super::launch::Activation>,
     // Full-screen background typing stays bound to the last successful click.
     clicked: Option<(TargetBinding, isize)>,
+    /// Verified loopback CDP sub-channel cache for Chromium/Electron targets.
+    cdp: super::cdp::CdpClient,
     /// The layout the keys in `held` went down with (public #1561).
     held_layout: keys::HeldLayout<HKL>,
     /// The button mapping for any presses still held in drive mode.
@@ -265,13 +267,28 @@ fn post_background_chord(
     Ok(())
 }
 
-fn background(events: &[PlannedEvent], target: TargetBinding, clicked: Option<isize>) -> Result<&'static str, String> {
+fn background(
+    events: &[PlannedEvent],
+    target: TargetBinding,
+    clicked: Option<isize>,
+    cdp_client: Option<&mut super::cdp::CdpClient>,
+) -> Result<&'static str, String> {
     // An optional, restrictive allow-list for local fixture runs. It cannot
     // authorize input, change a binding or relax the normal ownership checks.
     if let Some(allowed) = std::env::var_os("STARDIVE_BACKGROUND_LIMIT") {
         let id = format!("{}:{}", target.pid, target.start_time);
         if !allowed.to_string_lossy().split(',').any(|item| item == id) {
             return Err("off_target_window".into());
+        }
+    }
+    // Chromium / Electron CDP sub-channel (Background mode only, read-only
+    // discovery of an already-open 127.0.0.1 debug port owned by `target`).
+    // Never kills/restarts any process; falls back smoothly when unavailable.
+    if let Some(client) = cdp_client {
+        match client.try_dispatch(events, target) {
+            super::cdp::CdpOutcome::Dispatched => return Ok("cdp"),
+            super::cdp::CdpOutcome::Refused(err) => return Err(err),
+            super::cdp::CdpOutcome::Fallback => {}
         }
     }
     if let [
@@ -878,7 +895,7 @@ impl Input for WinInput {
             return Err("stale_target".into());
         }
         let id = proof.verify(target).ok_or("focus_unverified")?;
-        background(events, target, Some(id))
+        background(events, target, Some(id), Some(&mut self.cdp))
     }
 
     fn screen_background(&self) -> bool {
@@ -896,7 +913,7 @@ impl Input for WinInput {
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String> {
         match mode {
-            Mode::Background if target.is_some() => background(events, target.unwrap(), None),
+            Mode::Background if target.is_some() => background(events, target.unwrap(), None, Some(&mut self.cdp)),
             Mode::Background => {
                 if std::env::var_os("STARDIVE_DISPLAY").is_none() {
                     return Err("no_target_app".into());
@@ -944,7 +961,7 @@ impl Input for WinInput {
                         (b, id, false)
                     }
                 };
-                let result = background(events, binding, Some(id))?;
+                let result = background(events, binding, Some(id), Some(&mut self.cdp))?;
                 if !is_wheel {
                     self.clicked = Some((binding, id));
                 }
