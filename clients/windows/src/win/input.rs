@@ -6,7 +6,7 @@
 //! on the target's window in Private mode; what the agent holds is tracked
 //! and released (`keys::drive`, `Input::release_all`).
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::Input;
 use freefall_client_core::plan::{Held, PlannedEvent};
@@ -42,6 +42,7 @@ pub struct WinInput {
     held: Held,
     landing: landing::Probe,
     receiver: Option<super::receiver::Proof>,
+    private_frames: super::private_click::Tracker,
     activated: Option<super::launch::Activation>,
     // Full-screen background typing stays bound to the last successful click.
     clicked: Option<(TargetBinding, isize)>,
@@ -51,6 +52,7 @@ pub struct WinInput {
     held_layout: keys::HeldLayout<HKL>,
     /// The button mapping for any presses still held in drive mode.
     swapped: bool,
+    posted_at: Option<Instant>,
 }
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
@@ -58,7 +60,7 @@ fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
 }
 
 /// The window is the bound instance's (same pid, same start time).
-fn owned_by(h: HWND, target: TargetBinding) -> bool {
+pub(super) fn owned_by(h: HWND, target: TargetBinding) -> bool {
     !h.0.is_null() && probe::pid_of(h) == target.pid && probe::start_time(target.pid) == Some(target.start_time)
 }
 
@@ -94,9 +96,11 @@ fn focus_window(target: TargetBinding) -> Result<HWND, String> {
     }
 }
 
-fn post(h: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<(), String> {
+fn post(h: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<Instant, String> {
+    let at = Instant::now();
     // SAFETY: PostMessageW copies the values; the window was checked to be the target's.
-    unsafe { PostMessageW(Some(h), msg, WPARAM(wparam), LPARAM(lparam)) }.map_err(err("post"))
+    unsafe { PostMessageW(Some(h), msg, WPARAM(wparam), LPARAM(lparam)) }.map_err(err("post"))?;
+    Ok(at)
 }
 
 pub(super) fn in_scope(h: HWND) -> bool {
@@ -105,7 +109,7 @@ pub(super) fn in_scope(h: HWND) -> bool {
 
 // For clicks check the actual pixel. MonitorFromWindow only identifies the
 // largest intersection, which can be on the other side of a monitor seam.
-fn scoped(h: HWND, point: Option<POINT>) -> bool {
+pub(super) fn scoped(h: HWND, point: Option<POINT>) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, IsWindowVisible};
     // SAFETY: read-only window queries. A destroyed window fails closed.
     let root = unsafe { GetAncestor(h, GA_ROOT) };
@@ -121,19 +125,36 @@ fn scoped(h: HWND, point: Option<POINT>) -> bool {
     on_selected_display(root, point)
 }
 
-pub(super) fn on_selected_display(root: HWND, point: Option<POINT>) -> bool {
-    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromWindow};
-    let Ok(spec) = std::env::var("STARDIVE_DISPLAY") else {
-        return true;
+pub(super) fn selected_monitor(root: HWND, point: Option<POINT>) -> Option<(isize, [i32; 4])> {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
     };
-    // SAFETY: monitor lookup does not access the target's memory.
+    // SAFETY: read-only monitor lookup and sized MONITORINFO buffer.
     let actual = unsafe {
         match point {
-            Some(p) => windows::Win32::Graphics::Gdi::MonitorFromPoint(p, MONITOR_DEFAULTTONULL),
+            Some(p) => MonitorFromPoint(p, MONITOR_DEFAULTTONULL),
             None => MonitorFromWindow(root, MONITOR_DEFAULTTONULL),
         }
     };
-    !actual.0.is_null() && spec.split(',').next().and_then(|s| s.parse::<isize>().ok()) == Some(actual.0 as isize)
+    if actual.0.is_null() {
+        return None;
+    }
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: valid monitor handle and properly sized MONITORINFO buffer.
+    if !unsafe { GetMonitorInfoW(actual, &mut info) }.as_bool() {
+        return None;
+    }
+    let r = info.rcMonitor;
+    let monitor = (actual.0 as isize, [r.left, r.top, r.right, r.bottom]);
+    let spec = std::env::var("STARDIVE_DISPLAY").ok();
+    winlist::monitor_matches_spec(monitor, spec.as_deref()).then_some(monitor)
+}
+
+pub(super) fn on_selected_display(root: HWND, point: Option<POINT>) -> bool {
+    std::env::var_os("STARDIVE_DISPLAY").is_none() || selected_monitor(root, point).is_some()
 }
 
 // Keep the sender in physical pixels all the way to PostMessageW. Windows
@@ -158,7 +179,7 @@ fn post_background_chord(
     target: TargetBinding,
     mods: background::Modifiers,
     steps: &[background::ChordStep],
-) -> Result<(), String> {
+) -> Result<Option<Instant>, String> {
     if !owned_by(h, target) {
         return Err("off_target_window".into());
     }
@@ -224,39 +245,40 @@ fn post_background_chord(
         }
     });
 
+    let mut posted_at = None;
     let mod_vks = mods.non_alt_vks();
     for &mvk in &mod_vks {
         // SAFETY: pure virtual-key scan mapping.
         let scan = unsafe { MapVirtualKeyW(mvk as u32, MAPVK_VK_TO_VSC) };
         let extended = keys::EXTENDED_VKS.contains(&mvk);
-        post(
+        posted_at = Some(post(
             h,
             background::WM_KEYDOWN,
             mvk as usize,
             background::key_lparam(background::WM_KEYDOWN, scan, extended),
-        )?;
+        )?);
     }
     for step in steps {
         // SAFETY: pure virtual-key scan mapping.
         let scan = unsafe { MapVirtualKeyW(step.vk as u32, MAPVK_VK_TO_VSC) };
         let extended = keys::EXTENDED_VKS.contains(&step.vk);
-        post(
+        posted_at = Some(post(
             h,
             step.msg,
             step.vk as usize,
             background::chord_key_lparam(step.msg, scan, extended, step.alt_down),
-        )?;
+        )?);
     }
     for &mvk in mod_vks.iter().rev() {
         // SAFETY: pure virtual-key scan mapping.
         let scan = unsafe { MapVirtualKeyW(mvk as u32, MAPVK_VK_TO_VSC) };
         let extended = keys::EXTENDED_VKS.contains(&mvk);
-        post(
+        posted_at = Some(post(
             h,
             background::WM_KEYUP,
             mvk as usize,
             background::key_lparam(background::WM_KEYUP, scan, extended),
-        )?;
+        )?);
     }
 
     // Give the target thread's message loop a short bounded window to dequeue
@@ -264,7 +286,7 @@ fn post_background_chord(
     // `SetKeyboardState` holds the chord modifiers active, before `_guard`
     // restores the keyboard state and detaches.
     std::thread::sleep(Duration::from_millis(25));
-    Ok(())
+    Ok(posted_at)
 }
 
 fn background(
@@ -272,7 +294,17 @@ fn background(
     target: TargetBinding,
     clicked: Option<isize>,
     cdp_client: Option<&mut super::cdp::CdpClient>,
-) -> Result<&'static str, String> {
+) -> Result<(&'static str, Option<Instant>), String> {
+    background_with_guard(events, target, clicked, cdp_client, None)
+}
+
+fn background_with_guard(
+    events: &[PlannedEvent],
+    target: TargetBinding,
+    clicked: Option<isize>,
+    cdp_client: Option<&mut super::cdp::CdpClient>,
+    before_dispatch: Option<&dyn Fn() -> Result<(), String>>,
+) -> Result<(&'static str, Option<Instant>), String> {
     // An optional, restrictive allow-list for local fixture runs. It cannot
     // authorize input, change a binding or relax the normal ownership checks.
     if let Some(allowed) = std::env::var_os("STARDIVE_BACKGROUND_LIMIT") {
@@ -286,7 +318,7 @@ fn background(
     // Never kills/restarts any process; falls back smoothly when unavailable.
     if let Some(client) = cdp_client {
         match client.try_dispatch(events, target) {
-            super::cdp::CdpOutcome::Dispatched => return Ok("cdp"),
+            super::cdp::CdpOutcome::Dispatched => return Ok(("cdp", Some(Instant::now()))),
             super::cdp::CdpOutcome::Refused(err) => return Err(err),
             super::cdp::CdpOutcome::Fallback => {}
         }
@@ -307,16 +339,21 @@ fn background(
         };
         // SAFETY: read-only hit test. Revalidate the exact receiver before Invoke.
         let receiver = unsafe { WindowFromPoint(point) };
-        let matches = || {
+        let base_matches = || {
             (unsafe { WindowFromPoint(point) } == receiver)
                 && owned_by(receiver, target)
                 && clicked.is_none_or(|id| receiver.0 as isize == id && scoped(receiver, Some(point)))
         };
-        if !matches() {
+        if !base_matches() {
             return Err("off_target_window".into());
         }
-        if let Some(via) = super::ax::background_press(point, target, matches)? {
-            return Ok(via);
+        if let Some(guard) = before_dispatch {
+            guard()?;
+        }
+        if let Some((via, posted_at)) = super::ax::background_press(point, target, || {
+            base_matches() && before_dispatch.is_none_or(|guard| guard().is_ok())
+        })? {
+            return Ok((via, Some(posted_at)));
         }
     }
     let mut focus = clicked.map(probe::hwnd);
@@ -339,6 +376,8 @@ fn background(
     } else {
         background::messages(events)?
     };
+    let mut checked = false;
+    let mut posted_at = None;
     for m in msgs {
         match m {
             Msg::Mouse { msg, x, y, wparam } => {
@@ -351,7 +390,16 @@ fn background(
                 if !owned_by(h, target) || clicked.is_some_and(|id| h.0 as isize != id) {
                     return Err("off_target_window".into());
                 }
-                post(h, msg, wparam, message_point(h, screen, true)?)?;
+                let lp = message_point(h, screen, true)?;
+                if !checked && let Some(guard) = before_dispatch {
+                    guard()?;
+                    // SAFETY: re-confirm the exact receiver right before PostMessageW.
+                    if unsafe { WindowFromPoint(screen) } != h || !owned_by(h, target) {
+                        return Err("off_target_window".into());
+                    }
+                    checked = true;
+                }
+                posted_at = Some(post(h, msg, wparam, lp)?);
             }
             Msg::Wheel { msg, x, y, delta } => {
                 let screen = POINT {
@@ -363,12 +411,12 @@ fn background(
                 if !owned_by(h, target) || clicked.is_some_and(|id| h.0 as isize != id || !in_scope(h)) {
                     return Err("off_target_window".into());
                 }
-                post(
+                posted_at = Some(post(
                     h,
                     msg,
                     ((delta as u16) as usize) << 16,
                     message_point(h, screen, false)?,
-                )?;
+                )?);
             }
             Msg::Key { msg, vk } => {
                 let h = match focus {
@@ -381,7 +429,7 @@ fn background(
                 // SAFETY: a pure mapping call.
                 let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) };
                 let extended = keys::EXTENDED_VKS.contains(&vk);
-                post(h, msg, vk as usize, background::key_lparam(msg, scan, extended))?;
+                posted_at = Some(post(h, msg, vk as usize, background::key_lparam(msg, scan, extended))?);
             }
             Msg::Chord { mods, steps } => {
                 let h = match focus {
@@ -391,7 +439,7 @@ fn background(
                 if !owned_by(h, target) || (clicked.is_some() && !in_scope(h)) {
                     return Err("off_target_window".into());
                 }
-                post_background_chord(h, target, mods, &steps)?;
+                posted_at = post_background_chord(h, target, mods, &steps)?;
             }
             Msg::Char { unit } => {
                 let h = match focus {
@@ -401,12 +449,15 @@ fn background(
                 if !owned_by(h, target) || (clicked.is_some() && !in_scope(h)) {
                     return Err("off_target_window".into());
                 }
-                post(h, background::WM_CHAR, unit as usize, 1)?;
+                posted_at = Some(post(h, background::WM_CHAR, unit as usize, 1)?);
             }
-            Msg::Sleep { ms } => std::thread::sleep(Duration::from_millis(ms)),
+            Msg::Sleep { ms } => {
+                posted_at = None;
+                std::thread::sleep(Duration::from_millis(ms));
+            }
         }
     }
-    Ok("pid-events")
+    Ok(("pid-events", posted_at))
 }
 
 fn input(r: &Record, swapped: bool) -> Option<INPUT> {
@@ -868,7 +919,36 @@ impl WinInput {
 }
 
 impl Input for WinInput {
+    fn supports_private_click(&self) -> bool {
+        true
+    }
+
+    fn observe_private_frame(&mut self, target: TargetBinding, region: [f64; 4], seq: u32) {
+        self.private_frames.observe(target, region, seq);
+    }
+
+    fn reset_private_frames(&mut self) {
+        self.private_frames.reset();
+    }
+
+    fn guarded_click(
+        &mut self,
+        events: &[PlannedEvent],
+        target: TargetBinding,
+        source: u32,
+        latest: u32,
+    ) -> Result<&'static str, String> {
+        self.posted_at = None;
+        let verified = self.private_frames.verify(events, target, source, latest)?;
+        let recheck = || verified.recheck();
+        let (via, posted_at) = background_with_guard(events, target, Some(verified.receiver_id()), None, Some(&recheck))?;
+        self.posted_at = posted_at;
+        Ok(via)
+    }
+
     fn open_app(&mut self, name: &str) -> Result<(), String> {
+        self.posted_at = None;
+        self.private_frames.reset();
         self.activated = None;
         self.activated = super::launch::activate(name)?;
         Ok(())
@@ -887,6 +967,8 @@ impl Input for WinInput {
     }
 
     fn guarded_arrow(&mut self, events: &[PlannedEvent], target: TargetBinding) -> Result<&'static str, String> {
+        self.posted_at = None;
+        self.private_frames.reset();
         let proof = self.receiver.take().ok_or("focus_unverified")?;
         let [PlannedEvent::KeyDown { key: down }, PlannedEvent::KeyUp { key: up }] = events else {
             return Err("stale_target".into());
@@ -895,7 +977,9 @@ impl Input for WinInput {
             return Err("stale_target".into());
         }
         let id = proof.verify(target).ok_or("focus_unverified")?;
-        background(events, target, Some(id), Some(&mut self.cdp))
+        let (via, posted_at) = background(events, target, Some(id), Some(&mut self.cdp))?;
+        self.posted_at = posted_at;
+        Ok(via)
     }
 
     fn screen_background(&self) -> bool {
@@ -912,8 +996,15 @@ impl Input for WinInput {
         mode: Mode,
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String> {
+        self.posted_at = None;
+        // A background message can change the target without moving the physical pointer.
+        self.private_frames.reset();
         match mode {
-            Mode::Background if target.is_some() => background(events, target.unwrap(), None, Some(&mut self.cdp)),
+            Mode::Background if target.is_some() => {
+                let (via, posted_at) = background(events, target.unwrap(), None, Some(&mut self.cdp))?;
+                self.posted_at = posted_at;
+                Ok(via)
+            }
             Mode::Background => {
                 if std::env::var_os("STARDIVE_DISPLAY").is_none() {
                     return Err("no_target_app".into());
@@ -961,7 +1052,8 @@ impl Input for WinInput {
                         (b, id, false)
                     }
                 };
-                let result = background(events, binding, Some(id), Some(&mut self.cdp))?;
+                let (result, posted_at) = background(events, binding, Some(id), Some(&mut self.cdp))?;
+                self.posted_at = posted_at;
                 if !is_wheel {
                     self.clicked = Some((binding, id));
                 }
@@ -983,12 +1075,18 @@ impl Input for WinInput {
     fn let_go(&mut self) -> Result<Vec<String>, String> {
         self.release_with(keys::let_go_records)
     }
+
+    fn take_posted_at(&mut self) -> Option<Instant> {
+        self.posted_at.take()
+    }
 }
 
 type Records = fn(&Held, keys::VirtualScreen, &dyn Fn(char) -> Option<i16>) -> Vec<keys::Record>;
 
 impl WinInput {
     fn release_with(&mut self, records_for: Records) -> Result<Vec<String>, String> {
+        self.posted_at = None;
+        self.private_frames.reset();
         if self.held.is_empty() {
             return Ok(Vec::new());
         }

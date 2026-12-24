@@ -99,10 +99,11 @@ struct AgentIsland: View {
                                     lineWidth: phase == .approval ? 1.15 : phase == .invitation ? 1.1 : 0.75)
             .allowsHitTesting(false))
         .overlay(alignment: .topLeading) {
-            if phase != .hidden && !(session.signal == .idle && session.canPoint && (phase == .typing || phase == .ready)) {
+            if phase != .hidden && !inPlaceTyping && !(session.signal == .idle && session.canPoint && (phase == .typing || phase == .ready)) {
                 IslandMark(signal: session.signal, level: state.micBars,
                            background: isCompactPill ? P.midnight : P.surface,
-                           ink: isCompactPill ? .white : P.ink, still: still)
+                           ink: isCompactPill ? .white : P.ink,
+                           still: still)
                     .offset(x: 16, y: isCompactPill ? session.size.height / 2 - 13 : phase == .approval ? 12 : 15)
                     .allowsHitTesting(false)
             }
@@ -123,6 +124,7 @@ struct AgentIsland: View {
         }
         .onExitCommand {
             if case .approval(let c) = session.content { state.decline(c) }
+            else if inPlaceTyping { session.toggleEditing() }
             else { session.send(state.canStop ? .stop : .dismiss) }
         }
         .onChange(of: phase, initial: true) { _, new in
@@ -139,7 +141,9 @@ struct AgentIsland: View {
 
     private var signalDescription: String {
         switch session.signal {
-        case .idle: return ""
+        case .idle:
+            return (phase == .listening && isPausedListening && !state.listening && !state.awaitingLiveStart)
+                ? ListeningGuidance.pausedHeadline : ""
         case .listening, .waking: return listeningPrompt
         case .thinking: return tr("正在理解", "Thinking")
         case .working: return tr("正在执行", "Working")
@@ -166,9 +170,42 @@ struct AgentIsland: View {
         Color.clear.frame(width: 28, height: 28).accessibilityHidden(true)
     }
 
+    private var isPausedListening: Bool {
+        !state.live && state.listeningPaused && state.automaticIslandVoice
+    }
+
+    private var isListeningBarContext: Bool {
+        state.live || (isPausedListening && !state.listening && !state.awaitingLiveStart)
+    }
+
+    private var inPlaceTyping: Bool {
+        phase == .typing && session.pointCount == 0 && isListeningBarContext
+    }
+
+    @MainActor static func showsTaskStop(phase: IslandPhase, state: AppState) -> Bool {
+        phase == .processing || phase == .working
+            || state.current != nil
+            || state.pendingDecision != nil
+            || state.listening
+            || state.awaitingLiveStart
+            || !state.pendingText.isEmpty
+    }
+
     @ViewBuilder private var wakeHint: some View {
         if state.listeningPaused {
-            Text(tr("已停止监听", "Listening paused")).font(T.headline)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 8) {
+                    Text(ListeningGuidance.pausedHeadline)
+                        .font(phase == .invitation ? T.headline : T.title)
+                        .lineLimit(1).minimumScaleFactor(0.82)
+                    VoiceprintWave(active: false, level: nil, onDark: isCompactPill, still: still)
+                }
+                if phase != .invitation {
+                    Text(pausedCaption)
+                        .font(T.caption).foregroundStyle(P.ink2)
+                        .lineLimit(1).minimumScaleFactor(0.85)
+                }
+            }
         } else if let key = state.workingOpenShortcut {
             HStack(spacing: 6) {
                 SeedKeycap(text: key.display, lit: phase == .invitation)
@@ -202,7 +239,7 @@ struct AgentIsland: View {
             if state.reconnectingVoice { return tr("语音重连中，请稍候", "Reconnecting voice") }
             if !state.liveReady { return tr("正在连接语音", "Starting voice") }
             if state.micBars == nil { return tr("等待收音", "Waiting for audio") }
-            return tr("正在听", "Listening")
+            return tr("正在聆听", "Listening")
         }
         if session.outside { return tr("移回共享范围再松开", "Return to the shared view") }
         if session.pointCount == 2 { return tr("已指两处，松开提问", "Release to ask") }
@@ -254,30 +291,63 @@ struct AgentIsland: View {
 
     private var headline: some View {
         HStack(spacing: 9) {
-            wing
+            if !inPlaceTyping { wing }
             switch phase {
             case .typing:
-                if session.pointCount > 0 {
-                    Button { session.removePoint() } label: {
-                        HStack(spacing: 4) {
-                            pointKey(0)
-                            if session.pointCount == 2 { pointKey(1) }
-                            Image(systemName: "xmark").font(.system(size: 10, weight: .bold))
+                if inPlaceTyping {
+                    let empty = state.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    HStack(spacing: 6) {
+                        TextField(placeholder, text: $state.draft)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 14))
+                            .focused($typing)
+                            .onSubmit { session.submit() }
+                        Button { session.submit() } label: {
+                            Image(systemName: "arrow.up.circle.fill")
+                                .font(.system(size: 20))
+                                .foregroundStyle(empty ? P.ink3 : P.signal)
                         }
-                    }.buttonStyle(.plain).accessibilityLabel(tr("移除最后一个位置", "Remove last point"))
-                        .help(tr("移除最后一个位置", "Remove last point"))
+                        .buttonStyle(.plain)
+                        .disabled(empty)
+                        .accessibilityLabel(tr("发送指令", "Send command"))
+                    }
+                    .padding(.leading, 12).padding(.trailing, 7)
+                    .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36)
+                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75)
+                    )
+                    typeButton
+                    more
+                } else {
+                    if session.pointCount > 0 {
+                        Button { session.removePoint() } label: {
+                            HStack(spacing: 4) {
+                                pointKey(0)
+                                if session.pointCount == 2 { pointKey(1) }
+                                Image(systemName: "xmark").font(.system(size: 10, weight: .bold))
+                            }
+                        }.buttonStyle(.plain).accessibilityLabel(tr("移除最后一个位置", "Remove last point"))
+                            .help(tr("移除最后一个位置", "Remove last point"))
+                    }
+                    TextField(placeholder, text: $state.draft, axis: .vertical)
+                        .textFieldStyle(.plain).lineLimit(1...2).font(.system(size: 15))
+                        .focused($typing).onSubmit { session.submit() }
+                    Button { session.submit() } label: {
+                        Image(systemName: "arrow.up.circle.fill").font(.system(size: 24))
+                            .foregroundStyle(state.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? P.ink3 : P.accent)
+                    }.buttonStyle(.plain).disabled(state.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .accessibilityLabel(tr("发送指令", "Send command"))
+                    more
                 }
-                TextField(placeholder, text: $state.draft, axis: .vertical)
-                    .textFieldStyle(.plain).lineLimit(1...2).font(.system(size: 15))
-                    .focused($typing).onSubmit { session.submit() }
-                Button { session.submit() } label: {
-                    Image(systemName: "arrow.up.circle.fill").font(.system(size: 24))
-                        .foregroundStyle(state.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? P.ink3 : P.accent)
-                }.buttonStyle(.plain).disabled(state.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    .accessibilityLabel(tr("发送指令", "Send command"))
-                more
             case .ready:
-                if state.automaticIslandVoice {
+                if state.usesSkydive && !state.automaticIslandVoice && !state.voiceKeptLocal && !state.voiceStaysLocal {
+                    Button { session.toggleLive() } label: {
+                        Label(tr("开始监听", "Start listening"), systemImage: "mic")
+                    }.buttonStyle(SeedActionLink())
+                    Spacer(minLength: 0)
+                } else if state.automaticIslandVoice {
                     wakeHint
                     Spacer(minLength: 0)
                 } else {
@@ -291,13 +361,24 @@ struct AgentIsland: View {
                 typeButton
                 more
             case .listening:
+                let paused = isPausedListening && !state.listening && !state.awaitingLiveStart
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(listeningPrompt)
-                        .font(T.title).lineLimit(1).minimumScaleFactor(0.82)
-                    if state.live && state.liveReady && state.micBars != nil && state.menuBarMicWarning == nil {
+                    HStack(spacing: 8) {
+                        Text(paused ? ListeningGuidance.pausedHeadline : listeningPrompt)
+                            .font(T.title).lineLimit(1).minimumScaleFactor(0.82)
+                        if state.live || paused {
+                            VoiceprintWave(active: state.live && state.liveReady && state.menuBarMicWarning == nil,
+                                           level: state.micBars, onDark: isCompactPill, still: still)
+                        }
+                    }
+                    if paused {
+                        Text(pausedCaption)
+                            .font(T.caption).foregroundStyle(P.ink2).lineLimit(1).minimumScaleFactor(0.85)
+                    } else if state.live && state.liveReady && (state.micBars != nil || state.hostedVoice) && state.menuBarMicWarning == nil {
                         Text(state.turnProgress == .done || state.turnProgress == .question
-                             ? signalDescription : state.liveConfirmationNote ?? tr("说完稍停，随时开口打断", "Speak to interrupt"))
-                            .font(T.caption).foregroundStyle(P.ink2).lineLimit(1)
+                             ? signalDescription
+                             : state.liveConfirmationNote ?? ListeningGuidance.listeningCaption)
+                            .font(T.caption).foregroundStyle(P.ink2).lineLimit(1).minimumScaleFactor(0.85)
                     } else if !state.live && !session.transcript.isEmpty {
                         Text(session.transcript).font(T.caption).lineLimit(1)
                     }
@@ -308,7 +389,7 @@ struct AgentIsland: View {
                         pointKey(0)
                         if session.pointCount == 2 { pointKey(1) }
                     }
-                } else if state.live {
+                } else if state.live || paused {
                     typeButton
                     more
                 } else if state.listening && !session.heldToTalk {
@@ -326,10 +407,19 @@ struct AgentIsland: View {
                     if case .failed = state.raixisStatus { return P.danger }
                     return P.ink
                 }()
-                Text(phase == .problem ? problemTitle
-                     : state.turnProgress == .question ? tr("等你回答", "Waiting for your answer")
-                     : state.live && state.liveReady && state.micBars != nil && state.menuBarMicWarning == nil ? tr("可以接着说", "Keep talking") : tr("回复", "Reply"))
-                    .font(T.title).foregroundStyle(phase == .problem ? problemColor : P.ink)
+                HStack(spacing: 8) {
+                    Text(phase == .problem ? problemTitle
+                         : state.turnProgress == .question ? tr("等你回答", "Waiting for your answer")
+                         : state.live && state.liveReady && state.micBars != nil && state.menuBarMicWarning == nil ? tr("可以接着说", "Keep talking") : tr("回复", "Reply"))
+                        .font(T.title).foregroundStyle(phase == .problem ? problemColor : P.ink)
+                    if phase == .reply {
+                        if state.live && state.liveReady && state.menuBarMicWarning == nil {
+                            VoiceprintWave(active: true, level: state.micBars, onDark: isCompactPill, still: still)
+                        } else if state.listeningPaused {
+                            VoiceprintWave(active: false, level: nil, onDark: isCompactPill, still: still)
+                        }
+                    }
+                }
                 Spacer(minLength: 0)
                 if phase == .reply, state.answerNote == nil, let note = state.liveConfirmationNote {
                     Text(note).font(T.caption).foregroundStyle(P.ink2).lineLimit(1)
@@ -359,12 +449,17 @@ struct AgentIsland: View {
                 }
             default:
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(state.waitingForDecision ? tr("等待确认", "Waiting for confirmation")
-                        : session.signal == .error || session.signal == .done ? signalDescription
-                        : session.signal == .waiting ? tr("等待就绪", "Waiting")
-                        : session.signal == .thinking ? tr("正在理解", "Processing") : state.effectiveMode == .guide
-                        ? tr("正在指给你看", "Guiding") : state.effectiveMode == .dryRun
-                        ? tr("正在预演", "Previewing") : tr("正在执行", "Working")).font(T.title)
+                    HStack(spacing: 8) {
+                        Text(state.waitingForDecision ? tr("等待确认", "Waiting for confirmation")
+                            : session.signal == .error || session.signal == .done ? signalDescription
+                            : session.signal == .waiting ? tr("等待就绪", "Waiting")
+                            : session.signal == .thinking ? tr("正在理解", "Processing") : state.effectiveMode == .guide
+                            ? tr("正在指给你看", "Guiding") : state.effectiveMode == .dryRun
+                            ? tr("正在预演", "Previewing") : tr("正在执行", "Working")).font(T.title)
+                        if state.live && state.liveReady && state.menuBarMicWarning == nil {
+                            VoiceprintWave(active: true, level: state.micBars, onDark: isCompactPill, still: still)
+                        }
+                    }
                     if !message.isEmpty || !session.transcript.isEmpty {
                         Text(message.isEmpty ? session.transcript : message)
                             .font(T.callout).foregroundStyle(P.ink2).lineLimit(1).truncationMode(.middle)
@@ -372,29 +467,102 @@ struct AgentIsland: View {
                 }
                 Spacer(minLength: 0)
             }
-            if state.live {
-                stopListeningButton
-            } else if state.automaticIslandVoice && !state.listening && !state.awaitingLiveStart &&
-                        !state.needsRaixisSignIn && (phase == .ready || phase == .reply) {
-                icon("mic", tr("开始监听", "Start Listening")) { session.toggleLive() }
+            let taskStop = Self.showsTaskStop(phase: phase, state: state)
+            let pausedInPlace = (phase == .listening || inPlaceTyping) && isPausedListening && !state.listening && !state.awaitingLiveStart
+            let showResume = !state.live && state.automaticIslandVoice && !state.listening && !state.awaitingLiveStart
+                && !state.needsRaixisSignIn && (phase == .listening || inPlaceTyping || phase == .ready || phase == .reply)
+            if taskStop {
+                if state.live { pauseListeningButton }
+                stopTaskButton
+            } else if state.live {
+                pauseListeningButton
+            } else if pausedInPlace {
+                resumeListeningButton
+            } else {
+                dismiss
+                if showResume { resumeListeningButton }
             }
-            if state.canStop || phase == .processing || phase == .working {
-                StopControl { session.send(.stop) }
-            } else { dismiss }
         }.frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
     }
 
-    private var stopListeningButton: some View {
-        Button {
+    private var pauseListeningButton: some View {
+        let savingReplay = state.testRun != nil
+        let help = savingReplay
+            ? tr("仅暂停聆听。本机继续录制，点菜单栏红色计时器停止录制。", "Pause listening only. To stop local recording, click the red menu bar timer.")
+            : ListeningGuidance.pauseHelp
+        return Button {
             if state.live { session.toggleLive() }
         } label: {
-            Image(systemName: state.hostedVoice ? "snowflake" : "mic.fill")
-                .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(isCompactPill ? P.signal : P.success)
+            Image(systemName: "pause.fill")
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(isCompactPill ? P.signal : P.accent)
+                .frame(width: 28, height: 28)
+                .background(isCompactPill ? P.signal.opacity(0.16) : P.tint, in: Circle())
+                .overlay(
+                    Circle().strokeBorder(
+                        isCompactPill ? P.signal.opacity(0.42) : P.accent.opacity(0.30),
+                        lineWidth: 0.75
+                    )
+                )
+                .overlay(alignment: .topTrailing) {
+                    if savingReplay {
+                        Circle().fill(P.danger).frame(width: 7, height: 7).offset(x: 1, y: -1)
+                    }
+                }
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(savingReplay ? tr("暂停聆听，本机继续录制", "Pause listening and keep recording locally")
+                            : ListeningGuidance.pauseAccessibility)
+        .accessibilityHint(help)
+        .help(help)
+    }
+
+    private var pausedCaption: String {
+        state.testRun == nil ? ListeningGuidance.pausedCaption
+            : tr("本机仍在录制 · 点麦克风恢复聆听", "Recording locally · Click mic to resume")
+    }
+
+    private var resumeHelp: String {
+        state.testRun == nil ? ListeningGuidance.resumeHelp
+            : tr("继续聆听并恢复传输。本机仍在录制。", "Resume listening and streaming. Local recording is still on.")
+    }
+
+    private var resumeListeningButton: some View {
+        Button {
+            session.toggleLive()
+        } label: {
+            Image(systemName: "mic.fill")
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(isCompactPill ? Color.white.opacity(0.92) : P.ink)
+                .frame(width: 28, height: 28)
+                .background(isCompactPill ? Color.white.opacity(0.12) : P.surfaceSunken, in: Circle())
+                .overlay(
+                    Circle().strokeBorder(
+                        isCompactPill ? Color.white.opacity(0.28) : P.hairlineStrong,
+                        lineWidth: 0.75
+                    )
+                )
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(ListeningGuidance.resumeAccessibility)
+        .accessibilityHint(resumeHelp)
+        .help(resumeHelp)
+    }
+
+    private var stopTaskButton: some View {
+        Button {
+            session.send(.stop)
+        } label: {
+            RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                .fill(P.danger.opacity(0.88))
+                .frame(width: 10, height: 10)
         }
         .buttonStyle(SeedIconButton(size: 28))
-        .accessibilityLabel(state.hostedVoice ? tr("冻结监听", "Freeze listening") : tr("停止监听", "Stop Listening"))
-        .help(state.hostedVoice ? tr("冻结监听，关闭麦克风并停止新增监听费用", "Freeze listening to stop microphone streaming and further listening charges") : tr("停止监听并断开语音连接", "Stop listening and disconnect voice"))
+        .accessibilityLabel(tr("停止任务", "Stop task"))
+        .help(tr("终止当前任务。连按两次 Esc 可同时暂停聆听",
+                 "Stop this task. Press Esc twice to also pause listening."))
     }
 
     private var reading: some View {
@@ -482,6 +650,16 @@ struct AgentIsland: View {
                 Spacer(minLength: 0)
                 if state.status == .connecting {
                     Text(statusLabel).font(T.caption).foregroundStyle(P.hold).fixedSize()
+                } else {
+                    Button(tr("反馈此问题", "Report issue")) {
+                        state.showFeedback(UserFeedback.Context(
+                            source: .problem,
+                            prefilledTitle: tr("桌面任务遇到问题", "Desktop task issue"),
+                            prefilledProblem: state.answerIsProblem ? state.answer : nil,
+                            prefilledMode: state.effectiveMode.rawValue
+                        ))
+                    }
+                    .buttonStyle(SeedActionLink())
                 }
             }
         }
@@ -495,7 +673,7 @@ struct AgentIsland: View {
     private var more: some View {
         SeedMenu(alignment: .trailing, minWidth: 236, maxWidth: 312,
                  verticalGap: isCompactPill ? 21 : 6, sections: { moreMenuSections }) {
-            if phase == .ready || phase == .typing {
+            if phase == .ready || (phase == .typing && !inPlaceTyping) {
                 HStack(spacing: 3) {
                     Text(state.effectiveMode.title).font(.system(size: 12, weight: .medium))
                     Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
@@ -556,6 +734,14 @@ struct AgentIsland: View {
             })
         }
         if phase == .problem && state.answerIsProblem {
+            actionItems.append(SeedMenuItem(id: "feedback", title: tr("反馈此问题", "Report issue"), symbol: "exclamationmark.bubble") {
+                state.showFeedback(UserFeedback.Context(
+                    source: .problem,
+                    prefilledTitle: tr("桌面任务遇到问题", "Desktop task issue"),
+                    prefilledProblem: state.answer,
+                    prefilledMode: state.effectiveMode.rawValue
+                ))
+            })
             actionItems.append(SeedMenuItem(id: "report", title: tr("复制诊断报告", "Copy diagnostic report"), symbol: "doc.on.doc") {
                 state.copyReport()
             })
@@ -574,12 +760,18 @@ struct AgentIsland: View {
             })
         }
 
-        let navSection = SeedMenuSection([
+        var navItems = [
             SeedMenuItem(id: "history", title: tr("任务记录", "History"), symbol: "clock", action: state.showHistory),
             SeedMenuItem(id: "settings", title: tr("设置…", "Settings…"), symbol: "slider.horizontal.3") {
                 state.showSettings(.general)
             },
-        ])
+        ]
+        if !state.live && !state.canStop && phase != .hidden {
+            navItems.append(SeedMenuItem(id: "dismiss", title: tr("收起小岛", "Dismiss island"), symbol: "xmark") {
+                session.send(.dismiss)
+            })
+        }
+        let navSection = SeedMenuSection(navItems)
         let quitSection = SeedMenuSection([
             SeedMenuItem(id: "quit", title: tr("退出 StarDive", "Quit StarDive"), symbol: "power",
                          isDestructive: true, action: state.quitApp),
@@ -587,8 +779,22 @@ struct AgentIsland: View {
         return [SeedMenuSection(modeItems), scopeSection, SeedMenuSection(actionItems), navSection, quitSection]
     }
 
-    private var typeButton: some View {
-        icon("keyboard", tr("打字", "Type instead")) { session.send(.edit) }
+    @ViewBuilder private var typeButton: some View {
+        if inPlaceTyping {
+            Button { session.toggleEditing() } label: {
+                Image(systemName: "keyboard")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(P.signal)
+                    .frame(width: 28, height: 28)
+                    .background(P.signal.opacity(0.16), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(tr("返回聆听状态", "Back to listening"))
+            .help(tr("返回聆听状态（Esc）", "Return to listening (Esc)"))
+        } else {
+            icon("keyboard", tr("打字", "Type instead")) { session.toggleEditing() }
+        }
     }
 
     private var dismiss: some View {
@@ -613,7 +819,7 @@ struct AgentIsland: View {
                     .foregroundStyle(P.hold)
                     .padding(.horizontal, 8).padding(.vertical, 3)
                     .background(P.warning, in: Capsule())
-                if state.live { stopListeningButton }
+                if state.live { pauseListeningButton }
                 else if recording && !decision.voice { Image(systemName: "mic.fill").foregroundStyle(P.success).accessibilityLabel(tr("麦克风开", "Microphone on")) }
                 Spacer()
                 TimelineView(.periodic(from: .now, by: 0.25)) { _ in
@@ -711,5 +917,69 @@ struct AgentIsland: View {
         .accessibilityElement(children: .contain)
         .accessibilityAction(named: tr("允许本次", "Allow once")) { state.approve(decision, source: .accessibility) }
         .accessibilityAction(named: tr("拒绝", "Decline")) { state.decline(decision) }
+    }
+}
+
+private final class VoiceprintLiveState {
+    var lastHeights: [Double] = VoiceprintWaveMath.pausedHeights
+}
+
+/// 5-bar voiceprint next to the island status title: ripples smoothly with mic
+/// level while listening, and freezes at its exact pause-moment heights while
+/// fading cleanly to gray when paused.
+private struct VoiceprintWave: View {
+    let active: Bool
+    let level: Int?
+    let onDark: Bool
+    var still = false
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @ViewState private var liveState = VoiceprintLiveState()
+    @ViewState private var frozenHeights: [Double]? = nil
+
+    private var barColor: Color {
+        if active {
+            return onDark ? P.signal : P.accent
+        }
+        return onDark ? Color.white.opacity(0.34) : P.ink3.opacity(0.55)
+    }
+
+    var body: some View {
+        let quiet = still || reduced || Theme.Motion.reduce
+        Group {
+            if active && !quiet {
+                TimelineView(.animation(minimumInterval: 1 / 30)) { tick in
+                    let heights = VoiceprintWaveMath.barHeights(
+                        active: true, level: level, time: tick.date.timeIntervalSinceReferenceDate, still: false
+                    )
+                    renderBars(heights, record: true)
+                }
+            } else if active {
+                renderBars(VoiceprintWaveMath.barHeights(active: true, level: level, time: 0, still: true), record: true)
+            } else {
+                renderBars(frozenHeights ?? VoiceprintWaveMath.pausedHeights, record: false)
+            }
+        }
+        .frame(height: 16)
+        .fixedSize()
+        .animation(quiet ? nil : .easeOut(duration: 0.24), value: active)
+        .onChange(of: active) { _, nowActive in
+            if nowActive {
+                frozenHeights = nil
+            } else {
+                frozenHeights = VoiceprintWaveMath.freeze(lastHeights: liveState.lastHeights)
+            }
+        }
+        .accessibilityHidden(true)
+    }
+
+    private func renderBars(_ heights: [Double], record: Bool) -> some View {
+        if record { liveState.lastHeights = heights }
+        return HStack(spacing: 2.5) {
+            ForEach(0..<heights.count, id: \.self) { index in
+                Capsule()
+                    .fill(barColor)
+                    .frame(width: 2.5, height: max(3, CGFloat(heights[index]) * 14))
+            }
+        }
     }
 }

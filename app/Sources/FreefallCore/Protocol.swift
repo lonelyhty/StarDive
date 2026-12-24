@@ -159,7 +159,15 @@ public struct SessionCreate: Codable, Equatable, Sendable {
 /// the offline fake stay reachable from `stardive-client` for development only.
 public enum LiveProviders {
     public static let appDefault = "gemini-live:gemini-live-1"
-    public static let appVendors: Set<String> = ["gemini-live", "gemini", "gemini-duplex", "openai-realtime", "realtime", "openai"]
+    static let skydiveModel = "qwen3.8-omni-flash-realtime"
+    public static let qwenDirect = "qwen-direct:\(skydiveModel)"
+    public static let raixisSkydive = "raixis-realtime:\(skydiveModel)"
+
+    public static func isSkydive(_ spec: String?) -> Bool {
+        spec == qwenDirect || spec == raixisSkydive
+    }
+
+    public static let appVendors: Set<String> = ["gemini-live", "gemini", "gemini-duplex", "openai-realtime", "realtime", "openai", "qwen-direct"]
     public static let raixisRealtime = "raixis-realtime:1.3.0.0"
     public static func isSeedStream(_ spec: String?) -> Bool {
         spec == seedRealtime || spec == raixisRealtime
@@ -261,9 +269,11 @@ public struct LiveStart: Codable, Equatable, Sendable {
     /// Play the live model's voice. Spoken replies are opt-in: the brain sends
     /// no voice unless this is true.
     public var speak: Bool?
-    public init(provider: String? = nil, speak: Bool? = nil) {
+    public var record_replay: Bool?
+    public init(provider: String? = nil, speak: Bool? = nil, record_replay: Bool? = nil) {
         self.provider = provider
         self.speak = speak
+        self.record_replay = record_replay
     }
 }
 
@@ -271,6 +281,7 @@ public struct LiveState: Codable, Equatable, Sendable {
     public var on: Bool
     public var provider: String?
     public var fps: Double?
+    public var replay_id: String?
     public var error: String?
 }
 
@@ -639,6 +650,8 @@ public struct WireCommand: Codable, Equatable, Sendable {
     public var open_folder: ElementRef?
     /// Only after input.single_window negotiation. Never send an unguarded replacement.
     public var single_window: Bool?
+    /// Windows-only proof. A Mac must refuse the command if this is present.
+    public var private_click_seq: UInt32?
     public init(cmdID: String, line: String, frameSeq: UInt32? = nil, mode: String? = nil, element: ElementRef? = nil,
                 axOnly: Bool? = nil) {
         self.cmd_id = cmdID
@@ -661,7 +674,10 @@ public struct WireCommand: Codable, Equatable, Sendable {
         ax_only = try c.decodeIfPresent(Bool.self, forKey: .ax_only)
         after_click = try c.decodeIfPresent(String.self, forKey: .after_click)
         open_folder = try c.decodeIfPresent(ElementRef.self, forKey: .open_folder)
-        // An explicit null must not silently become an ordinary key press.
+        // A null guard must never become an ordinary click or key press.
+        if c.contains(.private_click_seq) {
+            private_click_seq = try c.decode(UInt32.self, forKey: .private_click_seq)
+        }
         if c.contains(.single_window) {
             single_window = try c.decode(Bool.self, forKey: .single_window)
         }
@@ -710,11 +726,13 @@ public struct ConfirmRequest: Codable, Equatable, Sendable {
 public struct InkDraw: Codable, Equatable, Sendable {
     public var shape: String  // circle | rect | arrow | line | text | clear
     public var params: JSONValue
+    public var frame_seq: UInt32?
     public var color: String?
     public var ttl_ms: Int?
-    public init(shape: String, params: JSONValue, color: String? = nil, ttlMs: Int? = nil) {
+    public init(shape: String, params: JSONValue, frameSeq: UInt32? = nil, color: String? = nil, ttlMs: Int? = nil) {
         self.shape = shape
         self.params = params
+        frame_seq = frameSeq
         self.color = color
         self.ttl_ms = ttlMs
     }
@@ -817,7 +835,7 @@ public struct ErrorEvent: Codable, Equatable, Sendable {
 }
 
 public enum StarDive {
-    public static let version = "0.0.18"
+    public static let version = "0.0.21"
     public static let clientName = "StarDive.app/0.0"
     /// Value put in kCGEventSourceUserData on every event StarDive posts, so the
     /// listen-only tap can tell agent input from user input. Same as the Python core.

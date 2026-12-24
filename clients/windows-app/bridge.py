@@ -174,11 +174,18 @@ def _browser_login(extra):
 
 
 def _profile(data):
+    models = data.get("realtime_models")
+    qwen = (
+        isinstance(models, list)
+        and all(isinstance(model, str) for model in models)
+        and "qwen3.8-omni-flash-realtime" in models
+    )
     return dict(
         signed=True,
         name=data.get("display_name") or data.get("email") or "锐识",
         email=data.get("email") or "",
-        realtime=data.get("realtime_available") is True,
+        realtime=qwen or data.get("realtime_available") is True,
+        qwenRealtime=qwen,
         credits=int(data.get("credits") or 0),
         debt=int(data.get("credit_debt") or 0),
     )
@@ -230,7 +237,7 @@ def live_route(speech, profile):
     # Mirror AppState.hostedVoice. Only the authenticated account can select
     # hosted A/V, never a model name or a capability supplied by the webview.
     if speech == "raixis-live" and profile.get("signed") and profile.get("realtime") is True:
-        return "Raixis-Realtime"
+        return "Raixis-Qwen" if profile.get("qwenRealtime") is True else "Raixis-Realtime"
     return "Raixis-Live"
 
 
@@ -475,6 +482,8 @@ def live_problem(code, message, refusal=None):
         "当前任务已变化，请重新说明需求。",
     ):
         return message
+    if code == "max_turns":
+        return max_turns_notice(message)
     return {
         "voice_task": "本次语音指令未提交，请核对当前任务。",
         "instant": "快捷操作未得到执行确认，请核对目标窗口。",
@@ -570,6 +579,19 @@ REASONS = {
     "max_turns": "已达到操作步数上限，请核对结果。",
     "refused": "操作被拒绝，未确认最终效果。",
 }
+
+MAX_TURNS_RE = re.compile(r"\bStopped after (\d+) turns?\b(?:\s*\(extended (\d+)\))?", re.I)
+
+
+def max_turns_notice(message):
+    match = MAX_TURNS_RE.search(message or "")
+    if not match:
+        return REASONS["max_turns"]
+    turns = int(match.group(1))
+    extended = int(match.group(2)) if match.group(2) else 0
+    if extended > 0:
+        return f"已执行 {turns} 步（已自动延长 {extended} 步），仍未完成，请核对当前画面。"
+    return f"已执行 {turns} 步，达到当前步数上限，请核对当前画面。"
 
 
 def terminal(output, code):
@@ -676,6 +698,8 @@ class Task:
                 raise Failure(self.failure)
         if state != "done":
             self.record("stopped_after_approval" if state == "approval_stale" else state)
+            if state == "max_turns" and self.failure:
+                raise Failure(self.failure)
             if state in ("refused", "task_stopped") and self.refusal in REFUSAL_DETAILS:
                 raise Failure(REFUSAL_DETAILS[self.refusal])
             raise Failure(REASONS[state])
@@ -1025,7 +1049,9 @@ class Task:
                 emit("step", verb="待确认位置", point=msg.get("point"), surface=msg.get("surface"))
             elif event == "problem":
                 self.problem_code = msg.get("code")
-                self.failure = problem(text, self.provider)
+                self.failure = (
+                    max_turns_notice(text) if self.problem_code == "max_turns" else problem(text, self.provider)
+                )
                 if self.live_id and self.provider == "raixis":
                     self.record("live_turn_error")
                     if self.problem_code == "timeout":
@@ -1212,7 +1238,7 @@ class Task:
             self.record("account_ready")
             if self.live_id:
                 text = live_route(req["speech"], profile)
-                hosted = text == "Raixis-Realtime"
+                hosted = text in ("Raixis-Qwen", "Raixis-Realtime")
                 emit("live", stream=self.live_id, kind="route", hosted=hosted)
                 self.record("realtime_gateway" if hosted else "voice_disabled")
         self.scope_note = f"{description}\n本次指令：{text[:150]}{'…' if len(text) > 150 else ''}"
