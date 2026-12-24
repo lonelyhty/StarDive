@@ -53,6 +53,13 @@ pub trait Capture {
     /// Windows: Windows.Graphics.Capture (per window in Private mode).
     /// Linux: X11 per-window capture, or the ScreenCast portal on Wayland.
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String>;
+    /// Non-blocking check for whether the OS capture stream has a newer frame
+    /// ready since the last `grab`. Backends that support change-gated capture
+    /// (Windows WGC) override this so the runner can push updates at up to 4 FPS
+    /// while keeping a 1-second heartbeat when the screen is idle.
+    fn has_pending_frame(&mut self) -> bool {
+        false
+    }
     /// Conservative capture instant of the pixels returned by the most recent
     /// single-window `grab`. Defaults to `Unsupported` for backends that do not
     /// track per-frame capture times.

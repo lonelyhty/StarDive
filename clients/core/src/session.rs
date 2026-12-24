@@ -189,6 +189,7 @@ pub struct Client<T: Transport> {
     tables: VecDeque<SentTable>,
     table_serial: u32,
     last_open_id: Option<String>,
+    last_frontmost_wire: Option<Option<String>>,
     arbiter: InputArbiter,
     /// Commands not finished yet, the running one first.
     queue: VecDeque<WireCommand>,
@@ -232,6 +233,7 @@ impl<T: Transport> Client<T> {
             tables: VecDeque::new(),
             table_serial: 0,
             last_open_id: None,
+            last_frontmost_wire: None,
             arbiter: InputArbiter::new(),
             queue: VecDeque::new(),
             wake: None,
@@ -259,6 +261,26 @@ impl<T: Transport> Client<T> {
 
     pub(crate) fn capture_blocked(&self) -> bool {
         self.guard.tripped().is_some()
+    }
+
+    pub fn has_pending_frame(&mut self) -> bool {
+        self.b.capture.has_pending_frame()
+    }
+
+    fn sync_frontmost(&mut self) -> Result<(), String> {
+        if self.binding().is_none() {
+            return Ok(());
+        }
+        let Some(frontmost) = self.b.probe.frontmost() else {
+            return Ok(());
+        };
+        let wire = privacy::frontmost_for_wire(frontmost, &self.cfg.scope);
+        if self.last_frontmost_wire.as_ref() == Some(&wire) {
+            return Ok(());
+        }
+        self.last_frontmost_wire = Some(wire);
+        let held = self.b.input.held();
+        self.send_state(held, Point { x: 0.0, y: 0.0 }, frontmost)
     }
 
     fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
@@ -569,6 +591,10 @@ impl<T: Transport> Client<T> {
             && let Some(target) = self.binding()
         {
             if let Err(err) = self.send_table(target, seq, plan.region, size) {
+                self.clear_private_frames();
+                return Err(err);
+            }
+            if let Err(err) = self.sync_frontmost() {
                 self.clear_private_frames();
                 return Err(err);
             }
@@ -914,7 +940,12 @@ impl<T: Transport> Client<T> {
                 self.queue.pop_front();
             }
         }
-        self.send_results()
+        let had_finished = !self.finished.is_empty();
+        self.send_results()?;
+        if had_finished && !self.sharing_stopped()? {
+            self.sync_frontmost()?;
+        }
+        Ok(())
     }
 
     fn send_results(&mut self) -> Result<(), String> {

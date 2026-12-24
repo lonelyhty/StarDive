@@ -331,6 +331,8 @@ struct Stream {
     session: GraphicsCaptureSession,
     size: SizeInt32,
     last: Option<CachedFrame>,
+    /// True when WGC delivered a newer frame since the last `latest()` read.
+    dirty: bool,
 }
 
 impl Stream {
@@ -344,7 +346,60 @@ impl Stream {
             session,
             size,
             last: None,
+            dirty: false,
         })
+    }
+
+    /// Non-blocking check for whether WGC queued a newer frame since the last
+    /// `latest()` call. If so, reads it into `self.last` and marks `dirty`.
+    fn poll_pending(&mut self, d3d: &D3d) -> bool {
+        if self.dirty {
+            return true;
+        }
+        let Ok(Some(f)) = drain_frames(
+            || self.pool.TryGetNextFrame(),
+            |frame| {
+                let _ = frame.Close();
+            },
+        ) else {
+            return false;
+        };
+        let Ok(content) = f.ContentSize() else {
+            let _ = f.Close();
+            return false;
+        };
+        if !frame::has_pixels(content.Width, content.Height) {
+            let _ = f.Close();
+            self.last = None;
+            return false;
+        }
+        let (captured_at, _) = frame_captured_at(&f, Instant::now());
+        let read = (|| -> Result<Bgra, String> {
+            let surface = f.Surface().map_err(err("surface"))?;
+            let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(err("surface access"))?;
+            // SAFETY: the surface wraps a D3D11 texture on our device.
+            let texture: ID3D11Texture2D = unsafe { access.GetInterface() }.map_err(err("texture"))?;
+            d3d.read(&texture, content)
+        })();
+        let _ = f.Close();
+        if (content.Width != self.size.Width || content.Height != self.size.Height)
+            && self.pool.Recreate(&d3d.winrt, FORMAT, 2, content).is_ok()
+        {
+            self.size = content;
+        }
+        if let Ok(img) = read {
+            let changed = self.last.as_ref().map(|c| &c.image) != Some(&img);
+            self.last = Some(CachedFrame {
+                image: img,
+                captured_at,
+            });
+            if changed {
+                self.dirty = true;
+            }
+            return self.dirty;
+        }
+        self.last = None;
+        false
     }
 
     /// The newest frame: drain what Windows queued, keep the last, read it
@@ -365,12 +420,16 @@ impl Stream {
                     let _ = frame.Close();
                 },
             )
-            .inspect_err(|_| self.last = None)
+            .inspect_err(|_| {
+                self.last = None;
+                self.dirty = false;
+            })
             .map_err(err("next frame"))?;
             if let Some(f) = newest {
                 // A failed read consumes the update. An empty poll afterwards
                 // must not present the previous pixels as current.
                 self.last = None;
+                self.dirty = false;
                 let content = f.ContentSize().map_err(err("content size"))?;
                 if !frame::has_pixels(content.Width, content.Height) {
                     // An explicit empty frame is different from an empty pool:
@@ -404,6 +463,7 @@ impl Stream {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+        self.dirty = false;
         self.last
             .as_ref()
             .map(|frame| (frame, pending))
@@ -677,6 +737,17 @@ impl Capture for WinCapture {
         }
         self.last_single_window_captured_at = captured_at;
         Ok(frame)
+    }
+
+    fn has_pending_frame(&mut self) -> bool {
+        let d3d = &self.d3d;
+        let mut changed = false;
+        for stream in self.streams.values_mut() {
+            if stream.poll_pending(d3d) {
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn last_single_window_captured_at(&self) -> FrameCaptureTime {
