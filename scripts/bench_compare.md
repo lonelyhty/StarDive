@@ -60,9 +60,10 @@ clock. Endpoint-only replays have no task success flag and are not accepted.
   faster on the right.
   Never compare this value without the two success rates and paired count.
 - JSON lists failure reasons and unpaired samples, plus loss and recovery
-  IDs for paired comparisons.
-  Duplicate keys are errors. A mismatched trial plan, incompatible settings
-  or differing input fingerprints suppresses paired estimates and exits 1.
+  IDs for paired comparisons. The script rejects duplicate trials and
+  repeated keys within a JSON object, such as two `ok` fields in one trial.
+  A mismatched trial plan, incompatible settings or differing input
+  fingerprints suppresses paired estimates and exits 1.
   Parse or usage errors exit 2. A valid comparison exits 0 even if it
   identifies a regression.
 - For 20 or more case families, the script resamples whole families 2,000

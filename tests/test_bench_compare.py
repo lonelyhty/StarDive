@@ -278,6 +278,29 @@ def test_offline_report_and_machine_readable_diff(tmp_path, capsys):
     assert "1 / 2" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize(
+    "results",
+    [
+        '{"search":[{"run":1,"ok":false}],"search":[{"run":1,"ok":true}]}',
+        '{"search":[{"run":1,"ok":false,"ok":true}]}',
+    ],
+    ids=["scenario", "outcome"],
+)
+def test_duplicate_json_keys_cannot_hide_a_failed_trial(tmp_path, capsys, results):
+    valid = tmp_path / "valid.json"
+    invalid = tmp_path / "invalid.json"
+    valid.write_text('{"args":{"runs":1},"results":{"search":[{"run":1,"ok":false}]}}')
+    invalid.write_text('{"args":{"runs":1},"results":' + results + "}")
+
+    for args in ([str(invalid), str(valid)], [str(valid), str(invalid), "--json"]):
+        with pytest.raises(SystemExit) as exc:
+            cmp.main(args)
+        output = capsys.readouterr()
+        assert exc.value.code == 2
+        assert "duplicate JSON key" in output.err
+        assert output.out == ""
+
+
 def test_multiple_providers_require_an_explicit_selection():
     data = clicks()
     data["summary"]["q"] = {"trials": 5}
