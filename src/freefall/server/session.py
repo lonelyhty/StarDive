@@ -477,6 +477,7 @@ class Session:
         self._detached_voice_job = None
         self._qwen_text_agent = None
         self._qwen_text_scope = None
+        self._skydive_text_epoch = 0
         self._live_writes: set[asyncio.Task[None]] = set()
         self._last_seed_metrics = None
         # A mode change on the control connection can stop a Doubao turn
@@ -2030,6 +2031,7 @@ class Session:
         agent, self._qwen_text_agent = self._qwen_text_agent, None
         self._qwen_text_scope = None
         if agent is not None:
+            self._skydive_text_epoch = max(self._skydive_text_epoch, int(getattr(agent, "_interrupt_seq", 0)))
             self._track_retiring_live(agent)
             await agent.stop_stream(self._live_writes)
 
@@ -2062,6 +2064,7 @@ class Session:
                 spec,
                 speak=False,
                 stream_audio_live=False,
+                initial_epoch=self._skydive_text_epoch,
             )
             self._qwen_text_scope = scope
         agent = self._qwen_text_agent
@@ -3487,6 +3490,7 @@ class Session:
             log(f"Live: {redact(spec)} did not connect; using {backend.name} (same company)")
         if skydive:
             self._skydive_start = None
+        self._skydive_text_epoch = 0
         self.live = agent
         try:
             self.drop_audio()
@@ -3556,6 +3560,8 @@ class Session:
                         notify_idle(self)
 
     async def live_stop(self, notify=True, *, disconnected=False, keep_task=False, explicit=False):
+        from ..live.qwen_direct import QwenDirectLiveAgent
+
         if (
             keep_task
             and notify
@@ -3577,6 +3583,10 @@ class Session:
                 return
         opening, self._skydive_start = self._skydive_start, None
         agent, self.live = self.live, None
+        if isinstance(agent, QwenDirectLiveAgent):
+            # Turning off the mic does not reset the client's epoch floor. A
+            # subsequent typed turn must also supersede late live packets.
+            self._skydive_text_epoch = max(self._skydive_text_epoch, agent._interrupt_seq + 1)
         self.click_history = None
         self.private_table_span = None
         if agent is None:
