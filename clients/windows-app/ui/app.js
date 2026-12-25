@@ -815,9 +815,24 @@ function settings(){
     renderShortcutUI();
     return true;
   }
+  function shortcutModifiers(e,includeEventKey=false,displayLeftShift=false){
+    const mods=[];
+    if(e.ctrlKey||(includeEventKey&&e.code.startsWith("Control")))mods.push("Ctrl");
+    if(e.altKey||(includeEventKey&&e.code.startsWith("Alt")))mods.push("Alt");
+    if(e.metaKey||(includeEventKey&&e.code.startsWith("Meta")))mods.push("Win");
+    if(e.shiftKey||(includeEventKey&&e.code.startsWith("Shift"))){
+      mods.push(mods.length===0&&recLeftShift&&!recRightShift?(displayLeftShift?"左 Shift":"LeftShift"):"Shift");
+    }
+    return mods;
+  }
   function onShortcutKeyUp(e){
+    if(!recordingShortcut)return;
     if(e.code==="ShiftLeft")recLeftShift=false;
     if(e.code==="ShiftRight")recRightShift=false;
+    if(["ShiftLeft","ShiftRight","ControlLeft","ControlRight","AltLeft","AltRight","MetaLeft","MetaRight"].includes(e.code)){
+      const mods=shortcutModifiers(e,false,true);
+      renderShortcutUI(mods.length?mods.join(" + ")+" + …":"");
+    }
   }
   async function onShortcutKeyDown(e){
     if(!recordingShortcut)return;
@@ -826,13 +841,7 @@ function settings(){
     if(e.code==="ShiftLeft")recLeftShift=true;
     if(e.code==="ShiftRight")recRightShift=true;
     if(["ShiftLeft","ShiftRight","ControlLeft","ControlRight","AltLeft","AltRight","MetaLeft","MetaRight"].includes(e.code)){
-      const mods=[];
-      if(e.ctrlKey||e.code.startsWith("Control"))mods.push("Ctrl");
-      if(e.altKey||e.code.startsWith("Alt"))mods.push("Alt");
-      if(e.metaKey||e.code.startsWith("Meta"))mods.push("Win");
-      if(e.shiftKey||e.code.startsWith("Shift")){
-        mods.push(mods.length===0&&recLeftShift&&!recRightShift?"左 Shift":"Shift");
-      }
+      const mods=shortcutModifiers(e,true,true);
       renderShortcutUI(mods.join(" + ")+" + …");
       return;
     }
@@ -846,14 +855,7 @@ function settings(){
       stopShortcutRecord(true);
       return;
     }
-    const mods=[];
-    if(e.ctrlKey)mods.push("Ctrl");
-    if(e.altKey)mods.push("Alt");
-    if(e.metaKey)mods.push("Win");
-    if(e.shiftKey){
-      mods.push(mods.length===0&&recLeftShift&&!recRightShift?"LeftShift":"Shift");
-    }
-    const candidate=[...mods,key].join("+");
+    const candidate=[...shortcutModifiers(e),key].join("+");
     const conflict=voiceShortcutConflict(candidate);
     shortcutProblem=conflict;
     stopShortcutRecord(true);
