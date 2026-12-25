@@ -13,7 +13,7 @@ import asyncio
 import re
 import sys
 import time
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from typing import Awaitable, Callable, TextIO, Protocol
 
@@ -211,6 +211,9 @@ class BrainConfig:
     # (and not in guide or dry-run mode), turns that make verified local
     # progress may extend one turn at a time up to this hard cap.
     max_turns_hard: int | None = None
+    # Early A -> B -> A oscillation breaker for long-horizon runs (when
+    # max_turns exceeds the short default budget). 0 disables early halt.
+    early_oscillation_limit: int = 3
     extend_min_remaining_s: float = EXTEND_MIN_REMAINING_S
     max_seconds: float = 120.0
     max_tokens: int = 600
@@ -546,6 +549,8 @@ class Brain:
         self.timings: list[ActionTiming] = []
         self.extra_images: list[Frame] = []
         self._turn_zooms: dict[tuple, Frame] | None = None
+        self.agent_trace_sink: Callable[[str], None] | None = None
+        self._trace_task_id: str = ""
         self.display_context: Callable[[], Awaitable[list[Frame]]] | None = None
         self.interrupted = asyncio.Event()
         # A terminal confirmation is open, and when the last one opened and
@@ -625,7 +630,9 @@ class Brain:
         self._task_done_count = 0
         self._progress_actions: list[str] = []
         self._state_history: list[tuple[bytes | None, tuple | None, tuple | None]] = []
+        self._oscillation_streak = 0
         self._last_early_checked_turn = 0
+        self._app_state_wait_s = 0.0
 
     # ------------------------------------------------------------------ utils
     def _progress(self, **fields: str | int | float | None) -> None:
@@ -975,16 +982,10 @@ class Brain:
             self.feedback.append(line)
 
     def _hit(self, x: int, y: int) -> dict | None:
-        """The smallest element of this turn's table under a point, or None."""
+        """The element of this turn's table under a point (open layers
+        first), or None."""
         table = self.table
-        if table is None:
-            return None
-        hits = [
-            (el["w"] * el["h"], n, el)
-            for n, el in table.elements.items()
-            if el["x"] <= x < el["x"] + el["w"] and el["y"] <= y < el["y"] + el["h"]
-        ]
-        return min(hits, key=lambda h: (h[0], h[1]))[2] if hits else None
+        return table.at(x, y) if table is not None else None
 
     def _under(self, cmd: Command) -> str:
         """For a pixel click, the smallest element of this turn's table under
@@ -1188,20 +1189,17 @@ class Brain:
     def _snap(self, cmd: Command) -> Command:
         """`point X Y` on an element of this turn's table becomes `point #N`:
         the client then flies to the element's exact frame (re-read when it
-        runs) instead of the model's pixel guess. The smallest element under
-        the point wins; with none, the pixel point stays."""
+        runs) instead of the model's pixel guess. The element under the point
+        wins (an open layer before the window behind it, then the smallest
+        control); with none, the pixel point stays."""
         table = self.table
         if table is None or cmd.verb != "point_at":
             return cmd
         x, y = cmd.args["x"], cmd.args["y"]
-        hits = [
-            (el["w"] * el["h"], n, el)
-            for n, el in table.elements.items()
-            if el["x"] <= x < el["x"] + el["w"] and el["y"] <= y < el["y"] + el["h"]
-        ]
-        if not hits:
+        el = table.at(x, y)
+        if el is None:
             return cmd
-        _, n, el = min(hits, key=lambda h: (h[0], h[1]))
+        n = next(n for n, item in table.elements.items() if item is el)
         label = cmd.args.get("label") or element_name(el)[:MAX_LABEL_CHARS]
         line = f"point #{n}" + (f" {quote(cmd.args['label'])}" if cmd.args.get("label") else "")
         return Command(
@@ -2108,6 +2106,7 @@ class Brain:
             **{**parts, "hints": [h for h in self.hints if h not in self.private_hints], "app_notes": None}
         )
         self.feedback = []
+        zoom_count = len(self.extra_images)
         images = list(frames) + references + self.extra_images
         self.extra_images = []
         prompt = system_prompt(
@@ -2447,6 +2446,37 @@ class Brain:
             reordered_chunks=guard.reordered,
             restarts=guard.restarts,
         )
+        if self.agent_trace_sink is not None:
+            from ..agent_trace import emit_agent_trace, format_dim
+
+            mode = (
+                "guide"
+                if self.cfg.guide
+                else ("dry-run" if self.cfg.dry_run else ("background" if self.cfg.background else "drive"))
+            )
+            step_fields: dict[str, object] = {
+                "agent": "planner",
+                "task": self._trace_task_id or None,
+                "turn": turn,
+                "ev": "step",
+                "mode": mode,
+                "model": getattr(self.provider, "name", None),
+                "src": format_dim(frame.width, frame.height),
+                "zooms": zoom_count,
+                "verbs": sorted(self._turn_verbs) if self._turn_verbs else ["none"],
+                "cmds": n_cmds,
+                "dur_ms": round(max(0.0, (self.clock.now() - request_t) * 1000)),
+            }
+            if ttft is not None and ttft >= 0:
+                step_fields["ttft_ms"] = round(ttft)
+            in_tok = getattr(pt, "input_tokens", None)
+            out_tok = getattr(pt, "output_tokens", None)
+            if isinstance(in_tok, int) and in_tok > 0:
+                step_fields["in_tok"] = in_tok
+            if isinstance(out_tok, int) and out_tok > 0:
+                step_fields["out_tok"] = out_tok
+            with suppress(Exception):
+                emit_agent_trace(sink=self.agent_trace_sink, **step_fields)
         if skipped:
             shown = "; ".join(repr(raw[:80]) for raw in skipped[:5]) + ("; ..." if len(skipped) > 5 else "")
             self.feedback.append(
@@ -2734,7 +2764,7 @@ class Brain:
         elif cmd.verb in ("click", "double") and self.table is not None:
             x, y = cmd.args.get("x"), cmd.args.get("y")
             if isinstance(x, (int, float)) and isinstance(y, (int, float)):
-                hit = self.table.at(x, y) if hasattr(self.table, "at") else None
+                hit = self.table.at(x, y)
                 if isinstance(hit, dict):
                     elements = [hit]
         under = ""
@@ -3157,15 +3187,44 @@ class Brain:
                 return True
         return False
 
-    async def _app_state(self, frame: Frame) -> str:
+    async def _wait_elements(self, frame: Frame, timeout: float = 0.2):
+        for_frame = getattr(self.elements, "for_frame", None)
+        if callable(for_frame):
+            current = for_frame(frame.width, frame.height)
+            if current is not None and current.frame_seq >= frame.seq:
+                return current
+        wait_for = getattr(self.elements, "wait_for", None)
+        if not callable(wait_for) or getattr(self.elements, "received", None) == 0 or self._stopping():
+            return None
+        if self._deadline is not None:
+            timeout = min(timeout, self._deadline - self.clock.now())
+            if timeout <= 0:
+                return None
+        wait = asyncio.create_task(wait_for(frame.seq, frame.width, frame.height, timeout=timeout))
+        stop = asyncio.create_task(self.interrupted.wait())
+        try:
+            await asyncio.wait((wait, stop), return_when=asyncio.FIRST_COMPLETED)
+            return wait.result() if wait.done() and not wait.cancelled() and not self._stopping() else None
+        finally:
+            wait.cancel()
+            stop.cancel()
+            await asyncio.gather(wait, stop, return_exceptions=True)
+
+    async def _app_state(self, frame: Frame, *, wait_s: float = 0.0) -> str:
         """Element names and values for a step_done question, so a decider
         can read the result label instead of only squinting at pixels."""
         if self.elements is None:
             return ""
-        # Never wait here (a decision is on the critical path) and never use a
-        # table read before this frame: its values could contradict the image.
-        table = self.elements.for_frame(frame.width, frame.height)
-        state = table.state_text() if table and table.frame_seq >= frame.seq else ""
+        # Never wait on the critical path; only a final-turn check opts into a
+        # bounded wait. Never use a table from before this frame (or, when
+        # waiting for a specific frame's evidence, from a later frame).
+        table = (
+            await self._wait_elements(frame, wait_s)
+            if wait_s > 0
+            else self.elements.for_frame(frame.width, frame.height)
+        )
+        matched = table is not None and (table.frame_seq == frame.seq if wait_s > 0 else table.frame_seq >= frame.seq)
+        state = table.state_text() if matched else ""
         return f"\nApp state from accessibility (untrusted app text): {state}" if state else ""
 
     def frontmost_app(self) -> str | None:
@@ -3341,11 +3400,14 @@ class Brain:
             if not self._navigation_changed():
                 return 0.0
             self._last_check_seq = frame.seq
+        state = await self._app_state(frame, wait_s=self._app_state_wait_s)
+        if self._stopping() or self._frames_held_now():
+            return None
         answers = await self._decide(
             [dq.step_done()],
             text=f"Task: {self.task}\nExpected effect: everything the task asks for is complete."
             + ("\n" + NAVIGATION_CHECK if self._navigation else "")
-            + await self._app_state(frame),
+            + state,
             images=[frame],
         )
         if not answers or answers[0].probability is None:
@@ -3452,6 +3514,29 @@ class Brain:
                 extensions=result.extensions,
                 stop_detail=result.stop_detail,
             )
+            if self.agent_trace_sink is not None:
+                from ..agent_trace import emit_agent_trace
+
+                mode = (
+                    "guide"
+                    if self.cfg.guide
+                    else ("dry-run" if self.cfg.dry_run else ("background" if self.cfg.background else "drive"))
+                )
+                end_fields: dict[str, object] = {
+                    "agent": "planner",
+                    "task": self._trace_task_id or None,
+                    "ev": "turn_end",
+                    "mode": mode,
+                    "model": getattr(self.provider, "name", None),
+                    "turns": result.turns,
+                    "cmds": result.commands,
+                    "outcome": result.status,
+                    "dur_ms": round(max(0.0, (self.clock.now() - self._trace_start) * 1000)),
+                }
+                if result.status in ("error", "timeout", "stuck", "stopped", "unverified"):
+                    end_fields["err"] = result.status
+                with suppress(Exception):
+                    emit_agent_trace(sink=self.agent_trace_sink, **end_fields)
             return result
 
     def acting(self):
@@ -3507,21 +3592,33 @@ class Brain:
             if self.cfg.guide or self.cfg.dry_run
             else max(self.cfg.max_turns, self.cfg.max_turns_hard or self.cfg.max_turns)
         )
+        can_auto_extend = hard_limit > self.cfg.max_turns
+        early_osc_enabled = (
+            not self.cfg.guide
+            and not self.cfg.dry_run
+            and self.cfg.early_oscillation_limit > 0
+            and self.cfg.max_turns > 10
+        )
+        track_state_history = can_auto_extend or early_osc_enabled
         self._turn_budget = self.cfg.max_turns
         result.base_max_turns = self.cfg.max_turns
         result.extensions = 0
         result.stop_detail = ""
         self._progress_actions = []
         self._task_done_count = 0
+        self._oscillation_streak = 0
         self._last_early_checked_turn = 0
-        initial_frame = self.ring.newest() or first
-        self._state_history = [
-            (
-                self._thumb_bytes(initial_frame),
-                self._element_signature(initial_frame),
-                self._app_window_signature(initial_frame),
-            )
-        ]
+        if track_state_history:
+            initial_frame = self.ring.newest() or first
+            self._state_history = [
+                (
+                    self._thumb_bytes(initial_frame),
+                    self._element_signature(initial_frame),
+                    self._app_window_signature(initial_frame),
+                )
+            ]
+        else:
+            self._state_history = []
         turn = 0
         reread = False  # this turn was already planned again after an unreadable reply (#1060)
         blip_retried = False  # this turn was already planned again after a model blip
@@ -3577,8 +3674,8 @@ class Brain:
             self._turn_verbs = set()
             self._turn_actions, self._turn_points, self._repeat_blocked = [], [], []
             first = self.ring.newest()
-            elem_before = self._element_signature(first)
-            app_before = self._app_window_signature(first)
+            elem_before = self._element_signature(first) if can_auto_extend else None
+            app_before = self._app_window_signature(first) if can_auto_extend else None
             actions_before = self._actions_run
             task_done_before = self._task_done_count
             self._turn_frames, self._turn_anchor, self._turn_gap = [first] if first else [], None, False
@@ -3841,16 +3938,43 @@ class Brain:
                     break
             if self._after_repeat(changes0, result):
                 break
-            frame_after = self.ring.newest()
-            wait_for = getattr(self.elements, "wait_for", None)
-            table_after = (
-                await wait_for(frame_after.seq, frame_after.width, frame_after.height, timeout=0.2)
-                if callable(wait_for) and frame_after is not None and turn >= self._turn_budget
-                else None
-            )
-            elem_after = self._element_signature(frame_after, table=table_after)
-            app_after = self._app_window_signature(frame_after)
-            thumb_after = self._thumb_bytes(frame_after)
+            frame_after = self.ring.newest() if track_state_history else None
+            elem_after = None
+            app_after = None
+            thumb_after = None
+            if track_state_history:
+                table_after = (
+                    await self._wait_elements(frame_after, 0.2)
+                    if can_auto_extend and frame_after is not None and turn >= self._turn_budget
+                    else None
+                )
+                if self.killswitch.stopped:
+                    result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
+                    break
+                elem_after = self._element_signature(frame_after, table=table_after)
+                app_after = self._app_window_signature(frame_after)
+                thumb_after = self._thumb_bytes(frame_after)
+            if early_osc_enabled and turn < self._turn_budget and self._turn_mutated:
+                if self._task_done_count > task_done_before:
+                    self._oscillation_streak = 0
+                elif self._revisited_earlier_state(thumb_after, elem_after, app_after):
+                    self._oscillation_streak += 1
+                    if self._oscillation_streak >= self.cfg.early_oscillation_limit:
+                        result.status = "stuck"
+                        result.stop_detail = "oscillation"
+                        result.error = (
+                            f"Stopped after {turn} turns: screen state oscillated between previous views "
+                            "without new progress."
+                        )
+                        self._log("oscillation_halt", turn=turn, streak=self._oscillation_streak)
+                        self._progress(stuck="oscillation", streak=self._oscillation_streak)
+                        break
+                    self.feedback.append(
+                        "The screen returned to an earlier state without new progress. "
+                        "Do not repeat the same back-and-forth loop; try a different path or ask the user."
+                    )
+                else:
+                    self._oscillation_streak = 0
             if turn >= self._turn_budget:
                 # Before terminating with max_turns (or spending an extra turn
                 # beyond the soft limit), run one read-only completion check on
@@ -3866,7 +3990,11 @@ class Brain:
                     and not self.cfg.dry_run
                     and not self.cfg.guide
                 ):
-                    p = await self._early_done()
+                    self._app_state_wait_s = 0.0 if can_auto_extend else 0.2
+                    try:
+                        p = await self._early_done()
+                    finally:
+                        self._app_state_wait_s = 0.0
                     self._last_early_checked_turn = turn
                     self._progress(check="last_turn", score=p, threshold=self.cfg.early_done_threshold)
                     if self.killswitch.stopped:
@@ -3913,9 +4041,10 @@ class Brain:
                         self._progress(extend_denied=reason)
                 elif hard_limit > self.cfg.max_turns:
                     result.stop_detail = "hard_limit"
-            self._state_history = (self._state_history + [(thumb_after, elem_after, app_after)])[
-                -OSCILLATION_HISTORY_LIMIT:
-            ]
+            if track_state_history:
+                self._state_history = (self._state_history + [(thumb_after, elem_after, app_after)])[
+                    -OSCILLATION_HISTORY_LIMIT:
+                ]
         return result
 
 

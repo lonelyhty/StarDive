@@ -533,6 +533,9 @@ APP_PROVIDERS = {
     "deepseek": "deepseek",
     "vercel": "vercel",
     "vercel ai gateway": "vercel",
+    "openai compatible": "openai-compatible",
+    "openai-compatible": "openai-compatible",
+    "custom": "openai-compatible",
     "local": "ollama",
     "demo": "fake",
 }
@@ -1775,7 +1778,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--client", "--freefall", dest="freefall", help="path to the native client (default app/build/stardive-client)"
     )
     lb.add_argument("--fixture", help="path to FixtureApp.app (default app/build/FixtureApp.app)")
-    lb.add_argument("--wav", help="request WAV (16-bit mono); default: generated with `say`")
+    lb.add_argument("--wav", help="complete, nonempty 16-bit mono request WAV; default: generated with `say`")
     lb.add_argument("--timeout", type=float, default=40.0, help="seconds per run")
     lb.add_argument("--pause", type=float, default=2.0, help="seconds between runs")
     lb.add_argument("--out-dir", help="logs and results.json (default: a temp dir)")
@@ -1804,6 +1807,31 @@ def build_parser() -> argparse.ArgumentParser:
     )
     serve.add_argument("--self-test", action="store_true", help=argparse.SUPPRESS)
     serve.set_defaults(func=cmd_serve)
+    mic = sub.add_parser("mic-calibrate", help="Manage per-microphone acoustic calibration")
+    mic.set_defaults(func=cmd_mic_calibrate)
+    commands = mic.add_subparsers(dest="action", required=True)
+    for name in ("status", "select", "set-mode", "calibrate", "delete"):
+        command = commands.add_parser(name)
+        command.add_argument("--mic-uid", required=name in ("select", "calibrate", "delete"))
+        command.add_argument("--mic-name", default="")
+        if name == "set-mode":
+            command.add_argument("mode")
+        if name == "calibrate":
+            command.add_argument("--rate", default="24000")
+            command.add_argument("--ambient-seconds", default="3")
+            command.add_argument("--also-enroll-speaker", action="store_true")
+    report = commands.add_parser("report")
+    report.add_argument("--days", default="7")
+    report.add_argument("--json", action="store_true")
+
+    speaker = sub.add_parser("speaker-profile", help="Manage the optional Mac voiceprint")
+    speaker.set_defaults(func=cmd_speaker_profile)
+    actions = speaker.add_subparsers(dest="action", required=True)
+    for action in ("status", "prepare", "delete"):
+        actions.add_parser(action)
+    actions.add_parser("toggle").add_argument("value", choices=("on", "off"))
+    actions.add_parser("enroll").add_argument("--rate", type=int, choices=(24000, 16000), default=24000)
+
     speech = sub.add_parser("speech-model", help="on-device speech-to-text: download, check or remove the model")
     speech.add_argument("action", choices=["install", "status", "remove"])
     speech.add_argument(
@@ -1845,6 +1873,16 @@ def build_parser() -> argparse.ArgumentParser:
     whoami = sub.add_parser("whoami", help="show the signed-in Raixis account and credit balance")
     whoami.add_argument("--json", action="store_true", help="machine-readable JSON output")
     whoami.set_defaults(func=cmd_whoami)
+
+    feedback = sub.add_parser("feedback", help="submit feedback to Raixis (reads JSON payload from stdin with --stdin)")
+    feedback.add_argument("--stdin", action="store_true", help="read a JSON payload object from stdin")
+    feedback.add_argument("--category", default="functional", help="feedback category")
+    feedback.add_argument("--title", default="", help="short feedback title")
+    feedback.add_argument("--description", default="", help="feedback details")
+    feedback.add_argument("--email", default="", help="reply email (defaults to signed-in account email)")
+    feedback.add_argument("--image", action="append", default=[], help="optional PNG/JPEG/WebP screenshot path")
+    feedback.add_argument("--json", action="store_true", help="machine-readable JSON output")
+    feedback.set_defaults(func=cmd_feedback)
     return p
 
 
@@ -2246,6 +2284,154 @@ def cmd_serve(args):
         return 0
 
 
+def _mic_enroll(pcm):
+    from importlib.util import find_spec
+
+    from .audio import speaker_embedding as speaker
+    from .audio.speaker_profile import MacSpeakerProfileStore
+
+    try:
+        root = speaker.default_speaker_models_root()
+        if not find_spec("sherpa_onnx") or not speaker.models_ready(root):
+            return False, "请先准备本机声纹组件和模型。"
+        vector = speaker.SpeakerEncoder(root).enroll_16k(pcm)
+        store = MacSpeakerProfileStore()
+        enabled = store.status(expected_model_sha256=speaker.MODEL_SHA256) == "enabled"
+        store.save_enrollment(vector, model_sha256=speaker.MODEL_SHA256, enabled=enabled)
+        return True, "个人声纹已更新，开关保持原状。"
+    except Exception:
+        return False, "声纹未更新，请检查本机模型、钥匙串和录音。"
+
+
+def cmd_mic_calibrate(args):
+    from .audio.mic_calibration import MicProfileStore, analyze_calibration, format_eval_report, summarize_eval_log
+    from .audio.silero import SileroDetector
+    from .audio.sources import resample
+
+    try:
+        store = MicProfileStore()
+        if args.action == "report":
+            days = int(args.days)
+            if days <= 0:
+                raise ValueError
+            rows = summarize_eval_log(store.path.with_name("audio-eval.jsonl"), days=days)
+            print(json.dumps(rows, ensure_ascii=False) if args.json else format_eval_report(rows))
+            return 0
+        uid, name = args.mic_uid, args.mic_name
+        if uid is not None and not uid.strip():
+            raise ValueError
+        updated, note = False, ""
+        if args.action == "select":
+            store.select_mic(uid, name)
+        elif args.action == "delete":
+            store.delete_profile(uid)
+        elif args.action == "set-mode":
+            store.set_mode(uid, args.mode, name)
+        elif args.action == "calibrate":
+            rate, seconds = int(args.rate), float(args.ambient_seconds)
+            if not 8000 <= rate <= 192000 or not 2 <= seconds <= 6:
+                raise ValueError
+            split = int(rate * seconds) * 2
+            pcm = sys.stdin.buffer.read(split + rate * 30 + 1)
+            if len(pcm) % 2 or not rate * 8 <= len(pcm) - split <= rate * 30:
+                raise ValueError
+            speech = resample(pcm[split:], rate, 16000)
+            ambient = resample(pcm[:split], rate, 16000)
+            try:
+                analysis = analyze_calibration(ambient, speech, vad=SileroDetector())
+            except RuntimeError:
+                analysis = analyze_calibration(ambient, speech)
+            store.save_calibration(uid, name, analysis)
+            if args.also_enroll_speaker:
+                updated, note = _mic_enroll(speech)
+        payload = store.status_payload(uid, name)
+        payload.update(speaker_updated=updated, speaker_note=note)
+        print(json.dumps(payload, ensure_ascii=False), flush=True)
+        return 0
+    except (ValueError, OverflowError):
+        print("error 请检查参数和录音长度，确保自然朗读至少 1.5 秒。")
+    except Exception:
+        print("error 无法完成麦克风操作，请检查本机配置与目录权限。")
+    return 1
+
+
+def cmd_speaker_profile(args):
+    import signal
+    from importlib.util import find_spec
+
+    from .audio import speaker_embedding as speaker
+    from .audio.sources import resample
+    from .audio.speaker_profile import MacSpeakerProfileStore, SpeakerProfileError
+
+    root = speaker.default_speaker_models_root()
+    runtime = find_spec("sherpa_onnx") is not None
+    expected = {"expected_model_sha256": speaker.MODEL_SHA256}
+    needs_model = args.action in ("prepare", "enroll") or (args.action == "toggle" and args.value == "on")
+    if needs_model and not runtime:
+        print("error 需要先安装本机声纹组件（sherpa-onnx）。", flush=True)
+        return 1
+
+    def cancel(*_):
+        raise SystemExit(1)
+
+    try:
+        if args.action == "prepare":
+            previous = signal.signal(signal.SIGTERM, cancel)
+            try:
+                speaker.prepare_models(root, progress=lambda n: print(f"progress {n:.2f}", flush=True))
+            finally:
+                signal.signal(signal.SIGTERM, previous)
+            print("ready", flush=True)
+        elif needs_model and not speaker.models_ready(root):
+            print("error 请先准备声纹模型。", flush=True)
+            return 1
+
+        store = MacSpeakerProfileStore()
+        if args.action == "enroll":
+            limit = args.rate * 2 * 16
+            pcm = sys.stdin.buffer.read(limit + 1)
+            if len(pcm) > limit or len(pcm) % 2 or len(pcm) < args.rate * 2 * 4:
+                raise ValueError
+            vector = speaker.SpeakerEncoder(root).enroll_16k(resample(pcm, args.rate, speaker.RATE))
+            store.save_enrollment(vector, model_sha256=speaker.MODEL_SHA256, enabled=False)
+        elif args.action == "toggle":
+            store.set_enabled(args.value == "on", **expected)
+        elif args.action == "delete":
+            store.delete()
+
+        error = ""
+        try:
+            state = store.status(**expected)
+        except SpeakerProfileError:
+            state = "broken"
+            error = "无法读取声纹。请检查钥匙串，若模板损坏或模型不匹配，请删除并重录。"
+        print(
+            json.dumps(
+                {
+                    "runtime": runtime,
+                    "models_ready": speaker.models_ready(root),
+                    "enrolled": state in ("enabled", "disabled"),
+                    "enabled": state == "enabled",
+                    "broken": state == "broken",
+                    "error": error,
+                },
+                ensure_ascii=False,
+            ),
+            flush=True,
+        )
+        return 0
+    except SpeakerProfileError:
+        message = "请检查本机钥匙串和声纹录入状态，必要时删除并重录。"
+    except ValueError:
+        message = "录音时长或有效语音不足，请清晰朗读 10 秒后重试。"
+    except speaker.SpeakerModelUnavailableError:
+        message = "声纹模型不可用，请检查网络和本机组件后重新准备。"
+    except Exception:
+        message = "声纹操作失败，请检查本机组件和钥匙串后重试。"
+    print(f"error {message}", flush=True)
+    return 1
+
+
 def cmd_speech_model(args):
     """Short lines StarDive.app reads. status: "unavailable" (wrong Python), or
     "needs-runtime" if the local-stt extra is missing, then "<spec>
@@ -2445,6 +2631,71 @@ def cmd_logout(args) -> int:
             "note: RAIXIS_ACCESS_TOKEN is set in this shell; unset it to stop overriding saved credentials.",
             file=sys.stderr,
         )
+    return 0
+
+
+def cmd_feedback(args) -> int:
+    from . import raixis_auth
+
+    def _fail(message: str, code: int, *, status_code: int | None = None, auth_required: bool = False) -> int:
+        if args.json:
+            body: dict[str, Any] = {"ok": False, "error": message}
+            if status_code is not None:
+                body["status_code"] = status_code
+            if auth_required:
+                body["auth_required"] = True
+            print(json.dumps(body, ensure_ascii=True))
+        else:
+            print(f"error: {message}", file=sys.stderr)
+        return code
+
+    if args.stdin:
+        raw = sys.stdin.read()
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return _fail("invalid JSON payload on stdin", 2)
+        if not isinstance(data, dict):
+            return _fail("stdin payload must be a JSON object", 2)
+        images = data.get("images") or []
+        if not isinstance(images, list) or not all(isinstance(item, str) for item in images):
+            return _fail("images must be a list of file paths", 2)
+        kwargs: dict[str, Any] = {
+            "category": data.get("category", "functional"),
+            "title": data.get("title", ""),
+            "description": data.get("description", ""),
+            "email": data.get("email"),
+            "reproduction_steps": data.get("reproduction_steps"),
+            "expected_result": data.get("expected_result"),
+            "actual_result": data.get("actual_result"),
+            "page_url": data.get("page_url"),
+            "locale": data.get("locale", "zh"),
+            "user_agent": data.get("user_agent"),
+            "image_paths": images,
+        }
+    else:
+        kwargs = {
+            "category": args.category,
+            "title": args.title,
+            "description": args.description,
+            "email": args.email or None,
+            "image_paths": list(args.image or []),
+        }
+
+    try:
+        result = raixis_auth.submit_feedback(**kwargs)
+    except raixis_auth.RaixisFeedbackValidationError as exc:
+        return _fail(str(exc), 2)
+    except (raixis_auth.RaixisAuthError, OSError) as exc:
+        status_code = exc.status_code if isinstance(exc, raixis_auth.RaixisAuthError) else None
+        msg = str(exc)
+        auth_required = status_code == 401 or "not signed in" in msg.lower()
+        return _fail(msg, 3, status_code=status_code, auth_required=auth_required)
+
+    if args.json:
+        print(json.dumps({**result, "ok": True}, ensure_ascii=True))
+        return 0
+    print(f"Feedback submitted (id={result['id']}): {result['message']}")
     return 0
 
 

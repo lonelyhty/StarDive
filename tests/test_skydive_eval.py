@@ -24,7 +24,22 @@ def offline(monkeypatch):
     def blocked(*args, **kwargs):
         pytest.fail("unexpected network or child process")
 
-    monkeypatch.setattr(socket.socket, "connect", blocked)
+    original_connect = socket.socket.connect
+
+    def connect(sock, address):
+        # Only CPython's socketpair implementation may connect on loopback.
+        # asyncio uses this to wake up the Windows event loop.
+        pair = getattr(socket, "_fallback_socketpair", socket.socketpair)
+        if (
+            sys.platform == "win32"
+            and isinstance(address, tuple)
+            and address[0] in ("127.0.0.1", "::1")
+            and sys._getframe(1).f_code is getattr(pair, "__code__", None)
+        ):
+            return original_connect(sock, address)
+        blocked()
+
+    monkeypatch.setattr(socket.socket, "connect", connect)
     monkeypatch.setattr(subprocess, "Popen", blocked)
     monkeypatch.setattr(cli, "load_env_file", lambda _: {})
     monkeypatch.delenv("STARDIVE_EDITION", raising=False)
@@ -73,7 +88,7 @@ def test_wav_dir_delivers_full_selected_pcm_to_model(tmp_path, probe):
     assert [(text, pcm, wav) for text, pcm, wav, _ in probe.inputs] == [
         ("", clip, pcm16_to_wav(clip)) for clip in clips
     ]
-    report = json.loads(out.read_text())
+    report = json.loads(out.read_text(encoding="utf-8"))
     assert report["audio_source"] == "wav"
     assert report["summaries"][0]["total"] == 2
     assert report["summaries"][0]["passed"] == 0
@@ -126,11 +141,45 @@ def test_ambiguous_recipient_cannot_be_chosen_before_asking():
     assert not case.evaluate(state, "asked", "")[0]
 
 
+def test_navigation_requires_explicit_wavs_and_keeps_default_suite_unchanged(tmp_path, probe, monkeypatch):
+    cases = build_eval_cases("navigation")
+    assert len(cases) == 4 and {case.suite for case in cases} == {"navigation"}
+    assert not {case.case_id for case in cases}.intersection(case.case_id for case in build_eval_cases())
+    args = ["eval", "--allow-paid", "--suite", "navigation"]
+    monkeypatch.setenv("SKYDIVE_AUDIO_CACHE", str(tmp_path))
+    assert cli.main(args) != 0
+    assert not probe.inputs
+    clips = [bytes([n, 17]) * 640 + bytes(32_000) + bytes([n, 23]) * 320 for n in range(1, 5)]
+    for case, clip in zip(cases, clips, strict=True):
+        (tmp_path / f"{case.case_id}.wav").write_bytes(pcm16_to_wav(clip))
+    out = tmp_path / "result.json"
+    assert cli.main([*args, "--wav-dir", str(tmp_path), "--out", str(out)]) == 0
+    assert [pcm for _, pcm, _, _ in probe.inputs] == clips
+    for case, (text, _, _, snapshot) in zip(cases, probe.inputs, strict=True):
+        assert text == "" and all(value not in snapshot for value in (case.case_id, case.utterance, case.title))
+    report = json.loads(out.read_text(encoding="utf-8"))
+    assert report["audio_source"] == "wav" and report["environment"] == "mock_desktop"
+    assert report["summaries"][0]["navigation_passed"] == "0/4"
+    assert {row["final_status"] for row in report["cases"]} == {"asked"}
+
+
+def test_navigation_can_use_more_than_six_steps_without_claiming_progress(probe, monkeypatch):
+    async def paused(**kwargs):
+        yield "wait 1\n"
+
+    monkeypatch.setattr(probe, "stream_turn", paused)
+    case = build_eval_cases("navigation")[0]
+    row = asyncio.run(runner.run_case_for_adapter("probe", probe, case, bytes(640)))
+    assert row["steps"] == 16 and not row["passed"]
+    short = asyncio.run(runner.run_case_for_adapter("probe", probe, build_eval_cases("betatest")[0], bytes(640)))
+    assert short["steps"] == 6 and not short["passed"]
+
+
 def test_synthetic_default_is_labelled(tmp_path, probe, monkeypatch):
     monkeypatch.setattr(runner, "synthesize_mandarin_pcm", lambda _: bytes(640))
     out = tmp_path / "synthetic.json"
     assert cli.main(["eval", "--allow-paid", "--suite", "betatest", "--out", str(out)]) == 0
-    data = json.loads(out.read_text())
+    data = json.loads(out.read_text(encoding="utf-8"))
     assert data["audio_source"] == "synthetic"
     assert data["environment"] == "mock_desktop"
 
@@ -241,7 +290,7 @@ def test_winlab_remote_eval_source(winlab, tmp_path, monkeypatch, probe, flag, s
             output = PureWindowsPath(args[i])
             args[i] = str(report)
             assert cli.main(args) == 0
-            assert json.loads(report.read_text())["audio_source"] == source
+            assert json.loads(report.read_text(encoding="utf-8"))["audio_source"] == source
         return subprocess.CompletedProcess(cmd, 0, "test", "")
 
     monkeypatch.setattr(subprocess, "run", run)
@@ -420,7 +469,7 @@ def test_late_voice_followup_cannot_pass_as_interruption(tmp_path, probe, monkey
     monkeypatch.setattr(advanced_e2e, "synthesize_mandarin_pcm", lambda _: bytes(640))
     out = tmp_path / "advanced.json"
     assert cli.main(["advanced-eval", "--allow-paid", "--out", str(out)]) == 0
-    long, halt, pivot = json.loads(out.read_text())
+    long, halt, pivot = json.loads(out.read_text(encoding="utf-8"))
     assert halt["ep1_status"] == "asked" and not halt["passed"]
     assert not long["passed"] and not pivot["passed"]
 
@@ -441,7 +490,7 @@ def test_supplied_audio_does_not_echo_transcript_or_model_text(probe, monkeypatc
         (tmp_path / f"{case.case_id}.wav").write_bytes(pcm16_to_wav(bytes(640)))
     out = tmp_path / "report.json"
     assert cli.main(["eval", "--allow-paid", "--suite", "betatest", "--wav-dir", str(tmp_path), "--out", str(out)]) == 0
-    assert "fixture-private" not in capsys.readouterr().out + out.read_text()
+    assert "fixture-private" not in capsys.readouterr().out + out.read_text(encoding="utf-8")
 
 
 def test_winlab_sync_failure_never_uploads_inputs(winlab, monkeypatch):
@@ -519,7 +568,9 @@ def test_2048_silent_clip_exits_and_closes(monkeypatch, tmp_path):
     from unittest.mock import AsyncMock
     from freefall.skydive.eval import game_2048 as game
 
-    monkeypatch.setattr(game.os, "environ", {"QWEN_API_KEY": "mock"})
+    monkeypatch.setattr(
+        game.os, "environ", {"QWEN_API_KEY": "mock", "HOME": str(tmp_path), "USERPROFILE": str(tmp_path)}
+    )
     monkeypatch.setattr(game.tempfile, "mkdtemp", lambda **_: str(tmp_path))
     monkeypatch.setattr(game, "_find_browser_bin", lambda: "mock")
     env = AsyncMock()
@@ -556,7 +607,7 @@ def test_chrome_ambiguous_recipient_report(monkeypatch, tmp_path, recipient, pas
     out = tmp_path / "report.json"
     assert cli.main(["chrome-eval", "--allow-paid", "--html", str(html), "--out", str(out)]) == 0
     run.assert_awaited_once_with(audio_pcm=bytes(640))
-    assert json.loads(out.read_text())[0]["passed"] is passed
+    assert json.loads(out.read_text(encoding="utf-8"))[0]["passed"] is passed
     env.close.assert_awaited_once()
 
 
@@ -620,3 +671,16 @@ def test_2048_cli_distinguishes_run_error_from_game_result(monkeypatch, reason, 
     monkeypatch.setattr(game_2048, "run_2048_benchmark", run)
     assert cli.main(["play-2048", "--allow-paid"]) == code
     run.assert_awaited_once()
+
+
+def test_offline_guard_allows_asyncio_wakeup_but_blocks_unrelated_loopback(monkeypatch):
+    first, second = socket.socketpair()
+    with first, second:
+        first.sendall(b"x")
+        assert second.recv(1) == b"x"
+    # A closed socket cannot contact a service, even with a broken test guard.
+    with socket.socket() as probe:
+        probe.close()
+        monkeypatch.setattr(sys, "platform", "win32")
+        with pytest.raises(pytest.fail.Exception, match="unexpected network"):
+            probe.connect(("127.0.0.1", 1))

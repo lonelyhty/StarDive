@@ -16,7 +16,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
    });
    await page.addInitScript(({provider,speech})=>{
     localStorage.prefs=JSON.stringify({provider,speech,asrModel:"qwen3-asr:1.7b",mode:"dry-run",micDevice:"mock-mic",speechLanguage:"zh"});
-    window.captures=0;window.handlers={};window.panels=[];
+    window.captures=0;window.liveRequests=0;window.handlers={};window.panels=[];
     window.lines=[];window.stops=0;
     window.SpeechSynthesisUtterance=class{constructor(text){this.text=text;}};
     Object.defineProperty(window,"speechSynthesis",{value:{
@@ -26,6 +26,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
     }});
     navigator.mediaDevices.getUserMedia=async options=>{
      if(window.missingMic)throw new DOMException("deviceId","OverconstrainedError");
+     if(window.holdMic)return new Promise(resolve=>window.grantMic=resolve);
      window.audioSource=options.audio.deviceId?.exact;
      window.captures++;
      const stream=new AudioContext().createMediaStreamDestination().stream;
@@ -34,9 +35,14 @@ const path=require("node:path"),assert=require("node:assert/strict");
     };
     window.__TAURI__={event:{listen(name,fn){handlers[name]=fn;return ()=>{};}},core:{invoke:async(name,args)=>{
      if(name==="official_build"||name==="confirmation_default")return true;
+     if(name==="set_overlay_visible"){(window.overlayCalls??=[]).push(Boolean(args.visible));return Boolean(args.visible);}
+     if(name==="set_voice_shortcut"){(window.shortcutCalls??=[]).push(String(args.spec??""));return String(args.spec??"");}
      if(name==="island_shape"){window.bounds=args.bounds;window.radius=args.radius;}
      if(name==="panel")panels.push(args.action);
-     if(name==="request"&&args.req.op==="live"){window.req=args.req;return new Promise(()=>{});}
+     if(name==="request"&&args.req.op==="live"){
+      window.liveRequests++;window.req=args.req;
+      return new Promise(resolve=>window.finishLive=resolve);
+     }
     }}};
    },{provider,speech});
    await page.goto("https://island.invalid/island.html");
@@ -65,6 +71,15 @@ const path=require("node:path"),assert=require("node:assert/strict");
    await page.waitForFunction(()=>document.querySelector(".pill").offsetHeight===70);
    await checkShape([5,5,535,75]);
    assert.equal(await page.evaluate(()=>Math.round(radius*innerHeight)),16);
+   if(speech==="local-live"){
+    await page.evaluate(()=>window.holdMic=true);
+    await page.click("#mic",{timeout:4000});
+    await page.waitForFunction(()=>!!window.grantMic);
+    await page.evaluate(()=>{handlers.cancel();window.holdMic=false;});
+    assert.equal(await page.isEnabled("#keyboard"),true,"Stop must not wait for microphone permission");
+    assert.equal(await page.isEnabled("#mic"),true);
+    assert.equal(await page.evaluate(()=>localStorage.state),"待命");
+   }
    if(provider==="raixis"&&speech==="raixis-live"){
     await page.evaluate(()=>{window.missingMic=true;window.req=null;});
     await page.click("#mic",{timeout:4000});
@@ -91,6 +106,18 @@ const path=require("node:path"),assert=require("node:assert/strict");
     await page.waitForFunction(first=>getComputedStyle(document.querySelector(".orbit"),"::before").transform!==first,
       await angle(),{timeout:1500});
     await page.evaluate(()=>handlers.live({payload:{stream:req.stream,kind:"state",on:true}}));
+    if(speech==="local-live"){
+     // Grant the cancelled permission while its replacement is listening.
+     await page.evaluate(()=>{
+      const late=new AudioContext().createMediaStreamDestination().stream;
+      window.lateTrack=late.getAudioTracks()[0];
+      grantMic(late);
+     });
+     await page.waitForFunction(()=>lateTrack.readyState==="ended");
+     assert.deepEqual(await page.evaluate(()=>[liveRequests,track.readyState,localStorage.state]),[1,"live","处理中"]);
+     assert.equal(await page.evaluate(()=>localStorage.getItem("raixisBalanceRefresh")),null);
+     assert.equal(await page.isDisabled("#keyboard"),true);
+    }
     assert.deepEqual(await signal(),["none","block"]);
     assert.equal(await page.locator(".orbit rect").evaluate(el=>getComputedStyle(el).fill),"rgb(255, 158, 73)");
     assert.equal(await page.innerText("#caption strong"),"正在聆听");
@@ -194,12 +221,35 @@ const path=require("node:path"),assert=require("node:assert/strict");
    await page.evaluate(()=>handlers.cancel());
    assert.equal(await page.evaluate(()=>track.readyState),"ended");
    assert.deepEqual(await signal(),["none","none"]);
+   assert.equal(await page.isDisabled("#mic"),true,"A submitted call still owns the native session");
+   await page.evaluate(()=>finishLive());
+   await page.waitForFunction(()=>!document.querySelector("#mic").disabled);
+   assert.equal(await page.evaluate(()=>localStorage.state),"待命");
    // The native bridge can wake a click-through window without a DOM mousemove.
    await page.evaluate(()=>handlers["island-hover"]({payload:true}));
    await checkShape([5,5,535,75]);
    await page.evaluate(()=>handlers["island-hover"]({payload:false}));
    await checkShape([186,5,354,41]);
    assert.deepEqual(await surface(),[0,255,true]);
+   // Overlay visibility and voice shortcut updates sync without interrupting an active live session.
+   assert.deepEqual(await page.evaluate(()=>window.overlayCalls),[false]);
+   assert.deepEqual(await page.evaluate(()=>window.shortcutCalls),["LeftShift+Z"]);
+   await page.evaluate(()=>{
+     window.req=null;
+     handlers["voice-toggle"]();
+   });
+   await page.waitForFunction(()=>window.req,null,{timeout:4000});
+   await page.evaluate(()=>{
+     const oldValue=localStorage.prefs;
+     localStorage.prefs=JSON.stringify({...JSON.parse(oldValue),overlayVisible:true,voiceShortcut:"Ctrl+Alt+V"});
+     dispatchEvent(new StorageEvent("storage",{key:"prefs",oldValue,newValue:localStorage.prefs}));
+   });
+   await page.waitForFunction(()=>window.overlayCalls.at(-1)===true&&window.shortcutCalls.at(-1)==="Ctrl+Alt+V");
+   assert.equal(await page.evaluate(()=>panels.includes("stop")),false,"overlayVisible and voiceShortcut must not stop an active live call");
+   await page.evaluate(()=>handlers["voice-toggle"]());
+   assert.equal(await page.evaluate(()=>panels.includes("stop")),true,"second voice-toggle must stop active live call");
+   await page.evaluate(()=>{handlers.cancel();finishLive();});
+   await page.waitForFunction(()=>!document.querySelector("#mic").disabled);
    assert.deepEqual(errors,[]);
    console.log("PASS",provider,speech,"->",speech==="local-live"?speech:"raixis-live");
    await page.close();

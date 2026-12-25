@@ -79,11 +79,23 @@ with (
         b'SDUI {"event":"speech_stage","stage":"preview","text":"draft only"}\n',
         b'SDUI {"event":"speech_stage","stage":"preview_error"}\n',
         b'SDUI {"event":"speech_stage","stage":"unknown","text":"secret"}\n',
+        b'SDUI {"event":"status","label":"Working"}\n',
+        b'SDUI {"event":"live","kind":"transcript","role":"user","final":true,"acting":true,"text":"open browser"}\n',
         b'SDUI {"event":"say","text":"blue"}\n',
+        b'SDUI {"event":"live","kind":"transcript","role":"user","final":true,"after_reply":true,"text":"late"}\n',
+        b'SDUI {"event":"status","label":"Listening"}\n',
         b'SDUI {"event":"live","kind":"turn","state":"done"}\n',
     ]
     task.events()
     emit.assert_any_call("live", stream=req["stream"], kind="speech", stage="preview", text="draft only")
+    emit.assert_any_call("live", stream=req["stream"], kind="status", label="Working")
+    emit.assert_any_call("live", stream=req["stream"], kind="status", label="Listening")
+    emit.assert_any_call(
+        "live", stream=req["stream"], kind="transcript", role="user", final=True, acting=True, text="open browser"
+    )
+    emit.assert_any_call(
+        "live", stream=req["stream"], kind="transcript", role="user", final=True, after_reply=True, text="late"
+    )
     task.record.assert_any_call("speech_preview")
     task.record.assert_any_call("speech_preview_error")
     assert "draft only" not in str(task.record.call_args_list)
@@ -206,3 +218,28 @@ def check_local_voice():
 
 check_local_voice()
 print("PASS Whisper loopback endpoint, no gateway, no credentials and explicit language")
+
+
+def check_raixis_voice_no_confirm_popup():
+    import base64
+
+    async def fake_transcribe(model, audio):
+        assert model == bridge.RAIXIS_SEED
+        assert len(audio) == 19200
+        return "打开计算器"
+
+    with (
+        patch("freefall.audio.windows_frontend.Microphone") as microphone,
+        patch("freefall.server.windows_ui.transcribe", side_effect=fake_transcribe),
+        patch.object(bridge, "allowed_account", return_value={"signed": True}) as acct,
+        patch.object(bridge, "confirm", side_effect=AssertionError("unexpected confirm popup")),
+    ):
+        pcm = b"\x00\x20" * 9600
+        microphone.return_value.process.return_value = pcm
+        req = {"speech": "raixis", "pcm": base64.b64encode(pcm).decode()}
+        assert bridge.transcribe_voice(req, Mock())["text"] == "打开计算器"
+        acct.assert_called_once()
+
+
+check_raixis_voice_no_confirm_popup()
+print("PASS Raixis single-utterance voice transcribes without confirm popup")

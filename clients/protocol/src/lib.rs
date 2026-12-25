@@ -55,6 +55,7 @@ pub mod ev {
     pub const LIVE_TRANSCRIPT: &str = "live.transcript";
     pub const LIVE_ACTIVITY: &str = "live.activity";
     pub const AX_QUERY: &str = "ax.query";
+    pub const FRAME_REQUEST: &str = "frame.request";
 }
 
 pub const CLIENT_TO_BRAIN: [&str; 19] = [
@@ -78,7 +79,7 @@ pub const CLIENT_TO_BRAIN: [&str; 19] = [
     ev::ANSWER_INSERT,
     ev::DRAW_EVENT,
 ];
-pub const BRAIN_TO_CLIENT: [&str; 15] = [
+pub const BRAIN_TO_CLIENT: [&str; 16] = [
     ev::SESSION_CREATED,
     ev::LABEL_UPDATED,
     ev::COMMANDS,
@@ -94,6 +95,7 @@ pub const BRAIN_TO_CLIENT: [&str; 15] = [
     ev::LIVE_TRANSCRIPT,
     ev::LIVE_ACTIVITY,
     ev::AX_QUERY,
+    ev::FRAME_REQUEST,
 ];
 
 /// Capabilities this skeleton implements. `live` and `voice.out` come later.
@@ -197,6 +199,8 @@ pub struct SessionCreate {
     pub input_backend: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture: Option<brain::Capture>,
     pub capabilities: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drive_consent: Option<bool>,
@@ -231,6 +235,12 @@ pub struct FrameMeta {
     pub captured: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mapping_floor: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile_grid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile_diff_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile_rgb_diff_ratio: Option<f64>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -444,10 +454,22 @@ pub struct WireCommand {
     pub open_folder: Option<ElementRef>,
     #[serde(default, deserialize_with = "present_guard", skip_serializing_if = "Option::is_none")]
     pub single_window: Option<Value>,
+    #[serde(default, deserialize_with = "present_guard", skip_serializing_if = "Option::is_none")]
+    pub private_click_seq: Option<Value>,
     #[serde(default)]
     pub seq: Option<u32>,
     #[serde(default)]
     pub frame_seq: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_ts: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_credit_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readonly_mode: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensitive_intent: Option<bool>,
     #[serde(default)]
     pub mode: Option<Mode>,
     #[serde(default)]
@@ -461,6 +483,14 @@ pub struct Commands {
     pub cmds: Vec<WireCommand>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_seq: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_ts: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readonly_mode: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensitive_intent: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -475,6 +505,10 @@ pub struct ConfirmRequest {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Say {
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<Vec<String>>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -552,11 +586,47 @@ impl BrainEvent {
             ev::LABEL_UPDATED => BrainEvent::Label(data(&env)?),
             ev::COMMANDS => {
                 let mut batch: Commands = data(&env)?;
-                // As on Swift, the batch supplies only missing frame references.
-                // The session still handles legacy seq and validates the mapping.
-                if let Some(seq) = batch.frame_seq {
-                    for cmd in &mut batch.cmds {
-                        cmd.frame_seq.get_or_insert(seq);
+                for (i, cmd) in batch.cmds.iter_mut().enumerate() {
+                    let raw = env.data["cmds"][i].as_object();
+                    if cmd.private_click_seq.is_some() {
+                        // A guarded click must stand on its own. Don't let a batch default
+                        // or fields dropped by serde (e.g. ax_only) change its meaning.
+                        const FIELDS: [&str; 6] = ["cmd_id", "line", "mode", "seq", "frame_seq", "private_click_seq"];
+                        if !raw.is_some_and(|m| {
+                            m.len() == FIELDS.len() && FIELDS.iter().all(|field| m.contains_key(*field))
+                        }) {
+                            // Keep the guard present so this command gets a refusal receipt.
+                            cmd.private_click_seq = Some(Value::Null);
+                        }
+                    } else if cmd.after_click.is_some() || raw.is_some_and(|m| m.contains_key("after_click")) {
+                        const FIELDS: [&str; 6] = ["cmd_id", "line", "mode", "seq", "frame_seq", "after_click"];
+                        if !raw.is_some_and(|m| {
+                            m.len() == FIELDS.len()
+                                && FIELDS.iter().all(|field| m.contains_key(*field))
+                                && m["after_click"].as_str().is_some_and(|s| !s.is_empty())
+                                && m["mode"].as_str() == Some("background")
+                                && m["seq"].is_u64()
+                                && m["frame_seq"].is_u64()
+                        }) {
+                            // Keep after_click present so explicit null or extra keys are refused.
+                            cmd.after_click = Some(String::new());
+                        }
+                    } else if cmd.single_window.is_none() {
+                        if let Some(seq) = batch.frame_seq {
+                            cmd.frame_seq.get_or_insert(seq);
+                        }
+                        if let Some(ts) = batch.frame_ts {
+                            cmd.frame_ts.get_or_insert(ts);
+                        }
+                        if let Some(epoch) = batch.epoch {
+                            cmd.epoch.get_or_insert(epoch);
+                        }
+                        if let Some(ro) = batch.readonly_mode {
+                            cmd.readonly_mode.get_or_insert(ro);
+                        }
+                        if let Some(si) = batch.sensitive_intent {
+                            cmd.sensitive_intent.get_or_insert(si);
+                        }
                     }
                 }
                 BrainEvent::Commands(batch)
@@ -607,6 +677,70 @@ mod tests {
         assert_eq!(platform_of("freefall-test/0.1"), None);
         assert_eq!(platform_of("stardive-windows-evil/0.1"), None);
         assert!(PLATFORMS.contains(&"windows"));
+    }
+
+    #[test]
+    fn guarded_click_needs_its_own_frame_and_no_other_instructions() {
+        use serde_json::json;
+        let click = json!({"cmd_id":"c", "line":"click 10 20", "mode":"background",
+            "seq":3, "frame_seq":3, "private_click_seq":4});
+        let batch = |cmd: Value| {
+            let packet = json!({"type":"computer.commands", "id":"e", "session":"s", "ts":1,
+                "data":{"frame_seq":3, "cmds":[cmd, {"cmd_id":"w","line":"wait 1"}]}});
+            let BrainEvent::Commands(mut commands) = BrainEvent::parse(&packet.to_string()).unwrap() else {
+                panic!("expected commands")
+            };
+            assert_eq!(commands.cmds[1].frame_seq, Some(3));
+            commands.cmds.remove(0).private_click_seq
+        };
+        assert_eq!(batch(click.clone()), Some(json!(4)));
+        let mut missing = click.clone();
+        missing.as_object_mut().unwrap().remove("frame_seq");
+        assert_eq!(batch(missing), Some(Value::Null));
+        for (key, value) in [
+            ("ax_only", json!(true)),
+            ("image", json!({"png":""})),
+            ("target", Value::Null),
+            ("private_click_seq", Value::Null),
+        ] {
+            let mut mixed = click.clone();
+            mixed[key] = value;
+            assert_eq!(batch(mixed), Some(Value::Null), "{key}");
+        }
+    }
+
+    #[test]
+    fn after_click_needs_its_six_fields_and_rejects_explicit_null() {
+        use serde_json::json;
+        let typed = json!({"cmd_id":"t", "line":"type \"hi\"", "mode":"background",
+            "seq":3, "frame_seq":3, "after_click":"c1"});
+        let parse_one = |cmd: Value| {
+            let packet = json!({"type":"computer.commands", "id":"e", "session":"s", "ts":1,
+                "data":{"frame_seq":3, "cmds":[cmd, {"cmd_id":"w","line":"wait 1"}]}});
+            let BrainEvent::Commands(mut commands) = BrainEvent::parse(&packet.to_string()).unwrap() else {
+                panic!("expected commands")
+            };
+            assert_eq!(commands.cmds[1].frame_seq, Some(3));
+            commands.cmds.remove(0)
+        };
+        assert_eq!(parse_one(typed.clone()).after_click.as_deref(), Some("c1"));
+        let mut missing = typed.clone();
+        missing.as_object_mut().unwrap().remove("frame_seq");
+        let parsed = parse_one(missing);
+        assert_eq!((parsed.after_click.as_deref(), parsed.frame_seq), (Some(""), None));
+        for (key, value) in [
+            ("after_click", Value::Null),
+            ("after_click", json!("")),
+            ("mode", json!("drive")),
+            ("seq", Value::Null),
+            ("ax_only", json!(true)),
+            ("image", json!({"png":""})),
+            ("target", Value::Null),
+        ] {
+            let mut mixed = typed.clone();
+            mixed[key] = value;
+            assert_eq!(parse_one(mixed).after_click.as_deref(), Some(""), "{key}");
+        }
     }
 
     #[test]

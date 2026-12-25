@@ -85,14 +85,21 @@ def test_element_geometry_without_accessible_text(monkeypatch):
     async def ask(session, kind, timeout, **data):
         assert kind == "draw"
         assert data["region"] == [-100, 0, 800, 400]
-        assert data["args"] == {"x": 60, "y": 35, "r": 20}
+        assert data["shape"] == shape
+        assert data["args"] == {
+            "x": 60,
+            "y": 35,
+            "r": 20,
+            "element": {"x": 40, "y": 20, "w": 40, "h": 30},
+        }
         return True
 
     monkeypatch.setattr(ui, "ask_ui", ask)
-    el = dict(x=40, y=20, w=40, h=30, value="never pass through")
+    el = dict(x=40, y=20, w=40, h=30, value="never pass through", label="private label")
     frame = SimpleNamespace(width=400, height=200, seq=7, meta=dict(region=[-100, 0, 800, 400]))
-    cmd = SimpleNamespace(verb="el_point", args=dict(element=el))
-    assert asyncio.run(ui.show(None, cmd, frame))
+    for shape in ("point", "arrow"):
+        cmd = SimpleNamespace(verb=f"el_{shape}", args=dict(element=el))
+        assert asyncio.run(ui.show(None, cmd, frame))
 
 
 def test_screen_to_frame_for_two_anchors(monkeypatch):
@@ -167,3 +174,26 @@ def test_windows_speech_reuses_clip_locally_once_after_cloud_failure(monkeypatch
     model = "raixis:doubao-seed-2-2-turbo"
     assert asyncio.run(ui.transcribe(model, clip)) == "测试文字"
     assert calls == [model, "sensevoice:small"]
+
+
+def test_windows_ui_receive_forwards_live_text_only_for_open_owner_session(monkeypatch):
+    submitted = []
+
+    def accept(text):
+        submitted.append(text)
+        return True  # Accepted directly, never enqueue a second copy.
+
+    live = SimpleNamespace(submit_text=accept)
+    owner_session = SimpleNamespace(_closed=False, owner=True, live=live)
+    monkeypatch.setattr(ui, "_session", owner_session)
+
+    ui._receive({"live_text": "  微信  "})
+    ui._receive({"live_text": "   "})
+    assert submitted == ["微信"]
+
+    # Non-owner or closed sessions must ignore live_text.
+    monkeypatch.setattr(ui, "_session", SimpleNamespace(_closed=False, owner=False, live=live))
+    ui._receive({"live_text": "浏览器"})
+    monkeypatch.setattr(ui, "_session", SimpleNamespace(_closed=True, owner=True, live=live))
+    ui._receive({"live_text": "浏览器"})
+    assert submitted == ["微信"]

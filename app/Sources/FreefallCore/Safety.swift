@@ -1,23 +1,87 @@
 import Foundation
 
 /// Monotonic session clock in seconds; starts at 0 on `session.create`.
+/// Single monotonic time source shared by ScreenCaptureKit `displayTime`,
+/// `CGEvent.timestamp` physical takeover events, `Executor`, and `FinalReviewGate`.
 public final class SessionClock: @unchecked Sendable {
     private let start: UInt64
-    public init() { start = DispatchTime.now().uptimeNanoseconds }
-    public init(startNanos: UInt64) { start = startNanos }
-    public func now() -> Double { Double(DispatchTime.now().uptimeNanoseconds &- start) / 1e9 }
+    private let uptimeProvider: @Sendable () -> UInt64
+
+    public init() {
+        let provider: @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }
+        self.uptimeProvider = provider
+        self.start = provider()
+    }
+
+    public init(startNanos: UInt64) {
+        self.uptimeProvider = { DispatchTime.now().uptimeNanoseconds }
+        self.start = startNanos
+    }
+
+    /// Deterministic clock initializer for zero-drift cross-component tests.
+    public init(startNanos: UInt64? = nil, uptimeNanos: @escaping @Sendable () -> UInt64) {
+        self.uptimeProvider = uptimeNanos
+        self.start = startNanos ?? uptimeNanos()
+    }
+
+    public var startUptimeNanos: UInt64 { start }
+
+    public func now() -> Double {
+        let current = uptimeProvider()
+        return current >= start ? Double(current - start) / 1e9 : 0.0
+    }
+
     public func ms(since t: Double) -> Double { (now() - t) * 1000 }
+
+    /// Exact 128-bit conversion from `mach_absolute_time` host ticks to uptime
+    /// nanoseconds, avoiding `Double` precision loss on long uptimes.
+    public static func hostTicksToUptimeNanos(_ hostTicks: UInt64, numer: UInt32, denom: UInt32) -> UInt64? {
+        guard denom != 0 else { return nil }
+        let product = hostTicks.multipliedFullWidth(by: UInt64(numer))
+        let divisor = UInt64(denom)
+        // Guard against quotient overflow before dividingFullWidth.
+        guard product.high < divisor else { return nil }
+        let (quotient, remainder) = divisor.dividingFullWidth(product)
+        // Round to nearest nanosecond without overflow.
+        let roundUp = remainder >= (divisor - remainder)
+        if roundUp {
+            let (rounded, overflow) = quotient.addingReportingOverflow(1)
+            return overflow ? quotient : rounded
+        }
+        return quotient
+    }
+
+    private static let cachedTimebase: (numer: UInt32, denom: UInt32)? = {
+        var tb = mach_timebase_info_data_t()
+        guard mach_timebase_info(&tb) == 0, tb.denom != 0 else { return nil }
+        return (tb.numer, tb.denom)
+    }()
+
     /// A host-time instant (mach_absolute_time ticks, as ScreenCaptureKit's
     /// displayTime) on this clock; nil before the clock started.
     public func at(hostTicks: UInt64) -> Double? {
-        var tb = mach_timebase_info_data_t()
-        guard mach_timebase_info(&tb) == 0, tb.denom != 0 else { return nil }
-        let nanos = UInt64((Double(hostTicks) * Double(tb.numer) / Double(tb.denom)).rounded())
+        guard let tb = Self.cachedTimebase else { return nil }
+        guard let nanos = Self.hostTicksToUptimeNanos(hostTicks, numer: tb.numer, denom: tb.denom) else {
+            return nil
+        }
         return at(uptimeNanos: nanos)
     }
-    /// An uptime instant in nanoseconds (DispatchTime's) on this clock; nil before the clock started.
+
+    /// An uptime instant in nanoseconds (DispatchTime / CGEvent.timestamp) on this clock;
+    /// nil before the clock started.
     public func at(uptimeNanos: UInt64) -> Double? {
         uptimeNanos >= start ? Double(uptimeNanos - start) / 1e9 : nil
+    }
+
+    /// Resolve a `CGEvent.timestamp` (monotonic uptime nanoseconds) onto this session clock.
+    /// Synthetic events (`eventTimestampNanos == 0`) fall back to `now()`. Hardware events
+    /// that predate session start clamp to `0.0`, and valid events clamp to `<= now()` so
+    /// delivery jitter never places an interrupt in the future.
+    public func resolveEventTime(eventTimestampNanos: UInt64) -> Double {
+        let current = now()
+        guard eventTimestampNanos > 0 else { return current }
+        guard let resolved = at(uptimeNanos: eventTimestampNanos) else { return 0.0 }
+        return min(resolved, current)
     }
 }
 
@@ -62,9 +126,12 @@ public struct ObservedInput: Equatable, Sendable {
     /// Modifier state after a `flagsChanged` event (device-independent
     /// modifier bits of its CGEventFlags), when known.
     public var flags: UInt64?
+    /// Raw hardware `CGEventFlags.rawValue` (including device L/R Shift bits)
+    /// for `keyDown` and `flagsChanged`, when known.
+    public var rawFlags: UInt64?
 
     public init(kind: Kind, keyCode: UInt16? = nil, userData: Int64 = 0, time: Double, x: Double? = nil, y: Double? = nil,
-                flags: UInt64? = nil) {
+                flags: UInt64? = nil, rawFlags: UInt64? = nil) {
         self.kind = kind
         self.keyCode = keyCode
         self.userData = userData
@@ -72,6 +139,7 @@ public struct ObservedInput: Equatable, Sendable {
         self.x = x
         self.y = y
         self.flags = flags
+        self.rawFlags = rawFlags
     }
 
     public var isOurs: Bool { userData == StarDive.eventTag }
@@ -221,11 +289,17 @@ public struct FrameLumaGrid: Equatable, Sendable {
     /// meaningfully compared to `other`, ignoring a 1-column vertical caret
     /// blink and minor compression/anti-aliasing jitter. Supports both 1-plane
     /// luma grids and 3-plane color grids (as emitted by `FrameGate.grid`).
-    func targetChanged(comparedTo other: FrameLumaGrid, around point: (x: Int, y: Int),
-                       patchRadius: Int = 16, lumaThreshold: Int = 16) -> Bool {
+    /// When `allowScaledSameSurface` is true, two grids covering the identical
+    /// `DisplayGeometry` at different resolutions (e.g. cruise vs inspect) are
+    /// compared in normalized `cols x rows` grid coordinates.
+    package func targetChanged(comparedTo other: FrameLumaGrid, around point: (x: Int, y: Int),
+                               patchRadius: Int = 16, lumaThreshold: Int = 16,
+                               allowCaretBlink: Bool = true,
+                               allowScaledSameSurface: Bool = false) -> Bool {
         let cells = cols * rows
-        guard cols > 0, rows > 0, width > 0, height > 0,
-              cols == other.cols, rows == other.rows, width == other.width, height == other.height,
+        let dimsMatch = (width == other.width && height == other.height) || allowScaledSameSurface
+        guard cols > 0, rows > 0, width > 0, height > 0, other.width > 0, other.height > 0,
+              cols == other.cols, rows == other.rows, dimsMatch,
               samples.count == other.samples.count,
               samples.count == cells || samples.count == 3 * cells else { return true }
         let planes = samples.count / cells
@@ -250,6 +324,7 @@ public struct FrameLumaGrid: Equatable, Sendable {
                     }
                 }
                 if differs {
+                    if !allowCaretBlink { return true }
                     changed += 1
                     if c < minC { minC = c }
                     if c > maxC { maxC = c }
@@ -271,6 +346,24 @@ public struct FrameHistory: Sendable {
         public var ts: Double
         public var changedRect: [Int]?
         public var grid: FrameLumaGrid?
+        /// ScreenCaptureKit capture instant on `SessionClock` (at most `ts`), when known.
+        public var captured: Double?
+        /// Shared display/crop geometry for this frame, when known.
+        public var display: DisplayGeometry?
+
+        public var effectiveTs: Double {
+            captured.map { min($0, ts) } ?? ts
+        }
+
+        public init(seq: UInt32, ts: Double, changedRect: [Int]?, grid: FrameLumaGrid? = nil,
+                    captured: Double? = nil, display: DisplayGeometry? = nil) {
+            self.seq = seq
+            self.ts = ts
+            self.changedRect = changedRect
+            self.grid = grid
+            self.captured = captured.map { min($0, ts) }
+            self.display = display
+        }
     }
 
     public var staleMs: Double
@@ -282,20 +375,28 @@ public struct FrameHistory: Sendable {
         self.capacity = capacity
     }
 
-    public mutating func record(seq: UInt32, ts: Double, changedRect: [Int]?, grid: FrameLumaGrid? = nil) {
+    public mutating func record(seq: UInt32, ts: Double, changedRect: [Int]?,
+                                grid: FrameLumaGrid? = nil, captured: Double? = nil,
+                                display: DisplayGeometry? = nil) {
         let resolvedGrid = grid ?? (changedRect == [] ? entries.last?.grid : nil)
-        entries.append(Entry(seq: seq, ts: ts, changedRect: changedRect, grid: resolvedGrid))
+        entries.append(Entry(seq: seq, ts: ts, changedRect: changedRect, grid: resolvedGrid,
+                             captured: captured, display: display))
         if entries.count > capacity { entries.removeFirst(entries.count - capacity) }
     }
 
     public var latest: Entry? { entries.last }
+
+    /// Monotonic source-capture timestamp for `seq` (`min(captured, ts)`), or nil if unknown.
+    public func effectiveTs(for seq: UInt32) -> Double? {
+        entries.first(where: { $0.seq == seq })?.effectiveTs
+    }
 
     /// True when the command written against `seq` should be dropped. `point`
     /// is the command's target in frame pixels; when given, only changes that
     /// touch a small box around it count.
     public func isStale(seq: UInt32?, now: Double, point: (x: Int, y: Int)? = nil, radius: Int = 48) -> Bool {
         guard let seq, let base = entries.first(where: { $0.seq == seq }) else { return false }
-        guard (now - base.ts) * 1000 > staleMs else { return false }
+        guard (now - base.effectiveTs) * 1000 > staleMs else { return false }
         let later = entries.filter { $0.seq > seq }
         guard !later.isEmpty else { return false }
         guard let p = point else { return true }

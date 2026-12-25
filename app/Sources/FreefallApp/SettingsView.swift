@@ -85,6 +85,8 @@ struct SettingsView: View {
     @ViewState var showDiagnosticDetails = false
     @ViewState var showOptionalKeys = false
     @ViewState var showLocalSpeech = false
+    @ViewState var updateSpeaker = false
+    @ViewState var showSpeakerProfile = false
     @ViewState var hover: Pane?
     @ViewState var apps: [String] = []
     var selected: Pane { state.settingsPane ?? .general }
@@ -113,7 +115,7 @@ struct SettingsView: View {
                     SetupSegments(label: selected.title(edition: state.edition),
                                   options: selected.destinations.map { ($0, $0.tabTitle(edition: state.edition)) },
                                   selection: Binding(get: { selected }, set: { state.settingsPane = $0 }))
-                        .frame(width: 248)
+                        .frame(width: selected.section == .models && !SeedLanguage.chinese ? 320 : 248)
                         .padding(.horizontal, 24)
                         .padding(.top, 16)
                 }
@@ -211,6 +213,15 @@ struct SettingsView: View {
                     .foregroundStyle(P.ink3)
                 statusDot
                 Button {
+                    state.showFeedback(UserFeedback.Context(source: .settings))
+                } label: {
+                    Label(tr("反馈与报障…", "Feedback…"), systemImage: "bubble.left.and.exclamationmark.bubble.right")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(SeedSecondaryButton())
+                .padding(.top, 4)
+                Button {
                     state.quitApp()
                 } label: {
                     Label(tr("退出 StarDive", "Quit StarDive"), systemImage: "power")
@@ -218,7 +229,6 @@ struct SettingsView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .buttonStyle(SeedSecondaryButton())
-                .padding(.top, 4)
             }
             .padding(.horizontal, 8)
             .padding(.bottom, 16)
@@ -269,14 +279,16 @@ struct SettingsView: View {
         if state.usesRaixis { return tr("星图锐识", "Raixis") }
         if state.usesArk { return tr("火山方舟", "Volcengine Ark") }
         if state.provider == Bailian.name { return tr("千问", "Qwen (China)") }
+        if state.provider == OpenAICompatible.name { return tr("自定义（OpenAI 兼容）", "Custom (OpenAI-compatible)") }
         if state.provider == "Local" { return tr("本地模型", "Local") }
         return state.provider
     }
 
     private func providerPickerLabel(_ item: BrainLaunch.Provider) -> String {
-        if item.vendor == "raixis" { return tr("星图锐识", "Raixis") }
+        if item.vendor == "raixis" { return tr("星图锐识（可选）", "Raixis (optional)") }
         if item.vendor == "ark" { return tr("火山方舟", "Volcengine Ark") }
         if item.name == Bailian.name { return tr("千问", "Qwen (China)") }
+        if item.name == OpenAICompatible.name { return tr("自定义（OpenAI 兼容）", "Custom (OpenAI-compatible)") }
         if item.name == "Local" { return tr("本地模型 (Ollama)", "Local (Ollama)") }
         return item.name
     }
@@ -348,8 +360,9 @@ struct SettingsView: View {
                     SeedInsetDivider(leading: 16)
                 }
                 if state.edition == .openSource {
-                    destination(tr("连续语音", "Live voice"),
-                                state.usesSkydive ? "Skydive" : tr("标准 · 可切换到 Skydive", "Standard · Switch to Skydive"), .voice)
+                    let detail = state.usesRaixis ? accountVoiceTitle
+                        : state.usesSkydive ? tr("多步任务", "Multi-step tasks") : tr("标准", "Standard")
+                    destination(tr("连续语音", "Live voice"), detail, .voice)
                     SeedInsetDivider(leading: 16)
                 }
                 destination(tr("共享范围", "Sharing scope"), state.sharingScope, .privacy,
@@ -357,9 +370,9 @@ struct SettingsView: View {
                 SeedInsetDivider(leading: 16)
                 destination(tr("系统权限", "Permissions"), tr("查看授权", "Review permissions"), .privacy)
                 SeedInsetDivider(leading: 16)
-                destination(tr("打开指令框", "Open the command box"),
-                            state.workingOpenShortcut?.display ?? tr("设置快捷键", "Set shortcut"), .shortcuts,
-                            dot: state.openShortcutNote == nil ? nil : P.hold)
+                destination(state.usesPushToTalkShortcut ? tr("打开指令框", "Open the command box") : tr("收音快捷键", "Voice shortcut"),
+                            state.workingPrimaryVoiceShortcut?.display ?? tr("设置快捷键", "Set shortcut"), .shortcuts,
+                            dot: (state.usesPushToTalkShortcut ? state.openShortcutNote != nil : (state.voiceShortcutNote != nil || state.taskShortcutNote != nil)) ? P.hold : nil)
             }
         }
     }
@@ -432,7 +445,7 @@ struct SettingsView: View {
                 PreferenceSwitch(tr("允许前台控制", "Allow Drive mode"),
                                  tr("允许操控真实键鼠", "Control real mouse and keyboard"),
                                  $state.driveConsent)
-                PreferenceRow(tr("紧急停止", "Stop everything")) {
+                PreferenceRow(tr("暂停与紧急停止", "Pause & emergency stop")) {
                     StopShortcutHint()
                 }
                 PreferenceRow(tr("鼠标接管灵敏度", "Pointer tolerance")) {
@@ -542,6 +555,7 @@ struct SettingsView: View {
     }
     private func selectProvider(_ name: String) {
         guard state.edition.allows(providerName: name), state.provider != name else { return }
+        guard name != RaixisAccount.providerName || state.testRun == nil else { return }
         state.providerPickedForMe = false
         state.provider = name
         state.model = ModelChoice.preselectedModel(provider: name, edition: state.edition)
@@ -554,6 +568,7 @@ struct SettingsView: View {
 
     private func keyAccountLabel(_ account: String) -> String {
         if account == Bailian.key { return tr("千问", "Qwen (China)") }
+        if account == OpenAICompatible.key { return tr("自定义 OpenAI 兼容（可选）", "Custom OpenAI-compatible (optional)") }
         return account == Doubao.realtimeKey ? AppState.recipientLabel(Disclosure.seedRealtimeRecipient) : account
     }
 
@@ -568,7 +583,7 @@ struct SettingsView: View {
             return
         }
         if let keyed = RaixisAccount.openSourceProviders(edition: state.edition)
-            .first(where: { $0.keyAccount.map(state.keyIsSaved) ?? false }) {
+            .first(where: { !$0.keyOptional && ($0.keyAccount.map(state.keyIsSaved) ?? false) }) {
             selectProvider(keyed.name)
             return
         }
@@ -587,8 +602,8 @@ struct SettingsView: View {
                     SetupSegments(
                         label: tr("接入方式", "Connection"),
                         options: [
-                            (true, tr("锐识账号", "Raixis account")),
                             (false, tr("自有密钥 / 本地模型", "API key / Local model")),
+                            (true, tr("锐识账号（可选）", "Raixis account (optional)")),
                         ],
                         selection: Binding(
                             get: { state.usesRaixis },
@@ -601,7 +616,10 @@ struct SettingsView: View {
                             }
                         )
                     )
-                    .frame(width: 296)
+                    .frame(width: 332)
+                    .disabled(state.testRun != nil)
+                    .help(state.testRun == nil ? tr("选择接入方式", "Choose a connection")
+                          : tr("请先停止本机录制，再切换接入方式。", "Stop local recording before switching connections."))
                 }
             }
             if state.usesRaixis {
@@ -610,7 +628,6 @@ struct SettingsView: View {
                     RaixisSignInCard(state: state)
                 }
             } else {
-                let currentNeedsKey = BrainLaunch.provider(named: state.provider, edition: state.edition).keyAccount != nil
                 PreferenceGroup(qwenVoiceModel == nil ? tr("桌面模型", "Desktop model")
                                                       : tr("桌面与语音模型", "Desktop and voice models"), icon: "square.stack.3d.up") {
                     HStack(spacing: 12) {
@@ -683,6 +700,23 @@ struct SettingsView: View {
                                 }
                             }
                         }
+                    } else if state.provider == OpenAICompatible.name {
+                        PreferenceRow(tr("服务地址", "Base URL")) {
+                            CustomBaseURLControl(state: state, provider: state.provider, width: 324) {
+                                state.brainSettingsChanged()
+                                if !preview {
+                                    Task { @MainActor in await state.discoverCompatibleModels() }
+                                }
+                            }
+                        }
+                        PreferenceHint(tr("支持任意 OpenAI 兼容 /v1 接口（中转站、自建网关、vLLM、OneAPI 等）。API 密钥为可选。",
+                                          "Works with any OpenAI-compatible /v1 endpoint (gateway, proxy, vLLM, etc.). API key is optional."))
+                    } else if KeyCheck.defaultBaseURL(provider: state.provider) != nil {
+                        PreferenceRow(tr("接口地址（可选）", "Base URL (optional)")) {
+                            CustomBaseURLControl(state: state, provider: state.provider, width: 324) {
+                                state.brainSettingsChanged()
+                            }
+                        }
                     }
                     PreferenceRow(tr("桌面模型 · 常规任务", "Desktop model · Regular tasks")) {
                         ModelSelectorControl(
@@ -693,18 +727,19 @@ struct SettingsView: View {
                         )
                     }
                     if let id = qwenVoiceModel {
-                        PreferenceRow(state.usesSkydive ? tr("实时语音 · Skydive", "Live voice · Skydive")
+                        PreferenceRow(state.usesSkydive ? tr("实时语音 · 多步任务", "Live voice · Multi-step tasks")
                                                         : tr("实时语音 · 标准", "Live voice · Standard")) {
                             Text(verbatim: id).font(T.mono)
-                            Button(tr("设置 Skydive", "Set up Skydive")) { state.settingsPane = .voice }
+                            Button(tr("语音设置", "Voice settings")) { state.settingsPane = .voice }
                                 .buttonStyle(SeedActionLink()).fixedSize()
                         }
                     } else if !state.usesArk {
                         ModelPicksNote(provider: state.provider, model: state.model)
                     }
                 }
-                if currentNeedsKey {
-                    PreferenceGroup(tr("API 密钥", "API keys"), icon: "key") {
+                let activeSpec = BrainLaunch.provider(named: state.provider, edition: state.edition)
+                if activeSpec.keyAccount != nil {
+                    PreferenceGroup(activeSpec.keyOptional ? tr("API 密钥（可选）", "API key (optional)") : tr("API 密钥", "API keys"), icon: "key") {
                         apiKeysContent
                     }
                 } else {
@@ -780,6 +815,14 @@ struct SettingsView: View {
                     keyDraft.beginReplacement()
                     keyCheckPhase = .idle
                 }
+                if keyAccount == OpenAICompatible.key {
+                    Button(tr("移除", "Remove")) {
+                        KeychainStore.delete(account: keyAccount)
+                        state.keyRemoved(account: keyAccount)
+                        keyDraft = KeychainDraft()
+                        keyCheckPhase = .idle
+                    }
+                }
             }
         } else {
             HStack(spacing: 8) {
@@ -844,7 +887,7 @@ struct StopShortcutHint: View {
             SeedKeycap(text: "Esc")
             if !SeedLanguage.chinese { Text("twice within 1 second") }
             if showsAction {
-                Text(tr("即可停止任务并关麦", "to stop and mute")).foregroundStyle(P.danger)
+                Text(tr("即可暂停聆听并停止任务", "to pause listening and stop tasks")).foregroundStyle(P.danger)
             }
         }
         .font(T.label)

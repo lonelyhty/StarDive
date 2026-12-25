@@ -6,6 +6,7 @@ gate when a remote decider times out.
 
 from __future__ import annotations
 
+import ast
 import re
 import unicodedata
 import time
@@ -27,7 +28,12 @@ RISKY = re.compile(
     r"publish(?:es|ing)?|post(?:s|ing)?|tweet(?:s|ing)?|delet(?:e|es|ing|ions?)|remov(?:e|es|ing|al)|"
     r"eras(?:e|es|ing|ure)|trash(?:es|ing)?|empty(?:ing)?\s+(?:the\s+)?trash|permanently|"
     r"uninstall(?:s|ing)?|format|rm\s+-rf|drop\s+table|buy(?:s|ing)?|purchas(?:e|es|ing)|pay(?:s|ing)?|"
-    r"payments?|checkout|plac(?:e|es|ing)\s+(?:an?\s+|the\s+|your\s+)?orders?|order\s+now|transfer(?:s|ring)?|"
+    r"payments?|checkout|plac(?:e|es|ing)\s+(?:an?\s+|the\s+|your\s+)?(?:(?:buy|sell|limit|market)\s+)?orders?|order\s+now|confirm\s+order|transfer(?:s|ring)?|"
+    r"sell(?:s|ing)?(?![\s_-]+(?:price|rating|signal|volume|history|side|through|sheet))|"
+    r"withdraw(?:s|ing|al)?(?![\s_-]+(?:history|record|limit|fee|status|rule))|"
+    r"redeem(?:s|ing)?(?![\s_-]+(?:code|history|record|rule))|cash\s*out|repay(?:s|ing)?|borrow(?:s|ing)?|"
+    r"liquidat(?:e|es|ing)|close\s+position|short\s+sell|confirm\s+swap|swap\s+tokens?|token\s+swap|"
+    r"sign(?:ing)?\s+(?:transaction|tx|order|transfer|contract)|confirm\s+signature|approve\s+(?:transaction|tx|spending|allowance|transfer)|"
     r"wires?|passwords?|passcodes?|passphrases?|credentials?|(?:api|secret|private)\s+keys?|"
     r"unsubscrib(?:e|es|ing)|sign(?:s|ing)?[\s-]*in|log(?:s|ging)?[\s-]*in|logins?|resend(?:s|ing)?|"
     r"cancel(?:s|ing|ling)?\s+(?:my\s+|the\s+|your\s+)?(?:subscriptions?|membership|plan|account|order))\b",
@@ -44,9 +50,16 @@ BACKS_OUT = re.compile(
     re.I,
 )
 MILD = re.compile(r"\b(save|download|install|accept|allow|share|invite|reply|forward|close|quit)\b", re.I)
+# A request to the assistant, not a sentence that merely mentions one of these
+# words: "Open the report" is addressed to it, "We were discussing Search
+# yesterday" is not. Allow an optional call name or polite lead-in in front of
+# the verb ("StarDive, ...", "please ...", "can you ..."). A polite lead-in is
+# itself a request whatever verb follows ("Please explain this chart").
 IMPERATIVE = re.compile(
-    r"\b(open|search|click|go to|find|show|type|scroll|close|play|send|write|move|start|stop|"
-    r"can you|could you|please|help me|let'?s|star ?dive|seed ?dive|freefall)\b",
+    r"^(?:(?:hey|ok(?:ay)?)[\s,]+)?"
+    r"(?:(?:star\s*dive|seed\s*dive|freefall)\b"
+    r"|(?:please|can you|could you|would you|will you|let'?s)\b"
+    r"|(?:open|search|click|go to|find|show|type|scroll|close|play|send|write|move|start|stop|help me)\b)",
     re.I,
 )
 
@@ -85,11 +98,30 @@ RISKY_I18N_PLAIN = re.compile(
     "भेज|हटा|मिटा|डिलीट|खरीद|भुगतान|सबमिट|जमा करें|पासवर्ड|"
     "लॉग इन|लॉगिन|साइन इन|सदस्यता रद्द|अनसब्सक्राइब|ऑर्डर करें|"  # hi
     "发送|删除|购买|付款|支付|发布|转账|提交|登录|登入|密码|退订|取消订阅|下单|移除|清空回收站|清空废纸篓|"
-    "结算|结账|充值|提现|汇款|打款|扣款|续费|立即开通|开通会员|银行卡|卡号|安全码|"
+    "结算|结账|充值|提现(?!记录|方式|规则|额度|明细|说明)|汇款|打款|扣款|续费|立即开通|开通会员|银行卡|卡号|安全码|"
+    "买入(?!价格?|评级|建议|信号|记录|明细|榜|量)|买进|卖出(?!价格?|评级|建议|信号|记录|明细|榜|量)|卖掉|"
+    r"[买買卖賣]\s*(?:\d+(?:\.\d+)?|[一二两兩三四五六七八九十百千万萬半]+)\s*(?:股|手|份|[张張]|元|[块塊]|美元|港[币幣]|usdt|usdc|btc|eth)|"
+    "[建加减平清补调开]仓(?!记录|明细)|撤单(?!记录|明细)|(?:确认|提交|下单|发起|立即|市价|限价|买入|卖出)委托|委托(?:买入|卖出|下单)|"
+    "申购(?!记录|费率|状态|规则|明细)|认购(?!记录|费率|规则|明细)|赎回(?!记录|费率|状态|规则|明细)|"
+    "(?:开通|开启|确认|立即|新增)定投|"
+    "转出(?!记录|明细|规则)|转入(?!记录|明细|规则|后台|草稿|人工|客服|编辑|下一步|详情|会议)|"
+    "(?:借|贷|放|还)款(?!记录|计划|明细|日历|计算|利率|规则)|借钱|还钱|"
+    "换汇(?!记录|额度)|结汇(?!记录|额度)|购汇(?!记录|额度)|兑换(?!码|记录|率|比例|规则|说明|中心|商城|专区)|"
+    "授权(?:扣款|支付|转账|交易|代扣)|开通(?:免密|自动续费|自动扣款|代扣)|"
+    "(?:确认|授权|交易|合约|转账|钱包)签名|签名(?:交易|确认|授权)|"
     "清空(?!搜索|筛选|过滤|输入|条件)|清除(?!搜索|筛选|过滤|格式|缓存)|卸载|注销|格式化|重置|抹掉|解散|作废|"
     "回复|转发|群发|发帖|发表|评论|投递|发出|验证码|动态码|口令|密钥|私钥|助记词|"
     "發送|刪除|購買|付款|支付|發布|轉帳|提交|登入|密碼|退訂|取消訂閱|下單|移除|"
-    "結算|結帳|提現|匯款|扣款|續費|銀行卡|卸載|註銷|回覆|轉發|群發|發帖|發表|評論|驗證碼|金鑰|私鑰|"  # zh (simplified, traditional)
+    "結算|結帳|提現(?!記錄|方式|規則|額度|明細|說明)|匯款|扣款|續費|銀行卡|卸載|註銷|"
+    "買入(?!價格?|評級|建議|信號|記錄|明細|榜|量)|買進|賣出(?!價格?|評級|建議|信號|記錄|明細|榜|量)|賣掉|"
+    "[建加減平清補調開]倉(?!記錄|明細)|撤單(?!記錄|明細)|(?:確認|提交|下單|發起|立即|市價|限價|買入|賣出)委託|委託(?:買入|賣出|下單)|"
+    "申購(?!記錄|費率|狀態|規則|明細)|認購(?!記錄|費率|規則|明細)|贖回(?!記錄|費率|狀態|規則|明細)|"
+    "(?:開通|開啟|確認|立即|新增)定投|"
+    "轉出(?!記錄|明細|規則)|轉入(?!記錄|明細|規則|後台|草稿|人工|客服|編輯|下一步|詳情|會議)|"
+    "(?:貸|還)款(?!記錄|計劃|明細|日曆|計算|利率|規則)|"
+    "換匯(?!記錄|額度)|結匯(?!記錄|額度)|購匯(?!記錄|額度)|兌換(?!碼|記錄|率|比例|規則|說明|中心|商城|專區)|"
+    "(?:確認|授權|交易|合約|轉帳|錢包)簽名|簽名(?:交易|確認|授權)|"
+    "回覆|轉發|群發|發帖|發表|評論|驗證碼|金鑰|私鑰|"  # zh (simplified, traditional)
     "送信|送って|削除|購入|支払|投稿|送金|提出|ログイン|サインイン|パスワード|配信停止|購読解除|登録解除|"
     "注文する|注文を確定|注文確定|消去|"  # ja
     "보내|전송|삭제|구매|결제|게시|송금|제출|로그인|비밀번호|암호(?!화)|구독 취소|구독취소|수신 거부|수신거부|"
@@ -102,7 +134,13 @@ _IMPERATIVE_WORDS = (
     "abra|pesquise|busque|digite|escreva|mostre|vá para|feche|encontre|"  # pt
     "открой|найди|нажми|напиши|введи|покажи|перейди|закрой|пожалуйста"  # ru
 )
-IMPERATIVE_I18N = re.compile(rf"\b({_IMPERATIVE_WORDS})\b", re.I)
+# The same rule for the languages whose words are whitespace separated: the
+# verb (or a polite lead-in) opens the request. Chinese, Japanese, Korean,
+# Arabic and Hindi below stay plain substrings: they may put the verb later in
+# the sentence or write without spaces.
+IMPERATIVE_I18N = re.compile(
+    rf"^(?:(?:por favor|s'il te pla[iî]t|s'il vous pla[iî]t|bitte|пожалуйста)[\s,]+)*(?:{_IMPERATIVE_WORDS})\b", re.I
+)
 IMPERATIVE_I18N_PLAIN = re.compile(
     "افتح|ابحث|اضغط|انقر|اكتب|اعرض|اذهب|أغلق|من فضلك|"  # ar
     "खोलो|खोलें|खोजो|खोजें|क्लिक|लिखो|लिखें|दिखाओ|दिखाएं|कृपया|"  # hi
@@ -226,7 +264,8 @@ def risky(text: str) -> bool:
 
 
 def imperative(text: str) -> bool:
-    return bool(IMPERATIVE.search(text) or IMPERATIVE_I18N.search(text) or IMPERATIVE_I18N_PLAIN.search(text))
+    s = text.strip()
+    return bool(IMPERATIVE.match(s) or IMPERATIVE_I18N.match(s) or IMPERATIVE_I18N_PLAIN.search(text))
 
 
 def risk_level(text: str, levels: int = 5) -> float:
@@ -237,6 +276,68 @@ def risk_level(text: str, levels: int = 5) -> float:
     if MILD.search(text):
         return float(max(1, top // 2))
     return 0.0
+
+
+# Choice options: words for space-separated scripts and character bigrams for
+# CJK runs, so "保存" also matches inside "保存这个文件".
+_CJK = "\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff"
+_CHOICE_TOKEN = re.compile(rf"[{_CJK}]+|[^\W_]+")
+_CJK_CHARS = re.compile(rf"[{_CJK}]")
+# An option that declines to guess between candidates. Matched against the
+# whole label so a real control that merely starts with "Ask" ("Ask Copilot")
+# is not promoted as the tie-breaker. "None of these" is the grounding
+# resolver's own abstention option, so an unrelated target ties there and is
+# not handed to whichever control happened to be listed first.
+_CLARIFY = re.compile(
+    r"^(?:ask(?:\s+(?:for\s+clarification|the\s+user|a\s+question|which(?:\s+one)?))?"
+    r"|clarif(?:y|ication|ying)|specify(?:\s+which(?:\s+one)?)?|which(?:\s+one)?"
+    r"|not\s+sure|unsure|unclear"
+    r"|none\s+of\s+(?:these|those|the\s+above)"
+    r"|请问|询问|澄清|请说明|哪一个|不确定|哪个)[\s?.!。？！]*$",
+    re.I,
+)
+
+
+def _choice_tokens(text: str) -> set[str]:
+    out: set[str] = set()
+    for run in _CHOICE_TOKEN.findall(normalize(text)):
+        if len(run) > 1 and _CJK_CHARS.match(run[0]):
+            out.update(run[i : i + 2] for i in range(len(run) - 1))
+        else:
+            out.add(run)
+    return out
+
+
+# A label edge: CJK writing puts no space between words, so a visible name
+# can sit right against other Han characters ("点击保存", "项目2按钮").
+# Only non-CJK word characters end a label: an ASCII word embedded in a
+# longer token ("Save" in "SaveAs", "项目2" in "项目20") still does not match.
+_NON_CJK_WORD = rf"[^\W{_CJK}]"
+
+
+def _whole_label(text: str, label: str) -> bool:
+    """`label` appears in `text` as a whole name after `normalize`: a CJK
+    bigram can also match inside a longer phrase, an exact label cannot."""
+    label = normalize(label).strip()
+    if not label:
+        return False
+    return re.search(rf"(?<!{_NON_CJK_WORD}){re.escape(label)}(?!{_NON_CJK_WORD})", normalize(text)) is not None
+
+
+# AXElement.label() names an option as "<role> <repr(name)>", e.g.
+# "Group '项目2'". Score the visible name but keep the full option as the key.
+_AX_LABEL = re.compile(r"^(?:element|[A-Z][A-Za-z0-9]*) (?:'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\")$")
+
+
+def _choice_name(option: str) -> str:
+    match = _AX_LABEL.match(option.strip())
+    if not match:
+        return option
+    try:
+        name = ast.literal_eval(option.strip().split(" ", 1)[1])
+    except (ValueError, SyntaxError):
+        return option
+    return name if isinstance(name, str) and name else option
 
 
 class LocalDecider:
@@ -258,8 +359,24 @@ class LocalDecider:
                     a.probability = 0.5
             elif q.kind == "choice":
                 opts = q.options or []
-                words = set(re.findall(r"\w+", text.lower()))
-                scores = [len(words & set(re.findall(r"\w+", o.lower()))) + 0.01 for o in opts]
+                words = _choice_tokens(text)
+                scores = []
+                for o in opts:
+                    overlap = len(words & _choice_tokens(o))
+                    # A whole-label match outweighs any partial bigram overlap:
+                    # with ["项目记录2", "项目2"] the text "项目2" must not tie.
+                    name = _choice_name(o)
+                    bonus = len(words) if overlap and _whole_label(text, name) else 0
+                    scores.append(overlap + bonus + 0.01)
+                top = max(scores, default=0.0)
+                # Equally strong candidates are ambiguous: ask instead of
+                # taking whichever option happened to be listed first. A
+                # zero-overlap tie counts too: the text matches nothing, so
+                # the abstention option is the honest choice.
+                if top > 0 and scores.count(top) > 1:
+                    ask = next((i for i, o in enumerate(opts) if _CLARIFY.match(_choice_name(o))), None)
+                    if ask is not None:
+                        scores[ask] = top * 2
                 total = sum(scores) or 1.0
                 a.probabilities = {o: s / total for o, s in zip(opts, scores)}
                 a.choice = max(a.probabilities, key=a.probabilities.get) if opts else None

@@ -41,6 +41,41 @@ ignore the field and execute the original gesture. Deploy the updated
 client with the brain to use the new behavior. A receipt alone cannot
 establish that the window entered the requested directory.
 
+A Windows client can advertise `input.private_click` in an owner-bound
+Background session sharing one app. For Qwen real-time voice via Raixis,
+a single left click that refers to an earlier frame needs proof even
+when the JPEGs match.
+A window that covered the target may be absent from an app-only capture.
+The brain checks the entire frame sequence, the scene, the 64×64 target
+area and the control table. It sends the original
+`seq` and `frame_seq` plus `private_click_seq`, the last frame checked.
+The client requires that exact latest sequence, the original mapping and
+continuous proof of the same window. It checks the receiver and user
+takeover immediately before input. A missing or invalid proof stops the
+click. Never retry it as an ordinary click. Older clients keep the full
+image check.
+
+Windows clients that also advertise `input.bound_type` can retain a
+one-use reference to a focused, writable, non-password edit field at
+the click point. The receipt includes `text_target: "bound"` and
+`text_caret`, the insertion point in pixels of the click frame. No field
+contents leave the device in the receipt. The click's `at` records OS
+dispatch. The first view of the bound field must be captured strictly
+after the result envelope's `ts`, once the client has confirmed focus
+and the collapsed selection. The next background `type`
+names the click command in `after_click`. The brain checks every frame
+from the model's view through the latest capture. Only a blink at that
+caret can differ. Both `seq` and `frame_seq` name the last frame checked.
+If the client has already captured another frame it refuses the write.
+A changed surface, a missing frame, a new input or user takeover also
+invalidates the proof.
+
+Before editing, the client rechecks the process instance, window,
+element, focus, selection and original value. It attempts one write
+through UI Automation and reports `ax_result: "insertion_verified"`
+only after reading the expected value back from the same field.
+Reject an invalid or expired reference without posting keystrokes.
+
 For a plain arrow key that requires a single window, the brain must first
 check for `input.single_window` in this session's capabilities. Only a Mac
 client capturing one app in Background mode advertises it. Set
@@ -200,3 +235,64 @@ ambiguous directory result may offer one to three opaque `directory_options`
 in local display order. A user choice resends the original scoped query with
 one `directory_choice`. The Mac revalidates the window, visible row and
 filesystem identity. Tokens never grant permission or carry paths.
+
+### Fast-brain timing, arbitration, and normalized overlays
+
+`computer.commands` (`Commands` and `WireCommand`) carries optional fields for
+fast-brain temporal fencing and arbitration: `frame_ts` (source frame timestamp
+on the session or client clock), `epoch` (monotonic turn/arbitration epoch),
+`elapsed_credit_ms` (already elapsed time credited toward a `wait` command),
+`readonly_mode` (when true, the client refuses mutating desktop input), and
+`sensitive_intent` (when true, the active user request involves payment or
+deletion, letting clients require manual confirmation for icon-only or generic
+targets).
+Older clients ignore these optional fields. Strict guarded commands
+(`private_click_seq`, `single_window`, and Windows `after_click`) must omit
+them so their minimal wire proofs stay intact.
+
+Clients that advertise `ink.norm1000` accept `ink.draw` payloads with
+`coord_space: "norm_1000"` (plus optional `frame_ts` and `epoch`), mapping the
+0..1000 normalized screen grid directly to display coordinates in one step.
+Without `ink.norm1000`, `ink.draw` continues to send screenshot pixel
+coordinates (`coord_space` omitted or `"pixels"`).
+
+`live.transcript` (agent turns) and `say` accept optional `kind: "question"`
+and `options` (1 to 4 concise strings, <= 64 chars each) when the model asks
+the user to disambiguate a target page or item. Interactive clients keep voice
+listening active so the user can answer by speech first or click an option pill
+to continue the same session directly. Older clients ignore these fields.
+
+`live.transcript` (final user turns, `role: "user"` and `final: true`) also
+accepts optional boolean flags `after_reply` and `acting`. When `after_reply`
+is true, the user's delayed ASR transcript arrived after an agent reply in the
+same turn, so clients preserve the visible reply, question options, and overlay
+bubble instead of wiping them or triggering a new capture boundary. When
+`acting` is true, the same turn is already dispatching desktop actions, so
+clients may retire stale previous-turn replies while preserving in-turn task
+feedback. Older clients ignore these fields.
+
+`live.stop` accepts an optional `keep_task: true` flag to decouple ending audio
+recording/upload from task interruption (`computer.input.nack`). When
+`keep_task` is true, the brain discards unsubmitted audio/VAD buffers, stops
+accepting new microphone input, and lets any already running task finish
+uninterrupted (retiring the live stream automatically once the task ends, or
+resuming audio seamlessly if `live.start` arrives again before it finishes).
+To avoid overloading the `Listening` UI label with task-draining retirement,
+`live.state` carries optional `audio_on` and `task_active` booleans: when audio
+stops while a live task continues draining, the brain emits `live.state` with
+`on: false, audio_on: false, task_active: true`, and emits `on: false,
+audio_on: false, task_active: false` once that draining task finishes (or on a
+hard stop). Older clients ignore these optional fields; omitting `keep_task`
+(or setting it false) preserves the full stop for provider changes, sleep,
+scope revocation, and Escape emergency stops.
+
+Clients that advertise `vision.tile_grid` attach an optional 32x32 RGB tile
+summary (`tile_grid`, base64-encoded 3072 raw bytes) and frame-to-frame change
+ratios (`tile_diff_ratio` for luma, `tile_rgb_diff_ratio` for max-channel RGB)
+to single-stream `media.frame.meta` events. The client computes these values
+strictly from privacy-masked pixels (after secure-field redaction and
+Private-mode window masking) so no out-of-scope or password content leaves the
+device. The brain validates the payload at the wire boundary and consumes it
+without decoding the JPEG; clients without `vision.tile_grid` keep the existing
+server-side fallback. Multi-display `screen.segments.v1` headers omit these
+fields to stay within their 2048-byte metadata limit.

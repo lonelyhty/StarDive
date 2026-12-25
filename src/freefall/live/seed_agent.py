@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 import re
 import time
+import uuid
 from collections import deque
 from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from .. import __version__, draw
 from ..audio.utterance import is_stop
@@ -31,6 +32,7 @@ from .agent import (
     act_failed,
     live_platform,
     offers_open,
+    windows_desktop_open,
 )
 from .base import LiveEvent
 from .hosted_prompt import INSTRUCTIONS as HOSTED_INSTRUCTIONS, SUBMIT
@@ -309,6 +311,10 @@ class SeedAction:
             self.agent._forget()
             if self.agent._mode == "drive":
                 self.agent._opening = (opened_app or cmd.args["text"], opened_bundle)
+                if windows_desktop_open(self.agent.s):
+                    from ..server import windows_click
+
+                    self.agent._opening_windows_fg = windows_click.foreground_key(windows_click.foreground())
             return
         if cmd.verb in {"click", "double"}:
             # An ACK says the click was dispatched, not where the caret landed.
@@ -429,6 +435,8 @@ class SeedRealtimeAgent(LiveAgent):
     async def start(self) -> None:
         self.end_reason = "stopped"
         self._mode = self.s.mode
+        self._trace_sid = uuid.uuid4().hex[:8]
+        self._trace_seq = 0
         self._mic_ready = asyncio.Event()
         self._superseded = False
         self._feedback = _ActionFeedback()
@@ -455,6 +463,7 @@ class SeedRealtimeAgent(LiveAgent):
         self._duplicate_frames = 0
         self._response_displays: dict[int, int] = {}
         self._opening: tuple[str, str | None] | None = None
+        self._opening_windows_fg: Any = None
         self._recent_tools: deque[dict] = deque(maxlen=24)
         self._click: Click | None = None
         self._last_posted_client_t: float | None = None
@@ -626,11 +635,32 @@ class SeedRealtimeAgent(LiveAgent):
             timeline_mark("seed_asr_failed")
             self._record("speech_failed")
 
-    async def close(self) -> None:
+    def is_running_task(self) -> bool:
+        if self.hosted:
+            return False
+        if hasattr(self.backend, "active_task"):
+            return not self.closed and (
+                bool(self.backend.active_task) or any(not t.done() for t in self.tasks) or self.s.acting
+            )
+        return super().is_running_task()
+
+    def pause_audio(self) -> bool:
+        if not super().pause_audio():
+            return False
+        self._pending_bytes = 0
+        discard = getattr(self.backend, "discard_input_audio", None)
+        if callable(discard):
+            discard()
+        self.confirmation = None
+        self._approval_mic = None
+        self._approval_start = None
+        return True
+
+    async def close(self, *, keep_task: bool = False) -> None:
         if self.hosted:
             self.hosted.clear()
         try:
-            await super().close()
+            await super().close(keep_task=keep_task)
         finally:
             try:
                 await self.probe.close("closed" if self.s._closed else self.end_reason)
@@ -658,7 +688,7 @@ class SeedRealtimeAgent(LiveAgent):
         return self._pending_bytes + size > self._pending_limit or self.audio_q.full()
 
     def feed_audio(self, pcm: bytes) -> None:
-        if self.closed or not pcm:
+        if self.closed or self._audio_paused or not pcm:
             return
         # Swift discards pre-ack PCM. Even digital silence is a valid packet.
         self._pending_bytes += len(pcm)
@@ -830,11 +860,14 @@ class SeedRealtimeAgent(LiveAgent):
             # The client owns the microphone watchdog. A gap in capture
             # is not a failed network write. Close cancels this waiter.
             pcm = await self.audio_q.get()
+            if self._audio_paused:
+                self._pending_bytes = max(0, self._pending_bytes - len(pcm or b""))
+                continue
             if not pcm or self._pending_bytes > self._pending_limit:
                 self._record("stream_error", stage="audio")
                 self.metrics.errors.append("_audio: backlog")
                 return  # Recreate the stream without replaying stale commands.
-            self._pending_bytes -= len(pcm)
+            self._pending_bytes = max(0, self._pending_bytes - len(pcm))
             async with asyncio.timeout(3):
                 # Preserve Windows drift control without dropping any voiced audio.
                 if getattr(self.s, "platform", "") == "windows" and self._pending_bytes > 4800 and not any(pcm):
@@ -845,6 +878,7 @@ class SeedRealtimeAgent(LiveAgent):
     def _frame_allowed(self, frame) -> bool:
         return (
             not self.closed
+            and not (self._audio_paused and not self.is_running_task())
             and self.s.live is self
             and not self.s._closed
             and self.s.mode == self._mode
@@ -1146,6 +1180,7 @@ class SeedRealtimeAgent(LiveAgent):
             inbox.clear()
         self._encoder = ViewEncoder()
         self._opening = None
+        self._opening_windows_fg = None
         self._click = None
         self.refs.clear()
         self._views.clear()
@@ -1519,14 +1554,32 @@ class SeedRealtimeAgent(LiveAgent):
             elif ev.name == "inspect" and result.get("ok"):
                 self.s.desktop.send("live", kind="view", status="ready")
         effect = result.get("effect")
+        effect_label = effect if effect in ("observed", "unknown") else "not_checked"
+        done_steps = len(result.get("done") or []) if isinstance(result.get("done"), list) else 0
         self._record(
             "result",
             **event,
-            effect=effect if effect in ("observed", "unknown") else "not_checked",
-            steps=len(result.get("done") or []) if isinstance(result.get("done"), list) else 0,
+            effect=effect_label,
+            steps=done_steps,
             clarify=result.get("clarify") is True,
             found=result.get("found") is True if tool == "find" else None,
         )
+        self._trace_seq = getattr(self, "_trace_seq", 0) + 1
+        with suppress(Exception):
+            from ..agent_trace import emit_agent_trace
+
+            emit_agent_trace(
+                agent="seed",
+                sid=getattr(self, "_trace_sid", None),
+                step=self._trace_seq,
+                ev="tool",
+                mode=getattr(self, "_mode", getattr(self.s, "mode", "other")),
+                tool=tool,
+                verbs=event.get("requested") or [tool],
+                outcome=event.get("outcome"),
+                effect=effect_label,
+                steps=done_steps,
+            )
         if ev.call_id in self._feedback.pending:
             self._feedback.pending.remove(ev.call_id)
             if result.get("ok") is not True or effect == "unknown" or result.get("needs_replan"):
@@ -1805,13 +1858,18 @@ class SeedRealtimeAgent(LiveAgent):
         if self._opening is not None:
             app, bundle = self._opening
             front = self.s.state.get("frontmost_app")
-            if bundle:
+            if self._opening_windows_fg is not None:
+                from ..server import windows_click
+
+                matched = windows_click.foreground_key(windows_click.foreground()) == self._opening_windows_fg
+            elif bundle:
                 matched = self.s.state.get("frontmost_bundle") == bundle
             else:
                 matched = isinstance(front, str) and front.casefold() == app.casefold().removesuffix(".app")
             if not matched:
                 return None, "app_not_in_front"
             self._opening = None
+            self._opening_windows_fg = None
         if isinstance(cmd, Command):
             if cmd.verb in _POINTER:
                 if action.pixel_target:

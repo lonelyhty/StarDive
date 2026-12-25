@@ -24,6 +24,7 @@ from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from ..audio.utterance import clean_transcript
 from ..audio.vad import EnergyVAD
+from ..capture.gate import draft
 from ..config import SEED_REALTIME, ws_proxy
 from ..providers.base import ProviderError
 from ..types import Frame, ToolSpec
@@ -82,7 +83,9 @@ def _jpeg(data: bytes) -> str:
         image: Image.Image = source
         scale = min(1, 720 / min(image.size))
         if scale < 1:
-            image = image.resize(tuple(round(d * scale) for d in image.size), Image.Resampling.LANCZOS)
+            size = round(image.width * scale), round(image.height * scale)
+            box = draft(image, size)
+            image = image.copy() if image.size == size else image.resize(size, Image.Resampling.LANCZOS, box=box)
         out = io.BytesIO()
         image.convert("RGB").save(out, "JPEG", quality=75)
         return base64.b64encode(out.getvalue()).decode("ascii")
@@ -359,6 +362,16 @@ class SeedRealtimeBackend:
         self.on_delivery: Callable[[str, str], None] | None = None
 
     @property
+    def active_task(self) -> bool:
+        """True only while a response generation or tool batch/continuation is in flight."""
+        r = self._replies
+        return bool(r.phase is _Phase.ACTIVE or r.batches or r.trigger == "tool")
+
+    def discard_input_audio(self) -> None:
+        self._onset = _SpeechOnset()
+        self._pcm.clear()
+
+    @property
     def reply_pending(self) -> bool:
         r = self._replies
         # A bare ASR start can be room noise. Local speech keeps the idle
@@ -496,7 +509,11 @@ class SeedRealtimeBackend:
             token = await asyncio.to_thread(raixis_auth.get_access_token)
             if not token:
                 raise ProviderError("请先登录锐识账号")
-            headers = {"Authorization": f"Bearer {token}", "X-SeedDive-Session-Id": self._hosted_session}
+            headers = {
+                **raixis_auth.client_headers(),
+                "Authorization": f"Bearer {token}",
+                "X-SeedDive-Session-Id": self._hosted_session,
+            }
         ws = None
         try:
             async with asyncio.timeout(10):

@@ -36,6 +36,10 @@ RAIXIS_SKYDIVE = "raixis-realtime:qwen3.8-omni-flash-realtime"
 REALTIME_SPECS = (SEED_REALTIME, RAIXIS_REALTIME)
 
 
+def _default_data_dir() -> str:
+    return str(Path.home() / ".stardive")
+
+
 def is_ark_live_spec(spec: str) -> bool:
     """True for Doubao Seed / Coze models and Volcengine Ark / Raixis endpoints (`ep-*`) using Responses voice clips."""
     vendor, model = split_spec(spec)
@@ -225,6 +229,15 @@ DRIVE_MAX_TURNS = 10
 BACKGROUND_MAX_TURNS_HARD = 10
 DRIVE_MAX_TURNS_HARD = 16
 
+# Fast-brain progress-driven autonomy guardrails (invisible to model prompts;
+# stall/oscillation detection halts real loops early while allowing long
+# multi-step research/production workflows to proceed uninterrupted).
+LIVE_DEFAULT_MAX_STEPS = 64
+LIVE_DEFAULT_STALL_LIMIT = 5.0
+LIVE_DEFAULT_MAX_SECONDS = 300.0
+LIVE_DEFAULT_MAX_TOKENS = 250_000
+LIVE_DEFAULT_MILESTONE_INTERVAL = 12
+
 
 @dataclass
 class Config:
@@ -311,6 +324,13 @@ class Config:
     live_provider: str = field(default_factory=lambda: RAIXIS_SEED if is_official_build() else "")
     grounder: str = field(default_factory=lambda: RAIXIS_SEED if is_official_build() else "")  # "" = AX only
     live_silence_ms: int = 300  # end-of-speech silence before the live model answers
+    # Progress-driven autonomy guardrails for fast-brain live runs.
+    # Never leaked into model prompts (prevents horizon anxiety).
+    live_max_steps: int = LIVE_DEFAULT_MAX_STEPS
+    live_stall_limit: float = LIVE_DEFAULT_STALL_LIMIT
+    live_max_seconds: float = LIVE_DEFAULT_MAX_SECONDS
+    live_max_tokens: int = LIVE_DEFAULT_MAX_TOKENS
+    live_milestone_interval: int = LIVE_DEFAULT_MILESTONE_INTERVAL
 
     # ChatGPT plan (provider "chatgpt:"): runs the user's own Codex CLI. Off
     # unless that provider is picked. "" = find a trusted `codex` in the usual
@@ -333,8 +353,7 @@ class Config:
     seed_trace: bool = False  # Dedicated content-free Seed trace. Independent of raw session logs.
     runs_dir: str = "runs"
     log_sessions: bool = False  # serve: write one JSONL timing log per app session to runs_dir
-    seed_trace: bool = False  # Independent of raw session logs.
-    data_dir: str = str(Path.home() / ".stardive")
+    data_dir: str = field(default_factory=lambda: _default_data_dir())
     # Per-app notes (data_dir/app-notes.json, `stardive notes`): sent to the
     # model only for the app they are written for. False: never sent. A
     # client can turn them off per session (session.create `app_notes: false`).
@@ -400,16 +419,6 @@ class Config:
         """The configured URL before check_base_url. Only for callers with a
         stricter check of their own (whisper-local: loopback only, in
         audio/stt.loopback_url)."""
-        if vendor == "bailian":
-            return f"https://{self.qwen_host()}/compatible-mode/v1"
-        if vendor == "ark" and os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
-            return DEFAULT_BASE_URLS["ark"]
-        if (
-            vendor == "deepseek"
-            and os.environ.get("FREEFALL_EXIT_WITH_APP") == "1"
-            and os.environ.get("STARDIVE_DESKTOP_UI") == "1"
-        ):
-            return DEFAULT_BASE_URLS["deepseek"]
         if vendor == "raixis":
             if os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
                 return DEFAULT_BASE_URLS["raixis"]
@@ -430,6 +439,25 @@ class Config:
                     raise ValueError(f"{api_env_name} must not contain a query string or fragment")
                 return f"{api_env}/api/seeddive/v1"
             return (self.base_urls.get("raixis") or "").rstrip("/")
+        app_base_urls = {
+            v.strip().lower() for v in (os.environ.get("FREEFALL_APP_BASE_URLS") or "").split(",") if v.strip()
+        }
+        if not is_official_build() and vendor in app_base_urls:
+            env = (os.environ.get(f"FREEFALL_{vendor.upper().replace('-', '_')}_BASE_URL") or "").strip()
+            if env:
+                if vendor in ("openai-compatible", "ollama", "lmstudio", "vllm") and "?" in env:
+                    return env
+                return env.rstrip("/")
+        if vendor == "bailian":
+            return f"https://{self.qwen_host()}/compatible-mode/v1"
+        if vendor == "ark" and os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
+            return DEFAULT_BASE_URLS["ark"]
+        if (
+            vendor == "deepseek"
+            and os.environ.get("FREEFALL_EXIT_WITH_APP") == "1"
+            and os.environ.get("STARDIVE_DESKTOP_UI") == "1"
+        ):
+            return DEFAULT_BASE_URLS["deepseek"]
         env = os.environ.get(f"FREEFALL_{vendor.upper().replace('-', '_')}_BASE_URL")
         url = env or self.base_urls.get(vendor) or ""
         # The compatible planner trims the path itself. A final slash can be part of a query value.
@@ -714,6 +742,18 @@ def load_config(
         raise ConfigError(
             "max_turns must be 0 (the mode's default) or more "
             "(check --max-turns, FREEFALL_MAX_TURNS or the config file)"
+        )
+    if cfg.live_max_steps < 1:
+        raise ConfigError("live_max_steps must be at least 1 (check FREEFALL_LIVE_MAX_STEPS or the config file)")
+    if cfg.live_stall_limit < 0:
+        raise ConfigError("live_stall_limit must be 0 or more (check FREEFALL_LIVE_STALL_LIMIT or the config file)")
+    if cfg.live_max_seconds < 0:
+        raise ConfigError("live_max_seconds must be 0 or more (check FREEFALL_LIVE_MAX_SECONDS or the config file)")
+    if cfg.live_max_tokens < 0:
+        raise ConfigError("live_max_tokens must be 0 or more (check FREEFALL_LIVE_MAX_TOKENS or the config file)")
+    if cfg.live_milestone_interval < 0:
+        raise ConfigError(
+            "live_milestone_interval must be 0 or more (check FREEFALL_LIVE_MILESTONE_INTERVAL or the config file)"
         )
     if cfg.frames_per_turn < 1:
         raise ConfigError("frames_per_turn must be at least 1 (check FREEFALL_FRAMES_PER_TURN or the config file)")

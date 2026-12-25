@@ -13,7 +13,106 @@
 //! 3. A tie (>= 2 distinct apps at the deciding tier) resolves to `None` (miss),
 //!    never guessing by enumeration order and never falling through to a weaker tier.
 
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
+
 use crate::winlist;
+
+struct SingleFlightState<T> {
+    cached: Option<(Instant, T)>,
+    loading: bool,
+}
+
+/// Thread-safe TTL cache with single-flight coalescing so an async background
+/// prewarm and an overlapping foreground lookup share a single scan.
+pub struct TimedSingleFlightCache<T> {
+    ttl: Duration,
+    state: Mutex<SingleFlightState<T>>,
+    ready: Condvar,
+}
+
+impl<T> TimedSingleFlightCache<T> {
+    pub fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            state: Mutex::new(SingleFlightState {
+                cached: None,
+                loading: false,
+            }),
+            ready: Condvar::new(),
+        }
+    }
+
+    /// True when the cache currently holds a non-expired value or a load is already in flight.
+    pub fn is_fresh_or_loading(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.loading || state.cached.as_ref().is_some_and(|(at, _)| at.elapsed() < self.ttl)
+    }
+
+    /// Return a cached value if still within TTL; otherwise run `load` once
+    /// across concurrent callers and cache the result when `should_cache` is true.
+    pub fn get_or_load_if<F, P>(&self, load: F, should_cache: P) -> T
+    where
+        T: Clone,
+        F: FnOnce() -> T,
+        P: FnOnce(&T) -> bool,
+    {
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some((at, value)) = &state.cached
+                    && at.elapsed() < self.ttl
+                {
+                    return value.clone();
+                }
+                if state.loading {
+                    state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+                state.loading = true;
+                break;
+            }
+        }
+
+        struct LoadingGuard<'a, T> {
+            cache: &'a TimedSingleFlightCache<T>,
+            armed: bool,
+        }
+        impl<T> Drop for LoadingGuard<'_, T> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut state = self.cache.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.loading = false;
+                    self.cache.ready.notify_all();
+                }
+            }
+        }
+
+        let mut guard = LoadingGuard {
+            cache: self,
+            armed: true,
+        };
+        let fresh = load();
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if should_cache(&fresh) {
+                state.cached = Some((Instant::now(), fresh.clone()));
+            }
+            state.loading = false;
+            guard.armed = false;
+            self.ready.notify_all();
+        }
+        fresh
+    }
+
+    pub fn get_or_load<F>(&self, load: F) -> T
+    where
+        T: Clone,
+        F: FnOnce() -> T,
+    {
+        self.get_or_load_if(load, |_| true)
+    }
+}
 
 /// One verified application entry discovered dynamically from `shell:AppsFolder`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,7 +208,7 @@ pub fn parse_command_exe(command: &str) -> Option<String> {
 pub fn is_default_browser_query(query: &str) -> bool {
     matches!(
         normalize_exact(query).as_str(),
-        "默认浏览器" | "系统默认浏览器" | "default browser"
+        "浏览器" | "browser" | "默认浏览器" | "系统默认浏览器" | "default browser"
     )
 }
 
@@ -265,7 +364,15 @@ fn target_key(target: &ResolvedTarget) -> String {
     }
 }
 
-fn unique_target(targets: Vec<ResolvedTarget>) -> Option<ResolvedTarget> {
+/// Outcome of a strict dynamic catalog lookup (`lookup_catalog`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CatalogLookup {
+    Found(ResolvedTarget),
+    Ambiguous,
+    NotFound,
+}
+
+fn unique_lookup(targets: Vec<ResolvedTarget>) -> CatalogLookup {
     let mut unique: Vec<(String, ResolvedTarget)> = Vec::new();
     for t in targets {
         let k = target_key(&t);
@@ -273,31 +380,34 @@ fn unique_target(targets: Vec<ResolvedTarget>) -> Option<ResolvedTarget> {
             unique.push((k, t));
         }
     }
-    if unique.len() == 1 {
-        Some(unique.remove(0).1)
-    } else {
-        None
+    match unique.len() {
+        0 => CatalogLookup::NotFound,
+        1 => CatalogLookup::Found(unique.remove(0).1),
+        _ => CatalogLookup::Ambiguous,
     }
 }
 
 /// Resolve a query against the dynamic `shell:AppsFolder` catalog and system
-/// default browser (`http\UserChoice`), strictly following Mac `ApplicationNames.swift`:
+/// default browser (`http\UserChoice`), distinguishing `Ambiguous` from `NotFound`
+/// while strictly following Mac `ApplicationNames.swift`:
 /// - Exact case-insensitive match only, zero hardcoded third-party aliases.
 /// - `Identity` (default browser / AUMID / `.exe` filename or stem) strictly beats
 ///   `Localized` (`shell:AppsFolder` display name).
-/// - A tie (>= 2 distinct apps at the deciding tier) returns `None` (never guesses).
-pub fn resolve_catalog(
+/// - A tie (>= 2 distinct apps at the deciding tier) returns `CatalogLookup::Ambiguous`.
+pub fn lookup_catalog(
     query: &str,
     catalog: &[CatalogEntry],
     default_browser: Option<&DefaultBrowser>,
-) -> Option<ResolvedTarget> {
+) -> CatalogLookup {
     let q = normalize_exact(query);
     if q.is_empty() {
-        return None;
+        return CatalogLookup::NotFound;
     }
     // 1. System default browser query -> strictly Registry http\UserChoice.
     if is_default_browser_query(query) {
-        let browser = default_browser?;
+        let Some(browser) = default_browser else {
+            return CatalogLookup::NotFound;
+        };
         let matches: Vec<ResolvedTarget> = catalog
             .iter()
             .filter(|e| {
@@ -311,9 +421,13 @@ pub fn resolve_catalog(
             .filter_map(entry_target)
             .collect();
         if !matches.is_empty() {
-            return unique_target(matches);
+            return unique_lookup(matches);
         }
-        return is_local_exe(&browser.exe_path).then(|| ResolvedTarget::Desktop(browser.exe_path.clone()));
+        return if is_local_exe(&browser.exe_path) {
+            CatalogLookup::Found(ResolvedTarget::Desktop(browser.exe_path.clone()))
+        } else {
+            CatalogLookup::NotFound
+        };
     }
 
     // 2. Partition all exact matches into Identity vs Localized tiers.
@@ -343,9 +457,26 @@ pub fn resolve_catalog(
 
     if !identity_hits.is_empty() {
         // Identity tier decides; never fall through to Localized on a tie.
-        return unique_target(identity_hits);
+        return unique_lookup(identity_hits);
     }
-    unique_target(localized_hits)
+    unique_lookup(localized_hits)
+}
+
+/// Resolve a query against the dynamic `shell:AppsFolder` catalog and system
+/// default browser (`http\UserChoice`), strictly following Mac `ApplicationNames.swift`:
+/// - Exact case-insensitive match only, zero hardcoded third-party aliases.
+/// - `Identity` (default browser / AUMID / `.exe` filename or stem) strictly beats
+///   `Localized` (`shell:AppsFolder` display name).
+/// - A tie (>= 2 distinct apps at the deciding tier) returns `None` (never guesses).
+pub fn resolve_catalog(
+    query: &str,
+    catalog: &[CatalogEntry],
+    default_browser: Option<&DefaultBrowser>,
+) -> Option<ResolvedTarget> {
+    match lookup_catalog(query, catalog, default_browser) {
+        CatalogLookup::Found(target) => Some(target),
+        CatalogLookup::Ambiguous | CatalogLookup::NotFound => None,
+    }
 }
 
 #[cfg(test)]
@@ -437,6 +568,18 @@ mod tests {
         );
         assert_eq!(
             resolve_catalog("默认浏览器", &cat, Some(&browser)),
+            Some(ResolvedTarget::Desktop(
+                r"C:\Program Files\SampleBrowser\sbrowser.exe".into()
+            ))
+        );
+        assert_eq!(
+            resolve_catalog("浏览器", &cat, Some(&browser)),
+            Some(ResolvedTarget::Desktop(
+                r"C:\Program Files\SampleBrowser\sbrowser.exe".into()
+            ))
+        );
+        assert_eq!(
+            resolve_catalog("browser", &cat, Some(&browser)),
             Some(ResolvedTarget::Desktop(
                 r"C:\Program Files\SampleBrowser\sbrowser.exe".into()
             ))
@@ -581,5 +724,112 @@ mod tests {
             ),
             Some(MatchTier::Identity)
         );
+    }
+
+    #[test]
+    fn single_flight_cache_coalesces_concurrent_loads_and_respects_ttl() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = Arc::new(TimedSingleFlightCache::<Vec<u32>>::new(Duration::from_millis(80)));
+        let calls = Arc::new(AtomicUsize::new(0));
+        assert!(!cache.is_fresh_or_loading());
+
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let c1 = Arc::clone(&cache);
+        let calls1 = Arc::clone(&calls);
+        let entered1 = Arc::clone(&entered);
+        let release1 = Arc::clone(&release);
+        let bg = std::thread::spawn(move || {
+            c1.get_or_load_if(
+                || {
+                    calls1.fetch_add(1, Ordering::SeqCst);
+                    {
+                        let mut flag = entered1.0.lock().unwrap();
+                        *flag = true;
+                        entered1.1.notify_all();
+                    }
+                    let mut go = release1.0.lock().unwrap();
+                    while !*go {
+                        go = release1.1.wait(go).unwrap();
+                    }
+                    vec![1, 2, 3]
+                },
+                |v| !v.is_empty(),
+            )
+        });
+
+        // Wait until background prewarm is in flight.
+        {
+            let mut flag = entered.0.lock().unwrap();
+            while !*flag {
+                flag = entered.1.wait(flag).unwrap();
+            }
+        }
+        assert!(cache.is_fresh_or_loading());
+
+        // Start a foreground lookup while prewarm is still running.
+        let c2 = Arc::clone(&cache);
+        let calls2 = Arc::clone(&calls);
+        let fg = std::thread::spawn(move || {
+            c2.get_or_load_if(
+                || {
+                    calls2.fetch_add(1, Ordering::SeqCst);
+                    vec![9]
+                },
+                |v| !v.is_empty(),
+            )
+        });
+
+        std::thread::sleep(Duration::from_millis(15));
+        {
+            let mut go = release.0.lock().unwrap();
+            *go = true;
+            release.1.notify_all();
+        }
+
+        assert_eq!(bg.join().unwrap(), vec![1, 2, 3]);
+        assert_eq!(fg.join().unwrap(), vec![1, 2, 3]);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "overlapping calls must coalesce");
+        assert!(cache.is_fresh_or_loading());
+
+        // Wait for TTL expiry and verify refresh runs cleanly.
+        std::thread::sleep(Duration::from_millis(95));
+        assert!(!cache.is_fresh_or_loading());
+        let refreshed = cache.get_or_load_if(
+            || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                vec![4, 5]
+            },
+            |v| !v.is_empty(),
+        );
+        assert_eq!(refreshed, vec![4, 5]);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn single_flight_cache_does_not_poison_on_empty_or_panic() {
+        use std::sync::Arc;
+
+        let cache = Arc::new(TimedSingleFlightCache::<Vec<u32>>::new(Duration::from_secs(30)));
+
+        // Empty result rejected by predicate must not poison the cache.
+        let empty = cache.get_or_load_if(Vec::new, |v| !v.is_empty());
+        assert!(empty.is_empty());
+        assert!(!cache.is_fresh_or_loading());
+
+        // A panicking loader must clear loading state and never deadlock later callers.
+        let c = Arc::clone(&cache);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = c.get_or_load_if(|| -> Vec<u32> { panic!("boom") }, |v| !v.is_empty());
+        }));
+        assert!(panicked.is_err());
+        assert!(!cache.is_fresh_or_loading());
+
+        let recovered = cache.get_or_load_if(|| vec![42], |v| !v.is_empty());
+        assert_eq!(recovered, vec![42]);
+        assert!(cache.is_fresh_or_loading());
     }
 }

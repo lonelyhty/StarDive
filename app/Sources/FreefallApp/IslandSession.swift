@@ -203,6 +203,10 @@ final class IslandSession: ObservableObject {
     private var observations = Set<AnyCancellable>()
     private var timeoutSuppressed = false
     var isTimeoutSuppressed: Bool { timeoutSuppressed }
+    private(set) var armedTimeout: TimeInterval?
+    /// Quiet delay before a paused listening island automatically tucks away.
+    var pausedDismissDelay: TimeInterval = 6
+    var isMenuOpen: () -> Bool = { MainActor.assumeIsolated { SeedDropdownCoordinator.shared.isOpen } }
     private var panelSize: CGSize = .zero
     private var adapter: IslandInputSource?
     private var generation = UUID()
@@ -218,7 +222,7 @@ final class IslandSession: ObservableObject {
             let hint = (tr("按住说话", canPoint ? "Point + hold" : "Hold") as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 14, weight: .medium)]).width
             result.width = min(500, max(result.width, ceil(237 + key + mode + hint)))
         } else if (phase == .listening || (phase == .typing && pointCount == 0))
-            && (state.live || (state.listeningPaused && state.automaticIslandVoice)) {
+            && (state.live || state.usesUnifiedIsland) {
             result = CGSize(width: max(IslandPhase.listening.size.width, 412), height: IslandPhase.listening.size.height)
         }
         let text: String
@@ -238,9 +242,10 @@ final class IslandSession: ObservableObject {
             options: [.usesLineFragmentOrigin, .usesFontLeading],
             attributes: [.font: font, .paragraphStyle: style])
         let decisionHint: CGFloat = decision && state.live && state.pendingDecision?.voice != true ? 27 : 0
-        let chrome: CGFloat = decision ? 126 + decisionHint : (phase == .reply ? 84 : 114)
-        result.height += decisionHint
-        result.height = min(result.height, max(decision ? 142 : 116, ceil(measured.height) + chrome))
+        let optionRow: CGFloat = phase == .reply && !state.questionOptions.isEmpty ? 40 : 0
+        let chrome: CGFloat = decision ? 126 + decisionHint : (phase == .reply ? 84 + optionRow : 114)
+        result.height += decisionHint + optionRow
+        result.height = min(result.height, max(decision ? 142 : 116 + optionRow, ceil(measured.height) + chrome))
         return result
     }
 
@@ -294,6 +299,24 @@ final class IslandSession: ObservableObject {
             self.editing = true
             self.refresh()
         }
+        state.onEscapePause = { [weak self] in
+            guard let self else { return }
+            self.clearPoints()
+            if self.editing {
+                self.editing = false
+                self.finishEditing()
+            }
+            self.invitation = false
+            self.cancelWait()
+            self.schedule()
+        }
+        state.onVoiceDraftCaptured = { [weak self] _ in
+            guard let self else { return }
+            self.presented = true
+            self.invitation = false
+            self.editing = true
+            self.refresh()
+        }
         state.objectWillChange.sink { [weak self] _ in self?.schedule() }.store(in: &observations)
         let model = state.overlay.model
         model.$state.removeDuplicates().sink { [weak self] _ in self?.schedule() }.store(in: &observations)
@@ -315,7 +338,7 @@ final class IslandSession: ObservableObject {
 
     func invite() {
         guard state.onboarded, phase == .hidden else { return }
-        invitation = true
+        if !state.usesUnifiedIsland { invitation = true }
         presented = true
         refresh()
     }
@@ -360,13 +383,18 @@ final class IslandSession: ObservableObject {
                 completion = ""
                 latestAnswer = state.answer
             }
-            if !editing, !dragging, !awaitingSpeech, state.canInvokeLive {
-                if !state.hasAvailableMicrophone() {
-                    editing = state.answer == nil
-                } else {
-                    prepareRequest()
-                    if !state.invokeLive(fallbackWhenNoMicrophone: true) {
-                        editing = true
+            if !editing, !dragging, !awaitingSpeech {
+                if state.listeningPaused && state.canResumeFromInvoke {
+                    state.clearListeningPause()
+                }
+                if state.canInvokeLive {
+                    if !state.hasAvailableMicrophone() {
+                        editing = state.answer == nil
+                    } else {
+                        prepareRequest()
+                        if !state.invokeLive(fallbackWhenNoMicrophone: true) {
+                            editing = true
+                        }
                     }
                 }
             }
@@ -375,7 +403,7 @@ final class IslandSession: ObservableObject {
             presented = true
             invitation = false
             editing = true
-        case .tapSpeech where state.automaticIslandVoice:
+        case .tapSpeech where state.usesUnifiedIsland:
             toggleLive()
             return
         case .beginSpeech, .tapSpeech:
@@ -384,7 +412,7 @@ final class IslandSession: ObservableObject {
                 if input == .beginSpeech { state.session?.stopSpeaking() }
                 return
             }
-            guard !state.listening else { return }
+            guard state.usesPushToTalkShortcut, !state.listening else { return }
             clearPoints()
             heldToTalk = input == .beginSpeech
             let start = pointer()
@@ -414,11 +442,12 @@ final class IslandSession: ObservableObject {
             editing = false
             finishEditing()
             invitation = false
-            presented = state.live
+            let keepVisible = state.live || (state.listeningPaused && state.usesUnifiedIsland)
+            presented = keepVisible
             wasBusy = false
             latestTask = nil
             completion = ""
-            set(state.live ? .listening : .hidden)
+            set(keepVisible ? .listening : .hidden)
             return
         case .dismiss:
             state.cancelLiveStart()
@@ -446,8 +475,16 @@ final class IslandSession: ObservableObject {
     }
 
     func toggleLive() {
-        if state.live {
-            state.pauseListening()
+        wakeOrToggleVoice()
+    }
+
+    /// Unified voice toggle (Left Shift + Z or mic button):
+    /// - idle/hidden -> summon island & open mic
+    /// - active voice -> mute mic only (keeps running task; idle mid-sentence preserves draft)
+    /// - muted -> unmute mic only (never interrupts or restarts a running task)
+    func wakeOrToggleVoice() {
+        if state.live || state.awaitingLiveStart {
+            state.pauseListening(keepTask: true, preserveDraft: !state.hasActiveTask)
         } else if state.needsRaixisSignIn {
             invitation = false
             presented = true
@@ -457,7 +494,7 @@ final class IslandSession: ObservableObject {
             guard state.onboarded, !state.listening, !state.waitingForDecision, !state.wantsLive else { return }
             clearPoints()
             heldToTalk = false
-            prepareRequest()
+            if !state.hasActiveTask { prepareRequest() }
             state.setLive(true)
         }
         refresh()
@@ -527,11 +564,31 @@ final class IslandSession: ObservableObject {
         state.canStop || (phase == .reply && state.turnProgress == .question)
     }
 
+    private var isPausedListeningPhase: Bool {
+        phase == .listening && state.usesUnifiedIsland
+            && !state.live && !state.listening && !state.awaitingLiveStart
+    }
+
+    private var currentTimeout: TimeInterval? {
+        if isPausedListeningPhase { return pausedDismissDelay }
+        return phase.timeout
+    }
+
     private func armTimeout() {
         timer?.cancel()
+        timer = nil
         timeoutSuppressed = shouldSuppressTimeout
-        guard !hovering, !dragging, let delay = phase.timeout, !timeoutSuppressed else { return }
-        let timeout = DispatchWorkItem { [weak self] in self?.send(.dismiss) }
+        let delay = currentTimeout
+        armedTimeout = delay
+        guard !hovering, !dragging, let delay, !timeoutSuppressed else { return }
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            if self.isMenuOpen() {
+                self.armTimeout()
+                return
+            }
+            self.send(.dismiss)
+        }
         timer = timeout
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: timeout)
     }
@@ -549,8 +606,8 @@ final class IslandSession: ObservableObject {
         let changed = phase != next
         let replaced = content != payload
         guard changed || replaced else {
-            if next == .ready && panelSize != size { panelSize = size; didChange(next) }
-            if timeoutSuppressed != shouldSuppressTimeout { armTimeout() }
+            if (next == .ready || next == .reply) && panelSize != size { panelSize = size; didChange(next) }
+            if timeoutSuppressed != shouldSuppressTimeout || armedTimeout != currentTimeout { armTimeout() }
             return
         }
         let oldSize = size
@@ -558,6 +615,7 @@ final class IslandSession: ObservableObject {
         if changed {
             if next != .typing && next != .ready && next != .listening { clearPoints() }
             phase = next
+            state.setIslandTyping(next == .typing)
             if next != .approval { decisionBias = .none }
             if next == .hidden { hovering = false }
         }
@@ -666,10 +724,12 @@ final class IslandSession: ObservableObject {
         }
         if let answer = state.answer, !answer.isEmpty {
             set(.reply, .text(answer))
-        } else if state.live || (state.listeningPaused && state.automaticIslandVoice) {
+        } else if state.live {
             set(.listening)
         } else if awaitingSpeech {
             set(.processing)
+        } else if state.usesUnifiedIsland {
+            set(.listening)
         } else if !completion.isEmpty {
             set(.finished, .text(completion))
         } else {

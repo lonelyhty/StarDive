@@ -25,8 +25,8 @@ extension SettingsView {
     var liveStreamNote: String {
         let stream = state.selectedLiveProvider
         let recipient = AppState.recipientLabel(Disclosure.recipient(spec: stream) ?? stream)
-        return tr("开启后，\(recipient)会收到实时语音和共享画面。点「停止监听」或连按两次 Esc 关麦。",
-                  "Streams your voice and sends shared screen images to \(recipient). Choose Stop Listening or press Esc twice to mute.")
+        return tr("开启后，\(recipient)会收到实时语音和共享画面。点「暂停聆听」或连按两次 Esc 关麦。",
+                  "Streams your voice and sends shared screen images to \(recipient). Choose Pause listening or press Esc twice to mute.")
     }
 
     /// Show the model from the actual voice selection, without the engine prefix.
@@ -39,7 +39,7 @@ extension SettingsView {
     var liveEnginePicker: SetupSegments<String> {
         SetupSegments(
             label: tr("连续语音模式", "Voice mode"),
-            options: [(LiveProviders.appDefault, tr("标准", "Standard")), (LiveProviders.qwenDirect, "Skydive")],
+            options: [(LiveProviders.appDefault, tr("标准", "Standard")), (LiveProviders.qwenDirect, tr("多步任务", "Multi-step tasks"))],
             selection: Binding(
                 get: { state.usesSkydive ? LiveProviders.qwenDirect : LiveProviders.appDefault },
                 set: { next in
@@ -63,6 +63,11 @@ extension SettingsView {
             || state.waitingForDecision || state.status == .connecting
     }
 
+    var accountVoiceTitle: String {
+        if state.hostedSkydive { return tr("千问实时语音", "Qwen Live") }
+        return state.hostedVoice ? tr("实时音视频", "Live A/V") : tr("按句发送", "Send on pause")
+    }
+
     @ViewBuilder private var voiceMode: some View {
         PreferenceGroup(tr("连续语音模式", "Voice mode"), icon: "waveform.and.mic") {
             if state.canChooseSkydive {
@@ -73,20 +78,20 @@ extension SettingsView {
                     }
                 }
                 if state.usesSkydive {
-                    PreferenceHint(tr("千问会接收语音和共享画面。Skydive 会跟踪任务，逐步检查操作结果。你可以随时打断或改口。",
-                                      "Qwen receives your voice and shared screen. Skydive tracks the task, follows your chosen control mode and checks each step. Speak to interrupt."))
+                    PreferenceHint(tr("千问会接收语音和共享画面。助手会按你选择的操作模式逐步检查结果，你可以随时打断或改口。",
+                                      "Qwen receives your voice and shared screen. StarDive follows your control mode and checks each step. You can interrupt or change your request."))
                     SkydiveControls(state: state, busy: voiceBusy)
                 } else {
                     PreferenceHint(state.provider == Bailian.name
-                        ? tr("两种模式共用这个语音模型。标准模式调用桌面工具。Skydive 会跟踪多步任务、检查结果，支持中途改口。",
-                             "Both modes use this voice model. Standard calls desktop tools. Skydive tracks multi-step tasks, checks results and handles interruptions.")
-                        : tr("标准模式沿用当前的语音设置。选 Skydive 可用千问连续操作、检查结果，也能中途改口。桌面模型保持不变。",
-                             "Standard keeps your voice settings. Skydive uses Qwen for multi-step tasks, checks results and handles interruptions. Your desktop model stays the same."))
+                        ? tr("两种模式共用这个语音模型。标准模式调用桌面工具。「多步任务」会逐步检查操作结果，支持中途改口。",
+                             "Both modes use this voice model. Standard uses desktop tools. For multi-step tasks, StarDive checks each result and lets you change your request.")
+                        : tr("标准模式沿用当前的语音设置。选择「多步任务」后，可以用千问连续操作、检查结果，也能中途改口。桌面模型保持不变。",
+                             "Standard keeps your voice settings. Choose Multi-step tasks to use Qwen and check each step. You can interrupt at any time. Your desktop model stays the same."))
                 }
             } else {
-                PreferenceHint(tr("Skydive 使用千问实时语音，可在多步操作中打断或改口。当前服务不支持此模式。",
-                                  "Skydive uses Qwen for interruptible, multi-step voice tasks. Your current service does not support this mode."))
-                Button(tr("切换到千问并选择 Skydive", "Switch to Qwen and select Skydive")) {
+                PreferenceHint(tr("当前服务不支持「多步任务」。切换到千问后，可以用语音连续操作，随时打断或改口。",
+                                  "Your current service does not support multi-step voice tasks. Switch to Qwen to use this mode."))
+                Button(tr("切换到千问并选择「多步任务」", "Use Qwen for multi-step tasks")) {
                     state.chooseModel(Bailian.name)
                     liveEnginePicker.selection = LiveProviders.qwenDirect
                 }.disabled(voiceBusy)
@@ -124,12 +129,39 @@ extension SettingsView {
                 PreferenceHint(tr("未检测到可用麦克风，仍可直接打字使用 StarDive。",
                                   "No microphone detected. You can still type commands in StarDive."))
             }
+            PreferenceRow(tr("静默自动暂停", "Auto-pause on silence")) {
+                SeedSelect(
+                    tr("静默自动暂停", "Auto-pause on silence"),
+                    selection: $state.idlePauseMinutes,
+                    options: AppState.idlePauseOptions.map { SeedSelectOption($0.minutes, title: $0.title) }
+                )
+                .frame(width: 244)
+            }
+            PreferenceHint(tr("持续聆听且无任务时，连续静默达到该时长后自动暂停并关麦。",
+                              "While listening with no active task, automatically pauses and mutes after this quiet period."))
         }.onAppear {
             if !preview {
                 microphoneList = state.microphones.inputDevices()
                 microphonesLoaded = true
             }
         }
+        MicCalibrationSection(controller: state.micCalibration, speaker: state.speakerProfile,
+                              updateSpeaker: $updateSpeaker, busy: voiceBusy,
+                              device: preview ? nil : state.resolvedMicrophone)
+            .onAppear {
+                guard !preview else { return }
+                state.micCalibration.changed = { [weak state] in
+                    if state?.micCalibration.flow.status?.speakerUpdated == true { state?.speakerProfile.refresh() }
+                }
+                state.selectMicrophoneProfile()
+            }
+        SpeakerProfileSection(controller: state.speakerProfile, calibration: state.micCalibration, expanded: $showSpeakerProfile,
+                              busy: voiceBusy, device: { state.chosenMicrophone })
+            .onAppear {
+                guard !preview else { return }
+                state.speakerProfile.changed = { [weak state] in state?.brainSettingsChanged() }
+                state.speakerProfile.refresh()
+            }
         let isOfficial = RaixisAccount.isRaixisOnly(edition: state.edition)
         PreferenceGroup(isOfficial ? tr("语音识别", "Speech recognition") : tr("语音转文字", "Speech to text"), icon: "waveform") {
             PreferenceRow(tr("口语语言", "Spoken language")) {
@@ -167,9 +199,7 @@ extension SettingsView {
             PreferenceGroup(state.usesRaixis ? tr("连续语音", "Hands-free voice") : clips ? tr("豆包连续语音", "Doubao Live") : tr("连续语音", "Live voice"), icon: "waveform.and.mic") {
                 if state.usesRaixis {
                     PreferenceRow(tr("唤起小岛自动开启", "Start when summoned")) {
-                        let name = state.hostedSkydive ? tr("星图锐识 · Skydive", "Raixis · Skydive")
-                            : state.hostedVoice ? tr("实时音视频", "Live A/V") : tr("按句发送", "Send on pause")
-                        StatusTag(text: name, color: P.accent, symbol: "waveform", pillFill: P.tint)
+                        StatusTag(text: accountVoiceTitle, color: P.accent, symbol: "waveform", pillFill: P.tint)
                     }
                     PreferenceHint(state.hostedSkydive ? state.liveAudioNote
                                    : state.hostedVoice
@@ -248,8 +278,8 @@ extension SettingsView {
 
     var cloudSpeechNote: String {
         if state.hostedSkydive {
-            return tr("Skydive 不朗读回复。下方设置仅用于其他回复。",
-                      "Skydive does not read replies aloud. These settings apply to other replies.")
+            return tr("千问实时语音的回复在小岛显示。下方朗读设置仅适用于其他回复。",
+                      "Qwen Live shows replies in the island. Read-aloud settings apply only to other replies.")
         }
         if state.usesSeedRealtime {
             return tr("实时会话播放豆包语音原声。下方设置仅用于其他回复。",
@@ -327,9 +357,9 @@ private struct SkydiveControls: View {
         let localVoice = state.voiceKeptLocal || state.voiceStaysLocal
         let saved = !local || (!state.startingLocalService && state.keyIsSaved(Bailian.key))
         if state.live {
-            PreferenceRow(state.liveReady ? tr("Skydive 正在监听", "Skydive is listening")
-                                            : tr("正在连接 Skydive…", "Connecting to Skydive…")) {
-                Button(tr("停止监听", "Stop listening")) { state.pauseListening() }
+            PreferenceRow(state.liveReady ? tr("正在聆听", "Listening")
+                                            : tr("正在连接实时语音…", "Connecting to live voice…")) {
+                Button(tr("暂停聆听", "Pause listening")) { state.pauseListening() }
             }
         } else if state.startingLocalService || state.status == .connecting {
             PreferenceHint(tr("正在连接桌面服务…", "Connecting to the desktop service…"))
@@ -356,7 +386,7 @@ private struct SkydiveControls: View {
                     Button(tr("更换密钥", "Replace key")) { draft.beginReplacement() }
                         .buttonStyle(SeedActionLink()).disabled(busy)
                 }
-                Button(tr("启动 Skydive", "Start Skydive")) {
+                Button(tr("开始监听", "Start listening")) {
                     if state.onboarded { state.setLive(true) } else { state.runOnboarding() }
                 }.buttonStyle(SeedPrimaryButton()).disabled(busy || localVoice)
             }
@@ -374,11 +404,206 @@ private struct SkydiveControls: View {
             PreferenceHint(tr("当前仅允许本机转写。关闭下方的本机转写后，才能开启连续语音。",
                               "Local transcription is on. Turn it off below before starting live voice."), color: P.hold)
         } else if saved {
-            PreferenceSwitch(tr("唤起小岛时自动开启 Skydive", "Start Skydive when summoned"),
-                             tr("连按两次 Esc 或点「停止监听」关麦。", "Press Esc twice or choose Stop listening to mute."),
+            PreferenceSwitch(tr("唤起小岛时自动开启聆听", "Start listening when summoned"),
+                             tr("连按两次 Esc 或点「暂停聆听」关麦。", "Press Esc twice or choose Pause listening to mute."),
                              Binding(get: { state.realtimeOnWake == LiveProviders.qwenDirect },
                                      set: { state.realtimeOnWake = $0 ? LiveProviders.qwenDirect : nil }))
                 .disabled(busy)
+        }
+    }
+}
+
+private struct SpeakerProfileSection: View {
+    @ObservedObject var controller: SpeakerProfileController
+    @ObservedObject var calibration: MicCalibrationController
+    @Binding var expanded: Bool
+    let busy: Bool
+    let device: () -> UInt32?
+    private var flow: SpeakerProfileFlow { controller.flow }
+
+    private var label: String {
+        if flow.phase == .preparing { return tr("准备中", "Preparing") }
+        if flow.phase == .recording { return tr("录制中", "Recording") }
+        if flow.phase == .enrolling { return tr("保存中", "Saving") }
+        guard let status = flow.status else { return tr("未知", "Unknown") }
+        if status.broken || (status.enabled && !status.available) { return tr("需修复", "Needs repair") }
+        if status.enabled { return tr("已开启", "On") }
+        return status.enrolled ? tr("已录入 · 未开启", "Enrolled · Off") : tr("未启用", "Off")
+    }
+
+    private var tagStyle: (Color, Color) {
+        guard let status = flow.status else { return (P.ink2, P.quiet) }
+        if status.broken || (status.enabled && !status.available) { return (P.hold, P.warning) }
+        if status.enabled { return (P.success, P.positive) }
+        return (P.ink2, P.quiet)
+    }
+
+    var body: some View {
+        SeedCard(padding: 16) {
+            DisclosureGroup(isExpanded: $expanded) {
+                VStack(alignment: .leading, spacing: 12) {
+                    PreferenceHint(tr("默认关闭。开启后，连续语音仅响应你的声音，减少旁人交谈和电视外放的干扰。声纹模板仅存本机钥匙串，录入音频不上传。",
+                                      "Off by default. Hands-free voice responds only to you, reducing interference from conversations and TV. The template stays in this Mac’s Keychain. Enrollment audio stays on this Mac."))
+                    if busy {
+                        PreferenceHint(tr("暂停聆听并结束当前任务后可调整声纹设置。",
+                                          "Pause listening and finish the current task to change your voiceprint."))
+                    }
+                    if let error = flow.error {
+                        PreferenceHint(error, color: P.danger)
+                        Button(tr("刷新状态", "Refresh status")) { controller.refresh() }
+                    }
+                    if flow.phase == .recording || flow.phase == .preparing {
+                        progress
+                    } else if flow.phase == .enrolling {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            PreferenceHint(tr("正在提取并保存声纹到本机钥匙串…", "Extracting and saving your voiceprint to Keychain…"))
+                        }
+                    } else if let status = flow.status {
+                        controls(status).disabled(busy || flow.phase != .idle || calibration.flow.phase != .idle)
+                    } else if flow.phase == .checking {
+                        ProgressView().controlSize(.small)
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading).padding(.top, 12)
+            } label: {
+                let (fg, bg) = tagStyle
+                HStack {
+                    Text(tr("个人声纹（可选）", "Personal voiceprint (optional)"))
+                    Spacer()
+                    StatusTag(text: label, color: fg, pillFill: bg)
+                }
+            }
+        }
+        .onChange(of: busy) { _, active in if active { stopRecording() } }
+        .onChange(of: expanded) { _, open in if !open { stopRecording() } }
+        .onDisappear { stopRecording() }
+    }
+
+    private func stopRecording() {
+        if flow.phase == .recording { controller.cancel() }
+    }
+
+    @ViewBuilder private var progress: some View {
+        let recording = flow.phase == .recording
+        if recording {
+            PreferenceHint(tr("请自然朗读「今天的天气很好，我准备沿着河边散步，看看远处的山和水，再找一家安静的咖啡馆读书。」",
+                              "Read aloud at a natural pace. “Today I plan to walk along the river, watch the boats pass under the bridge, and find a quiet café to read a book.”"))
+        }
+        HStack {
+            ProgressView(value: flow.progress)
+            Text(recording ? "\(Int(ceil(10 * (1 - flow.progress)))) s" : "\(Int(flow.progress * 100))%")
+                .monospacedDigit()
+            Button(tr("取消", "Cancel")) { controller.cancel() }
+        }
+    }
+
+    @ViewBuilder private func controls(_ status: SpeakerProfileFlow.Status) -> some View {
+        if !status.runtime {
+            StatusTag(text: tr("需要本机声纹组件", "Voiceprint component required"), color: P.hold, pillFill: P.warning)
+            PreferenceHint(tr("请安装含 sherpa-onnx 的本机服务。", "Install the local service with sherpa-onnx."))
+        } else if !status.modelsReady {
+            Button(tr("准备声纹模型", "Prepare voiceprint models")) { controller.prepare() }
+        }
+        if status.broken {
+            PreferenceHint(status.error, color: P.danger)
+            Button(tr("删除并重录", "Delete and re-enroll"), role: .destructive) { controller.delete() }
+        } else {
+            if status.enrolled {
+                PreferenceSwitch(tr("仅响应我的声音", "Respond only to my voice"),
+                                 tr("仅在连续语音开启时生效，可随时关闭。", "Applies to hands-free voice only. Turn off anytime."),
+                                 Binding(get: { status.enabled }, set: controller.toggle))
+                    .disabled(!status.enabled && !status.available)
+            }
+            HStack {
+                if status.available {
+                    Button(status.enrolled ? tr("重新录制", "Record again") : tr("录制 10 秒声纹", "Record 10 seconds")) {
+                        controller.record(device: device())
+                    }
+                }
+                if status.enrolled {
+                    Button(tr("删除声纹", "Delete voiceprint"), role: .destructive) { controller.delete() }
+                }
+            }
+        }
+    }
+}
+
+struct MicCalibrationSection: View {
+    @ObservedObject var controller: MicCalibrationController
+    @ObservedObject var speaker: SpeakerProfileController
+    @Binding var updateSpeaker: Bool
+    let busy: Bool
+    let device: AudioInputDevice?
+    private var flow: MicCalibrationFlow { controller.flow }
+    private var available: Bool { speaker.flow.status?.available == true }
+    private var locked: Bool { busy || speaker.flow.phase != .idle || flow.phase != .idle }
+
+    var body: some View {
+        PreferenceGroup(tr("收音灵敏度与校准", "Sensitivity and calibration"), icon: "waveform") {
+            let status = flow.status
+            PreferenceRow(device?.name ?? tr("系统默认", "System default")) {
+                if let status, status.calibrated {
+                    StatusTag(text: tr("已校准", "Calibrated") + " · SNR \(status.snrDb.formatted(.number.precision(.fractionLength(1)))) dB",
+                              color: P.accent, pillFill: P.tint)
+                } else {
+                    StatusTag(text: status == nil ? tr("状态未知", "Unknown") : tr("未校准", "Uncalibrated"),
+                              color: P.hold, pillFill: P.warning)
+                }
+            }
+            if let status, !status.diagnosis.isEmpty { PreferenceHint(status.diagnosis) }
+            if let status, !status.speakerNote.isEmpty { PreferenceHint(status.speakerNote) }
+            if let error = flow.error {
+                PreferenceHint(error, color: P.hold)
+                Button(tr("刷新状态", "Refresh status")) { controller.refresh() }.disabled(locked)
+            }
+            if let status {
+                SetupSegments(label: tr("灵敏度", "Sensitivity"),
+                              options: [(MicCalibrationFlow.SensitivityMode.quiet, tr("安静独处", "Quiet")),
+                                        (.auto, tr("自动", "Auto")), (.nearfield, tr("近场抗扰", "Near field"))],
+                              selection: Binding(get: { status.sensitivityMode }, set: controller.setMode),
+                              enabled: !locked).disabled(locked)
+            }
+            if flow.phase == .recordingAmbient || flow.phase == .recordingSpeech {
+                recording
+            } else if flow.phase == .analyzing {
+                HStack {
+                    Text(tr("正在分析录音…", "Analyzing…"))
+                    Button(tr("取消", "Cancel")) { controller.cancel() }
+                }
+            } else if let device, let status, device.uid == status.micUid {
+                if available {
+                    PreferenceSwitch(tr("校准时同步更新个人声纹（不自动开启）", "Update voiceprint without enabling it"),
+                                     tr("使用同一段朗读。", "Uses the same recording."), $updateSpeaker).disabled(locked)
+                }
+                HStack {
+                    Button(status.calibrated ? tr("重新校准", "Recalibrate") : tr("校准当前麦克风", "Calibrate microphone")) {
+                        controller.calibrate(device: device.id, micUid: device.uid, deviceName: device.name,
+                                             alsoEnrollSpeaker: available && updateSpeaker)
+                    }
+                    if status.calibrated {
+                        Button(tr("清除校准", "Clear calibration"), role: .destructive) { controller.delete() }
+                    }
+                }.disabled(locked)
+                PreferenceHint(tr("先保持环境原样 3 秒，再自然朗读 10 秒。", "Wait 3 seconds, then read aloud for 10 seconds."))
+            }
+        }
+        .onChange(of: busy) { _, active in if active { stopRecording() } }
+        .onDisappear { stopRecording() }
+    }
+
+    private func stopRecording() {
+        if [.recordingAmbient, .recordingSpeech, .analyzing].contains(flow.phase) { controller.cancel() }
+    }
+
+    @ViewBuilder private var recording: some View {
+        let ambient = flow.phase == .recordingAmbient
+        PreferenceHint(ambient ? tr("1/2 保持自然环境，暂时不要说话。", "1/2 Stay silent for room noise.")
+                       : tr("2/2 自然朗读「今天的天气很好，我准备沿着河边散步，看看远处的山和水，再找一家安静的咖啡馆读书。」",
+                            "2/2 Read naturally. “Today I plan to walk along the river, watch the boats pass under the bridge and find a quiet café to read a book.”"))
+        HStack {
+            ProgressView(value: flow.progress)
+            Text("\(Int(ceil((ambient ? 3.0 : 10.0) * (1 - flow.progress)))) s").monospacedDigit()
+            Button(tr("取消", "Cancel")) { controller.cancel() }
         }
     }
 }

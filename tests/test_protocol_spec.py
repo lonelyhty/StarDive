@@ -65,6 +65,37 @@ def errors(env: dict) -> list[str]:
 
 
 # ------------------------------------------------------------------ the spec itself
+def test_verified_insertion_receipt_is_ax_only_and_contains_no_field_data():
+    observed = {"via": "ax-value", "ax_result": "insertion_verified"}
+    result = {"cmd_id": "c_5", "ok": True, "at": 1.5, "observed": observed}
+    msg = envelope("computer.command.results", {"results": [result]})
+    assert not errors(msg)
+    for invalid in ({"value": "draft"}, {"title": "draft"}, {"via": "hid-events"}):
+        result["observed"] = observed | invalid
+        assert errors(msg)
+
+
+def test_windows_caret_receipt_is_bounded_and_cannot_carry_a_value():
+    observed = {"via": "pid-events", "text_target": "bound", "text_caret": [0, 0, 1, 29]}
+    result = {"cmd_id": "c_4", "ok": True, "at": 1.0, "observed": observed}
+    msg = envelope("computer.command.results", {"results": [result]})
+    assert not errors(msg)
+    for caret in (
+        [False, 0, 1, 29],
+        [-1, 0, 1, 29],
+        [0, 0, 5, 1],
+        [0, 0, 1, 0],
+        [0, 0, 1, 129],
+        [0, 0, 1],
+        [0, 0, 1, 1, 1],
+    ):
+        result["observed"] = observed | {"text_caret": caret}
+        assert errors(msg)
+    for invalid in ({"via": "ax-value"}, {"text_target": "other"}, {"value": "draft"}):
+        result["observed"] = observed | invalid
+        assert errors(msg)
+
+
 def test_schema_is_valid_and_examples_validate():
     Draft202012Validator.check_schema(SPEC)
     checked = 0
@@ -94,6 +125,115 @@ def test_envelope_enum_and_dispatch_cover_every_event_once():
             brain = rule["then"].get("$ref") == "#/$defs/BrainEnvelope"
             assert brain == (ev in b2c), f"{ev}: BrainEnvelope only for brain-to-client events"
     assert routed == {**c2b, **b2c}
+
+
+def test_guarded_private_click_is_only_a_plain_background_click():
+    cmd = dict(cmd_id="c", line="click 12 8", seq=21, frame_seq=21, private_click_seq=23, mode="background")
+    assert not errors(envelope("computer.commands", {"cmds": [cmd]}))
+    for key in ("seq", "frame_seq", "mode"):
+        assert errors(envelope("computer.commands", {"cmds": [{k: v for k, v in cmd.items() if k != key}]}))
+    for invalid in [
+        {"mode": "drive"},
+        {"line": "double 12 8"},
+        {"line": "click 12 8 right"},
+        {"line": "click 12 8\ntype x"},
+        {"private_click_seq": None},
+        {"private_click_seq": False},
+        {"private_click_seq": 0},
+        {"private_click_seq": 2**32},
+        {"target": {"x": 12, "y": 8}},
+        {"single_window": True},
+        {"after_click": "previous"},
+        {"ax_only": True},
+        {"frame_ts": 12.5},
+        {"epoch": 1},
+        {"elapsed_credit_ms": 50.0},
+        {"readonly_mode": True},
+        {"sensitive_intent": True},
+    ]:
+        assert errors(envelope("computer.commands", {"cmds": [cmd | invalid]})), invalid
+
+
+def test_fastbrain_command_and_ink_control_fields_validate():
+    cmd = dict(
+        cmd_id="c_fb",
+        line="wait 500",
+        seq=12,
+        frame_seq=12,
+        mode="drive",
+        frame_ts=12.5,
+        epoch=3,
+        elapsed_credit_ms=120.5,
+        readonly_mode=False,
+        sensitive_intent=True,
+    )
+    assert not errors(envelope("computer.commands", {"cmds": [cmd], "frame_seq": 12, "frame_ts": 12.5, "epoch": 3}))
+    for bad in (
+        {"frame_ts": -0.1},
+        {"epoch": -1},
+        {"epoch": 1.5},
+        {"elapsed_credit_ms": -1},
+        {"readonly_mode": "yes"},
+        {"sensitive_intent": "yes"},
+    ):
+        assert errors(envelope("computer.commands", {"cmds": [cmd | bad]})), bad
+    guarded = dict(cmd_id="c_sw", line="press left", frame_seq=12, mode="background", single_window=True)
+    for forbidden in (
+        {"frame_ts": 1.0},
+        {"epoch": 1},
+        {"elapsed_credit_ms": 10},
+        {"readonly_mode": True},
+        {"sensitive_intent": True},
+    ):
+        assert errors(envelope("computer.commands", {"cmds": [guarded | forbidden]})), forbidden
+    ink = dict(
+        shape="rect",
+        params={"x": 100, "y": 200, "w": 300, "h": 150},
+        frame_seq=12,
+        coord_space="norm_1000",
+        frame_ts=12.5,
+        epoch=3,
+        color="#16a34a",
+        ttl_ms=8000,
+    )
+    assert not errors(envelope("ink.draw", ink))
+    assert errors(envelope("ink.draw", ink | {"coord_space": "points"}))
+
+    meta = dict(
+        seq=18,
+        width=1280,
+        height=800,
+        display=1,
+        scale=2.0,
+        changed_rect=[],
+        tile_grid="AAAA",
+        tile_diff_ratio=0.03125,
+        tile_rgb_diff_ratio=0.046875,
+    )
+    assert not errors(envelope("media.frame.meta", meta))
+    for bad in (
+        {"tile_grid": ""},
+        {"tile_grid": "A" * 4097},
+        {"tile_diff_ratio": -0.01},
+        {"tile_diff_ratio": 1.01},
+        {"tile_rgb_diff_ratio": -0.5},
+        {"tile_rgb_diff_ratio": 1.5},
+    ):
+        assert errors(envelope("media.frame.meta", meta | bad)), bad
+
+    for event_type, base in (
+        ("say", {"text": "要操作哪个页面？"}),
+        ("live.transcript", {"role": "agent", "text": "要操作哪个页面？", "final": True}),
+    ):
+        assert not errors(envelope(event_type, base | {"kind": "question", "options": ["微信", "浏览器"]}))
+        for bad in (
+            {"kind": "answer"},
+            {"options": []},
+            {"options": [""]},
+            {"options": ["x" * 65]},
+            {"options": ["A", "B", "C", "D", "E"]},
+        ):
+            assert errors(envelope(event_type, base | bad)), (event_type, bad)
 
 
 def test_bad_frames_are_rejected():
@@ -431,3 +571,36 @@ def test_swift_codable_fields_agree_with_the_spec():
         if schema["x-direction"] == C2B:
             always = {f for f, (_, opt) in fields.items() if not opt}
             assert required <= always, f"{swift_name} may omit required {sorted(required - always)}"
+
+
+def test_live_transcript_after_reply_and_acting_flags_validate_against_spec():
+    for payload in (
+        {"role": "user", "text": "打开黄金矿工", "final": True, "after_reply": True},
+        {"role": "user", "text": "帮我点确定", "final": True, "acting": True},
+    ):
+        env = {
+            "type": "live.transcript",
+            "id": "e1",
+            "session": "s1",
+            "ts": 1.0,
+            "data": payload,
+        }
+        assert not errors(env), errors(env)
+
+    # `after_reply` and `acting` are restricted to final user transcripts.
+    for invalid in (
+        {"role": "agent", "text": "已回复", "final": True, "after_reply": True},
+        {"role": "agent", "text": "正在执行", "final": True, "acting": True},
+        {"role": "user", "text": "打开黄金矿工", "final": False, "after_reply": True},
+        {"role": "user", "text": "打开黄金矿工", "after_reply": True},
+        {"role": "user", "text": "帮我点确定", "final": False, "acting": True},
+        {"role": "user", "text": "帮我点确定", "acting": True},
+    ):
+        env = {
+            "type": "live.transcript",
+            "id": "e1",
+            "session": "s1",
+            "ts": 1.0,
+            "data": invalid,
+        }
+        assert errors(env), f"expected schema error for {invalid!r}"

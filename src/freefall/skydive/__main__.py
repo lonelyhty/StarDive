@@ -30,6 +30,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     replay = sub.add_parser("replay", help="View a recorded timeline offline without executing actions")
     replay.add_argument("episode_dir", type=Path, metavar="episode-dir")
+    replay.add_argument("--cases", action="store_true", help="Index a closed local run or episode as anonymous JSON")
 
     g = sub.add_parser("grounding", help="Grounding on a simulated desktop")
     g.add_argument("--models", default="all", help="Comma list or 'all'")
@@ -37,7 +38,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     e = sub.add_parser("eval", help="Mock desktop with synthetic speech or supplied WAVs")
     e.add_argument("--models", default="all", help="Comma list or 'all'")
-    e.add_argument("--suite", default="all", choices=["all", "feishu", "betatest"])
+    e.add_argument(
+        "--suite",
+        default="all",
+        choices=["all", "feishu", "betatest", "navigation"],
+        help="all runs feishu and betatest. Select navigation explicitly with --wav-dir (up to 16 steps per case).",
+    )
     e.add_argument("--wav-dir", type=Path, help="Use only <case_id>.wav (16 kHz mono PCM16) for every selected case")
     e.add_argument("--calibrate", action="store_true", help="Apply measured per-model click calibration + local snap")
     e.add_argument("--out", default="", help="Optional JSON report path")
@@ -96,7 +102,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.cmd == "replay":
+    if args.cmd == "replay" and not args.cases:
         from .replay import replay
 
         return replay(args.episode_dir)
@@ -105,6 +111,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if is_official_build():
         parser.error("Experiments are only available in open-source developer builds")
+    if args.cmd == "replay":
+        from .eval.trace_cases import print_index
+
+        return print_index(args.episode_dir)
     if args.env_file is not None and not args.env_file.expanduser().is_file():
         parser.error("Missing --env-file")
     env = load_env_file(args.env_file or "~/.config/seeddive/skydive_eval.env")

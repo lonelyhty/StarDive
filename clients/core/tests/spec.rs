@@ -94,6 +94,7 @@ fn client_payloads_fit_the_spec() {
             mode: Mode::Background,
             input_backend: "uia".into(),
             target_app: Some("FixtureApp".into()),
+            capture: Some(brain::Capture::App),
             capabilities: CAPABILITIES.iter().map(|c| c.to_string()).collect(),
             drive_consent: None,
             platform: Some("windows".into()),
@@ -122,6 +123,9 @@ fn client_payloads_fit_the_spec() {
             windows: Some(1),
             captured: Some(0.5),
             mapping_floor: Some(1),
+            tile_grid: Some("AAAA".into()),
+            tile_diff_ratio: Some(0.03125),
+            tile_rgb_diff_ratio: Some(0.046875),
         },
     );
     keys_fit(&s, "CommandResults", &CommandResults { results: vec![] });

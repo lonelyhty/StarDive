@@ -15,6 +15,14 @@ RES = ROOT / "app/Resources"
 WIN = ROOT / "clients/windows/packaging"
 LINUX = ROOT / "clients/linux/packaging"
 ID = "com.starixs.StarDive"
+STAR_HISTORY_IMAGES = {
+    "https://api.star-history.com/svg?repos=starixs/StarDive&type=date&legend=top-left",
+    "https://api.star-history.com/svg?repos=starixs/StarDive&type=date&theme=dark&legend=top-left",
+}
+EXTERNAL_BADGE_PREFIXES = (
+    "https://img.shields.io/",
+    "https://contrib.rocks/image?repo=starixs/StarDive",
+)
 
 
 def read(path):
@@ -102,8 +110,15 @@ def test_current_readmes_use_the_new_previews_and_keep_source_attribution():
     for name in ("README.md", "README.en.md", "DOUBAO.zh-CN.md"):
         page = read(ROOT / name)
         for image in re.findall(r'(?:src|srcset)="([^"]+)"', page):
+            if image in STAR_HISTORY_IMAGES or image.startswith(EXTERNAL_BADGE_PREFIXES):
+                assert name in ("README.md", "README.en.md"), (name, image)
+                continue
             assert (ROOT / image).is_file(), image
             assert "freefall-" not in image.lower()
+    for name in ("README.md", "README.en.md"):
+        page = read(ROOT / name)
+        for image in STAR_HISTORY_IMAGES:
+            assert image in page, (name, image)
     assert "Freefall" in read(ROOT / "LICENSES/Freefall-MIT.txt") or "Copyright" in read(
         ROOT / "LICENSES/Freefall-MIT.txt"
     )

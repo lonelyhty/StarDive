@@ -1,7 +1,9 @@
 //! The real Windows backends. Compiled on Windows only; every decision they
 //! make lives in the OS-neutral modules next to this one, tested on any OS.
 
+pub mod audio;
 pub mod ax;
+mod bound_text;
 pub mod capture;
 pub(crate) mod catalog;
 mod explorer;
@@ -10,6 +12,8 @@ pub mod jpeg;
 mod landing;
 mod launch;
 pub mod monitor;
+pub mod overlay;
+mod private_click;
 pub mod probe;
 mod receiver;
 
@@ -28,7 +32,7 @@ use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetP
 use windows::Win32::UI::Shell::{AO_NONE, ApplicationActivationManager, IApplicationActivationManager};
 use windows::Win32::UI::WindowsAndMessaging::{
     GA_ROOTOWNER, GWL_STYLE, GetAncestor, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible, SW_RESTORE,
-    SW_SHOW, SW_SHOWNOACTIVATE, ShowWindowAsync, WS_CAPTION, WS_SYSMENU,
+    SW_SHOW, SW_SHOWNOACTIVATE, SetForegroundWindow, ShowWindowAsync, WS_CAPTION, WS_SYSMENU,
 };
 use windows::core::{HSTRING, PCWSTR};
 
@@ -120,6 +124,30 @@ fn restore_window_non_blocking(hwnd: isize, binding: TargetBinding, background: 
         std::thread::sleep(Duration::from_millis(15));
     }
     false
+}
+
+/// For Drive mode (`background == false`), ensure a visible background target
+/// window is promoted to the foreground before the first frame is sent to the
+/// planner (< 1 ms fast-path when already in front; bounded 300 ms wait otherwise).
+fn ensure_foreground_bounded(hwnd: isize, binding: TargetBinding) {
+    if probe::frontmost() == Some(binding) {
+        return;
+    }
+    freefall_client_core::timing::mark("private_prefocus_begin");
+    let h = probe::hwnd(hwnd);
+    // SAFETY: verified target HWND; requested only for explicit Drive mode.
+    unsafe {
+        let _ = SetForegroundWindow(h);
+    }
+    let deadline = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < deadline {
+        if probe::frontmost() == Some(binding) {
+            freefall_client_core::timing::mark("private_prefocus_done");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    freefall_client_core::timing::mark("private_prefocus_unconfirmed");
 }
 
 fn is_hidden_main_window(w: &winlist::RawWindow) -> bool {
@@ -302,6 +330,9 @@ pub fn prepare_target(name: &str, expected: Option<TargetBinding>, background: b
                 ));
             }
             freefall_client_core::timing::mark("private_restore_done");
+        }
+        if !background {
+            ensure_foreground_bounded(found.hwnd, found.binding);
         }
         return Ok(found.binding);
     }

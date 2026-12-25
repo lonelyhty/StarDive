@@ -362,6 +362,29 @@ def test_python_shards_handle_empty_selections_together(tmp_path, monkeypatch, c
         assert f"exit {codes[1]}" in output.err
 
 
+@pytest.mark.parametrize("timing_status", [0, 1])
+def test_timing_file_runs_alone_once_and_still_blocks_ci(tmp_path, monkeypatch, timing_status):
+    runner = load_script("run_python_tests")
+    monkeypatch.setattr(runner, "ROOT", tmp_path)
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    timing = tests / "test_lane_c_readonly_and_memory.py"
+    other = tests / "test_another.py"
+    for path in [timing, other]:
+        path.touch()
+    seen = []
+
+    def record(idx, files, **kwargs):
+        if timing not in files:
+            assert seen == [[timing]]
+        seen.append(files)
+        return idx, 0.0, subprocess.CompletedProcess([], timing_status if timing in files else 0, "", "")
+
+    monkeypatch.setattr(runner, "_run_shard", record)
+    assert runner.main(["--workers", "4"]) == timing_status
+    assert seen == [[timing], [other]]
+
+
 def test_python_shards_accept_relative_test_directory(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
@@ -406,3 +429,61 @@ def test_python_shards_keep_statistics_separate_from_stderr(tmp_path, monkeypatc
     else:
         assert "[shard 1/1] stderr (2 line(s)) — late diagnostic" in output.err
         assert "server warning" not in output.err
+
+
+def test_python_shards_decode_utf8_child_output(tmp_path, monkeypatch):
+    runner = load_script("run_python_tests")
+    monkeypatch.setattr(runner, "ROOT", tmp_path)
+    monkeypatch.setenv("PYTHONIOENCODING", "utf-8")
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    test_file = tests / "test_chinese.py"
+    test_file.write_text(
+        "def test_x():\n    print('中文输出🚀', flush=True)\n    assert False, '中文断言🚀'\n",
+        encoding="utf-8",
+    )
+
+    _, _, proc = runner._run_shard(
+        1,
+        [test_file],
+        python=sys.executable,
+        basetemp_root=tmp_path / "temps",
+        coverage_dir=None,
+    )
+
+    assert proc.returncode == 1
+    assert "中文输出🚀" in proc.stdout
+    assert "中文断言🚀" in proc.stdout
+    assert "1 failed" in runner._summary(proc.stdout)
+
+
+def test_python_shards_resolve_output_paths_from_the_callers_cwd(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    runner = load_script("run_python_tests")
+    repo = tmp_path / "repo"
+    (repo / "tests").mkdir(parents=True)
+    (repo / "tests/test_one.py").touch()
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    monkeypatch.setattr(runner, "ROOT", repo)
+    monkeypatch.chdir(caller)
+
+    def shard(idx, files, **kwargs):
+        basetemp_root = kwargs["basetemp_root"]
+        coverage_dir = kwargs["coverage_dir"]
+        assert basetemp_root.is_absolute() and basetemp_root.parent == caller
+        assert coverage_dir.is_absolute() and coverage_dir.parent == caller
+        coverage_dir.mkdir(parents=True, exist_ok=True)
+        (coverage_dir / ".coverage.shard1").write_bytes(b"data")
+        return idx, 0.0, subprocess.CompletedProcess([], 0, "1 passed", "")
+
+    monkeypatch.setattr(runner, "_run_shard", shard)
+    monkeypatch.setattr(
+        runner.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(returncode=0),
+    )
+
+    assert runner.main(["--coverage", "--basetemp", "rel-base", "--coverage-dir", "rel-cov"]) == 0
+    assert (caller / "rel-cov/.coverage").read_bytes() == b"data"

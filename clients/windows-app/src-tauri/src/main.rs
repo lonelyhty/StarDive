@@ -1,7 +1,20 @@
 #![windows_subsystem = "windows"]
 
+#[allow(dead_code)]
+#[path = "../../../windows/src/audio.rs"]
+mod audio;
+#[allow(dead_code)]
+#[path = "../../../windows/src/draw.rs"]
+mod draw;
 mod island;
 mod journal;
+mod voice_shortcut;
+#[allow(dead_code)]
+#[path = "../../../windows/src/win/audio.rs"]
+mod native_audio;
+#[allow(dead_code)]
+#[path = "../../../windows/src/win/overlay.rs"]
+mod native_overlay;
 
 use serde_json::{Value, json};
 use std::{
@@ -9,8 +22,8 @@ use std::{
     os::windows::process::CommandExt,
     path::PathBuf,
     process::{ChildStdin, Command, Stdio},
-    sync::Mutex,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::{Arc, Mutex},
 };
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewWindow};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
@@ -18,17 +31,30 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 #[derive(Default)]
 struct Running(Mutex<Option<ChildStdin>>);
 
+#[derive(Default)]
+struct NativeMicGate {
+    open: Arc<AtomicBool>,
+    stream: Mutex<Option<String>>,
+}
+
 // Python exits after each submitted task. Keep recent outcomes in the native
 // process only. Never expose them to the webviews or include them in progress.
 #[derive(Default)]
 struct Context(Mutex<Option<(Value, Value)>>);
 
 fn context_scope(req: &Value) -> Value {
-    json!([req["provider"], req["scope"], req["target"]])
+    json!([
+        req["provider"],
+        req["model"],
+        req["baseUrl"],
+        req["scope"],
+        req["target"]
+    ])
 }
 
 static MOTION: AtomicU64 = AtomicU64::new(0);
 static ASR_INSTALL: Mutex<()> = Mutex::new(());
+static UPDATE_DOWNLOAD: Mutex<()> = Mutex::new(());
 
 // Compiled with the shell. A webview or a runtime environment cannot select the edition.
 #[tauri::command]
@@ -39,7 +65,10 @@ fn official_build() -> bool {
 fn key_operation(op: &str) -> bool {
     matches!(
         op.split_once('_'),
-        Some(("ark" | "deepseek", "status" | "save" | "verify" | "remove"))
+        Some((
+            "ark" | "deepseek" | "bailian" | "openai" | "anthropic" | "gemini" | "openrouter" | "openai-compatible",
+            "status" | "save" | "verify" | "remove"
+        ))
     )
 }
 
@@ -81,6 +110,64 @@ fn follow(app: AppHandle, region: Value, id: u64, mut last: Option<[i32; 2]>) {
     });
 }
 
+fn set_window_capture_excluded(window: &WebviewWindow, exclude: bool) -> bool {
+    use windows::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE},
+    };
+    let Ok(raw) = window.hwnd() else {
+        return false;
+    };
+    let affinity = if exclude {
+        WDA_EXCLUDEFROMCAPTURE
+    } else {
+        WDA_NONE
+    };
+    unsafe { SetWindowDisplayAffinity(HWND(raw.0), affinity).is_ok() }
+}
+
+/// Apply capture visibility to StarDive's floating island and annotation overlays.
+/// The Settings (`main`) window intentionally remains capturable for feedback screenshots.
+fn apply_overlay_visibility(app: &AppHandle, visible_to_model: bool) -> bool {
+    let exclude = !visible_to_model;
+    let mut ok = true;
+    if let Some(island) = app.get_webview_window("island") {
+        ok &= set_window_capture_excluded(&island, exclude);
+    }
+    if let Some(ink) = app.get_webview_window("ink") {
+        ok &= set_window_capture_excluded(&ink, exclude);
+    }
+    app.state::<native_overlay::NativeOverlayService>()
+        .set_exclude_capture(exclude);
+    ok
+}
+
+#[tauri::command]
+fn set_overlay_visible(app: AppHandle, window: WebviewWindow, visible: bool) -> Result<bool, String> {
+    if !matches!(window.label(), "main" | "island") {
+        return Err("拒绝请求".into());
+    }
+    let _ = apply_overlay_visibility(&app, visible);
+    Ok(visible)
+}
+
+#[tauri::command]
+fn set_voice_shortcut(window: WebviewWindow, spec: String) -> Result<String, String> {
+    if !matches!(window.label(), "main" | "island") {
+        return Err("拒绝请求".into());
+    }
+    voice_shortcut::set_binding(&spec)
+}
+
+#[tauri::command]
+fn set_voice_shortcut_suspended(window: WebviewWindow, suspended: bool) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("拒绝请求".into());
+    }
+    voice_shortcut::set_suspended(suspended);
+    Ok(())
+}
+
 fn show(app: &AppHandle, label: &str) {
     app.state::<island::FocusTracker>().observe_foreground();
     if let Some(window) = app.get_webview_window(label) {
@@ -103,8 +190,11 @@ fn notify(app: &AppHandle, msg: Value) {
 
 fn stop(app: &AppHandle) {
     MOTION.fetch_add(1, Ordering::AcqRel);
+    app.state::<NativeMicGate>().open.store(false, Ordering::Release);
+    app.state::<native_audio::NativeAudioService>().stop(None);
     notify(app, json!({"stop": true}));
     let _ = app.emit("cancel", ());
+    app.state::<native_overlay::NativeOverlayService>().clear();
     if let Some(ink) = app.get_webview_window("ink") {
         let _ = ink.hide();
     }
@@ -120,6 +210,14 @@ fn panel(app: AppHandle, action: &str) -> Result<(), String> {
             show(&app, "main");
             let _ = app.emit_to("main", "voice-settings", ());
         }
+        "history" => {
+            show(&app, "main");
+            let _ = app.emit_to("main", "open-history", ());
+        }
+        "check-update" => {
+            show(&app, "main");
+            let _ = app.emit_to("main", "open-update", ());
+        }
         "input" => {
             show(&app, "island");
             let _ = app.emit_to("island", "input", ());
@@ -129,10 +227,14 @@ fn panel(app: AppHandle, action: &str) -> Result<(), String> {
             let _ = app.get_webview_window("main").unwrap().hide();
             app.state::<island::FocusTracker>().restore_external_focus(None);
         }
-        "clear" | "fade" => {
+        "clear" | "dismiss-ink" | "fade" => {
             MOTION.fetch_add(1, Ordering::AcqRel);
-            if action == "clear" {
+            if action != "fade" {
+                app.state::<native_overlay::NativeOverlayService>().clear();
                 let _ = app.emit_to("ink", "reset-ink", ());
+            }
+            if action == "dismiss-ink" {
+                notify(&app, json!({"action":"clear"}));
             }
             let _ = app.get_webview_window("ink").unwrap().hide();
         }
@@ -248,6 +350,11 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
     } else {
         None
     };
+    let _update_dl = if op == "update_download" {
+        Some(UPDATE_DOWNLOAD.try_lock().map_err(|_| "已有更新安装包正在下载")?)
+    } else {
+        None
+    };
     if !matches!(
         op,
         "screens"
@@ -267,6 +374,10 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
             | "version_info"
             | "update_check"
             | "update_apply"
+            | "update_download"
+            | "history"
+            | "diagnostic_report"
+            | "feedback_qr"
     ) && (!key_op || official_build())
     {
         return Err("未知操作".into());
@@ -279,11 +390,23 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
         && !(op == "voice_profile" && req["action"] == "status")
         && !matches!(
             op,
-            "screens" | "apps" | "whoami" | "asr_model" | "version_info" | "update_check"
+            "screens"
+                | "apps"
+                | "whoami"
+                | "asr_model"
+                | "version_info"
+                | "update_check"
+                | "update_download"
+                | "history"
+                | "diagnostic_report"
+                | "feedback_qr"
         );
     let runtime = app.state::<Running>();
     let exe = std::env::current_exe().map_err(|_| "无法定位客户端")?;
-    let use_boot = !matches!(op, "version_info" | "update_check" | "update_apply");
+    let use_boot = !matches!(
+        op,
+        "version_info" | "update_check" | "update_apply" | "update_download" | "feedback_qr"
+    );
     let mut cmd = launch(exe.parent().ok_or("无法定位本机服务")?, use_boot)?;
     let journal_id = if matches!(op, "live" | "task" | "voice") {
         req.get("journalId").and_then(Value::as_str).unwrap_or("").to_owned()
@@ -295,6 +418,15 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
     }
     if matches!(op, "task" | "live") {
         cmd.env("STARDIVE_ISLAND_INPUT", "1");
+    }
+    // Only our own click-through indicator can be excluded from the native window proof.
+    if op == "live"
+        && let Some(ink) = app.get_webview_window("ink").and_then(|w| w.hwnd().ok())
+    {
+        cmd.env(
+            "STARDIVE_INK_WINDOW",
+            format!("{}:{}", std::process::id(), ink.0 as isize),
+        );
     }
     let mut lock = runtime.0.lock().map_err(|_| "任务状态异常")?;
     if job && lock.is_some() {
@@ -351,6 +483,9 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
             Some("asr_progress") if op == "asr_model" => {
                 let _ = app.emit_to("main", "asr-progress", &msg);
             }
+            Some("update_progress") if op == "update_download" => {
+                let _ = app.emit_to("main", "update-progress", &msg);
+            }
             Some("live") if op == "live" => {
                 let _ = app.emit_to("island", "live", &msg);
             }
@@ -360,9 +495,10 @@ fn execute(app: AppHandle, mut req: Value) -> Result<Value, String> {
                 MOTION.fetch_add(1, Ordering::AcqRel);
                 active = None;
                 let ev = &msg["drawing"];
-                if project(&app, ev).is_none() {
-                    notify(&app, json!({"draw":ev["id"],"ok":false}));
-                }
+                let ok = draw::RawDrawEvent::from_desktop(ev)
+                    .map(|raw| app.state::<native_overlay::NativeOverlayService>().draw(raw))
+                    .unwrap_or(false);
+                notify(&app, json!({"draw":ev["id"],"ok":ok}));
             }
             Some("pointer_end") => {
                 if let Some((_, command, _)) = &active
@@ -453,7 +589,7 @@ fn journal_enabled() -> bool {
 
 #[tauri::command]
 fn confirmation_default() -> bool {
-    option_env!("STARDIVE_LOCAL_DIRECT_ACTIONS") != Some("1")
+    option_env!("STARDIVE_REQUIRE_CONFIRMATIONS") == Some("1")
 }
 
 #[tauri::command]
@@ -475,6 +611,299 @@ async fn live_pcm(app: AppHandle, window: WebviewWindow, stream: String, pcm: St
     tauri::async_runtime::spawn_blocking(move || notify(&app, json!({"stream":stream,"pcm":pcm})))
         .await
         .map_err(|_| "实时音频传输失败".to_string())
+}
+
+#[tauri::command]
+async fn live_audio(app: AppHandle, window: WebviewWindow, stream: String, active: bool) -> Result<(), String> {
+    if window.label() != "island" || stream.len() != 36 {
+        return Err("拒绝请求".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || notify(&app, json!({"stream":stream,"live_audio":active})))
+        .await
+        .map_err(|_| "实时语音控制失败".to_string())
+}
+
+#[tauri::command]
+async fn live_text(app: AppHandle, window: WebviewWindow, stream: String, text: String) -> Result<(), String> {
+    let trimmed = text.trim();
+    if window.label() != "island"
+        || !window.is_visible().unwrap_or(false)
+        || stream.len() != 36
+        || trimmed.is_empty()
+        || trimmed.chars().count() > 200
+    {
+        return Err("拒绝请求".into());
+    }
+    let payload = trimmed.to_string();
+    tauri::async_runtime::spawn_blocking(move || notify(&app, json!({"stream":stream,"text":payload})))
+        .await
+        .map_err(|_| "实时文本传输失败".to_string())
+}
+
+#[tauri::command]
+async fn native_mic_devices(app: AppHandle, window: WebviewWindow) -> Result<Vec<Value>, String> {
+    if !matches!(window.label(), "main" | "island") {
+        return Err("拒绝请求".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let devices = app.state::<native_audio::NativeAudioService>().list_devices()?;
+        Ok(devices
+            .into_iter()
+            .map(|d| json!({"id": d.id, "name": d.name, "isDefault": d.is_default}))
+            .collect())
+    })
+    .await
+    .map_err(|_| "无法枚举原生麦克风".to_string())?
+}
+
+#[tauri::command]
+async fn native_mic_start(
+    app: AppHandle,
+    window: WebviewWindow,
+    stream: String,
+    device_id: Option<String>,
+    device_label: Option<String>,
+    echo_cancel: Option<bool>,
+) -> Result<Value, String> {
+    if window.label() != "island" || stream.len() != 36 {
+        return Err("拒绝请求".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let gate_state = app.state::<NativeMicGate>();
+        gate_state.open.store(false, Ordering::Release);
+        if let Ok(mut s) = gate_state.stream.lock() {
+            *s = Some(stream.clone());
+        }
+        let gate_open = gate_state.open.clone();
+        let app_pkt = app.clone();
+        let app_status = app.clone();
+        let last_emit = Arc::new(AtomicU64::new(0));
+        let started_at = std::time::Instant::now();
+        let cfg = native_audio::CaptureConfig {
+            stream_id: stream.clone(),
+            device_id,
+            device_label,
+            echo_cancel: echo_cancel.unwrap_or(true),
+            process_loopback: None,
+        };
+        let on_packet: native_audio::PacketCallback = Arc::new(move |sid, b64, rms| {
+            if !gate_open.load(Ordering::Acquire) {
+                return;
+            }
+            notify(&app_pkt, json!({"stream": sid, "pcm": b64}));
+            let elapsed_ms = started_at.elapsed().as_millis() as u64;
+            let prev = last_emit.load(Ordering::Relaxed);
+            if elapsed_ms.saturating_sub(prev) >= 85 {
+                last_emit.store(elapsed_ms, Ordering::Relaxed);
+                let _ = app_pkt.emit_to(
+                    "island",
+                    "native-mic",
+                    json!({"stream": sid, "kind": "level", "rms": rms}),
+                );
+            }
+        });
+        let on_status: native_audio::StatusCallback = Arc::new(move |sid, kind, detail| {
+            let _ = app_status.emit_to(
+                "island",
+                "native-mic",
+                json!({"stream": sid, "kind": kind, "detail": detail}),
+            );
+        });
+        match app
+            .state::<native_audio::NativeAudioService>()
+            .start(cfg, on_packet, Some(on_status))
+        {
+            Ok(info) => Ok(json!({
+                "ok": true,
+                "mode": info.mode,
+                "deviceId": info.device_id,
+                "device": info.device_name,
+                "sampleRate": info.sample_rate,
+                "lowLatency": info.low_latency,
+                "loopback": info.loopback_mode,
+            })),
+            Err(err) => Ok(json!({
+                "ok": false,
+                "error": err,
+            })),
+        }
+    })
+    .await
+    .map_err(|_| "原生麦克风启动失败".to_string())?
+}
+
+#[tauri::command]
+fn native_mic_gate(app: AppHandle, window: WebviewWindow, stream: String, open: bool) {
+    if window.label() != "island" || stream.len() != 36 {
+        return;
+    }
+    let gate = app.state::<NativeMicGate>();
+    if gate.stream.lock().ok().and_then(|s| s.clone()).as_deref() == Some(stream.as_str()) {
+        gate.open.store(open, Ordering::Release);
+    }
+}
+
+#[tauri::command]
+async fn native_mic_stop(app: AppHandle, window: WebviewWindow, stream: Option<String>) {
+    if !matches!(window.label(), "island" | "main") {
+        return;
+    }
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        let gate = app.state::<NativeMicGate>();
+        let matches_active = match (stream.as_deref(), gate.stream.lock().ok().and_then(|s| s.clone())) {
+            (Some(req), Some(cur)) => req == cur,
+            (None, _) => true,
+            _ => false,
+        };
+        if matches_active {
+            gate.open.store(false, Ordering::Release);
+            if let Ok(mut s) = gate.stream.lock() {
+                *s = None;
+            }
+        }
+        app.state::<native_audio::NativeAudioService>().stop(stream.as_deref());
+    })
+    .await;
+}
+
+#[tauri::command]
+fn launch_at_login(window: WebviewWindow, action: String, enabled: Option<bool>) -> Result<bool, String> {
+    if window.label() != "main" {
+        return Err("拒绝请求".into());
+    }
+    const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    const RUN_NAME: &str = "StarDiveIslandTest007";
+    let exe = std::env::current_exe().map_err(|_| "无法定位客户端")?;
+    let expected = format!("\"{}\"", exe.display());
+    if action == "set" {
+        let on = enabled.unwrap_or(false);
+        let status = if on {
+            Command::new("reg.exe")
+                .args(["add", RUN_KEY, "/v", RUN_NAME, "/t", "REG_SZ", "/d", &expected, "/f"])
+                .creation_flags(0x08000000)
+                .status()
+                .map_err(|_| "无法更新登录启动设置")?
+        } else {
+            let _ = Command::new("reg.exe")
+                .args(["delete", RUN_KEY, "/v", RUN_NAME, "/f"])
+                .creation_flags(0x08000000)
+                .status();
+            return Ok(false);
+        };
+        if !status.success() {
+            return Err("无法写入登录启动设置".into());
+        }
+        return Ok(true);
+    }
+    let out = Command::new("reg.exe")
+        .args(["query", RUN_KEY, "/v", RUN_NAME])
+        .creation_flags(0x08000000)
+        .output()
+        .map_err(|_| "无法读取登录启动设置")?;
+    if !out.status.success() {
+        return Ok(false);
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    Ok(stdout
+        .to_ascii_lowercase()
+        .contains(&exe.display().to_string().to_ascii_lowercase()))
+}
+
+#[tauri::command]
+fn open_external(window: WebviewWindow, url: String) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("拒绝请求".into());
+    }
+    let allowed = matches!(
+        url.as_str(),
+        "https://github.com/starixs/StarDive"
+            | "https://github.com/starixs/StarDive/blob/main/NOTICE.md"
+            | "https://github.com/starixs/StarDive/issues/new?template=bug_report.yml"
+            | "https://www.starixs.com/downloads/stardive"
+            | "https://www.starixs.com/news/stardive"
+    );
+    if !allowed {
+        return Err("拒绝打开未授权链接".into());
+    }
+    Command::new("rundll32.exe")
+        .args(["url.dll,FileProtocolHandler", &url])
+        .creation_flags(0x08000000)
+        .spawn()
+        .map_err(|_| "无法打开浏览器")?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn install_update(app: AppHandle, window: WebviewWindow, version: String) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("拒绝请求".into());
+    }
+    let parts: Vec<&str> = version.split('.').collect();
+    if parts.len() != 3
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || p.len() > 6 || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err("无效的版本号".into());
+    }
+    {
+        let runtime = app.state::<Running>();
+        let lock = runtime.0.lock().map_err(|_| "任务状态异常")?;
+        if lock.is_some() {
+            return Err("请先停止当前任务或通话后再安装更新".into());
+        }
+    }
+    let ver = version.clone();
+    let installer = tauri::async_runtime::spawn_blocking(move || -> Result<PathBuf, String> {
+        let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("无法确定本机用户目录")?)
+            .join("StarDiveIslandTest007")
+            .join("Service")
+            .join(".stardive")
+            .join("updates")
+            .join(&ver);
+        let exe = dir.join("StarDive-windows-x64.exe");
+        let receipt_path = dir.join("verified.json");
+        if !exe.is_file() || !receipt_path.is_file() {
+            return Err("未找到已验证的安装包，请重新下载".into());
+        }
+        let receipt: Value = serde_json::from_str(&std::fs::read_to_string(&receipt_path).map_err(|_| "更新校验记录已损坏")?)
+            .map_err(|_| "更新校验记录已损坏")?;
+        let expected_sha = receipt["sha256"].as_str().ok_or("缺少校验摘要")?;
+        if receipt["version"].as_str() != Some(ver.as_str()) {
+            return Err("安装包版本与记录不一致".into());
+        }
+        let script = "$ErrorActionPreference='Stop';\
+            $h=(Get-FileHash -Algorithm SHA256 -LiteralPath $env:STARDIVE_INSTALLER).Hash.ToLowerInvariant();\
+            if($h -cne $env:STARDIVE_SHA256){exit 1};\
+            $s=Get-AuthenticodeSignature -LiteralPath $env:STARDIVE_INSTALLER;\
+            if($s.Status -ne 'Valid' -or !$s.TimeStamperCertificate -or \
+               $s.SignerCertificate.GetNameInfo('SimpleName',$false) -cne 'Beijing Starixs Technology Co., Ltd'){exit 2};\
+            if((Get-Item -LiteralPath $env:STARDIVE_INSTALLER).VersionInfo.FileVersion -ne ($env:STARDIVE_VERSION + '.0')){exit 3};\
+            exit 0";
+        let ps = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
+            .join("System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+        let status = Command::new(ps)
+            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script])
+            .env("STARDIVE_INSTALLER", &exe)
+            .env("STARDIVE_SHA256", expected_sha)
+            .env("STARDIVE_VERSION", &ver)
+            .creation_flags(0x08000000)
+            .status()
+            .map_err(|_| "无法验证安装包签名")?;
+        if !status.success() {
+            return Err("安装包签名或完整性复验失败，已取消安装".into());
+        }
+        Ok(exe)
+    })
+    .await
+    .map_err(|_| "验证安装包时发生异常")??;
+    Command::new(&installer)
+        .current_dir(installer.parent().ok_or("无法定位更新目录")?)
+        .spawn()
+        .map_err(|_| "无法启动安装向导")?;
+    stop(&app);
+    app.exit(0);
+    Ok(())
 }
 
 #[tauri::command]
@@ -502,6 +931,10 @@ async fn request(app: AppHandle, window: WebviewWindow, req: Value) -> Result<Va
                     | "version_info"
                     | "update_check"
                     | "update_apply"
+                    | "update_download"
+                    | "history"
+                    | "diagnostic_report"
+                    | "feedback_qr"
             )
         ) && window.label() != "main")
     {
@@ -515,6 +948,8 @@ async fn request(app: AppHandle, window: WebviewWindow, req: Value) -> Result<Va
 fn main() {
     tauri::Builder::default()
         .manage(Running::default())
+        .manage(NativeMicGate::default())
+        .manage(native_audio::NativeAudioService::new())
         .manage(island::HitArea::default())
         .manage(island::FocusTracker::default())
         .manage(Context::default())
@@ -533,19 +968,35 @@ fn main() {
             journal::journal_ui,
             journal_enabled,
             panel,
+            set_overlay_visible,
+            set_voice_shortcut,
+            set_voice_shortcut_suspended,
             island::island_shape,
             island::island_focus,
             painted,
             ink_trace,
             confirmation_default,
             official_build,
+            launch_at_login,
+            open_external,
+            install_update,
             live_pcm,
+            live_audio,
+            live_text,
+            native_mic_devices,
+            native_mic_start,
+            native_mic_gate,
+            native_mic_stop,
             voice_played
         ])
         .setup(|app| {
             let handle = app.handle().clone();
             let ink = app.get_webview_window("ink").unwrap();
             ink.set_ignore_cursor_events(true)?;
+            app.manage(native_overlay::NativeOverlayService::spawn(
+                true,
+                ink.hwnd()?.0 as isize,
+            ));
             let island = app.get_webview_window("island").unwrap();
             if let Some(m) = island.primary_monitor()? {
                 island.set_position(PhysicalPosition::new(
@@ -554,12 +1005,12 @@ fn main() {
                 ))?;
             }
             use tauri::menu::{Menu, MenuItem};
-            let items = ["打开指令框", "设置", "停止", "退出"]
+            let items = ["打开指令框", "任务记录", "检查更新", "设置", "停止", "退出"]
                 .into_iter()
-                .zip(["input", "settings", "stop", "quit"])
+                .zip(["input", "history", "check-update", "settings", "stop", "quit"])
                 .map(|(label, id)| MenuItem::with_id(app, id, label, true, None::<&str>))
                 .collect::<tauri::Result<Vec<_>>>()?;
-            let menu = Menu::with_items(app, &[&items[0], &items[1], &items[2], &items[3]])?;
+            let menu = Menu::with_items(app, &[&items[0], &items[1], &items[2], &items[3], &items[4], &items[5]])?;
             tauri::tray::TrayIconBuilder::new()
                 .tooltip("StarDive")
                 .menu(&menu)
@@ -574,6 +1025,16 @@ fn main() {
                     .unwrap()
                     .set_title("StarDive · 指令快捷键已占用");
             }
+            let voice_handle = handle.clone();
+            voice_shortcut::start(move || {
+                if let Some(island) = voice_handle.get_webview_window("island") {
+                    let _ = island.unminimize();
+                    let _ = island.show();
+                }
+                let _ = voice_handle.emit_to("island", "voice-toggle", ());
+            });
+            // Match macOS default: keep island and annotation overlays hidden from capture.
+            let _ = apply_overlay_visibility(&handle, false);
             island::start(island.clone())?;
             island.show()?;
             show(&handle, "main");

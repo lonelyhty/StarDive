@@ -14,7 +14,7 @@ import unicodedata
 import uuid
 from collections import deque
 from contextlib import AsyncExitStack, contextmanager, suppress
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from functools import partial
 from io import BytesIO
 
@@ -383,13 +383,50 @@ MAX_TALK_S = 120
 TALK_PACKET_GAP_S = 12.0
 
 
+@dataclass(frozen=True, slots=True)
+class _DetachedVoiceTask:
+    job: asyncio.Task
+    task_id: int | None
+    provider: str
+
+
+def _default_mac_speaker_store():
+    from ..audio.speaker_profile import MacSpeakerProfileStore
+
+    return MacSpeakerProfileStore() if sys.platform == "darwin" else None
+
+
+def _mac_speaker_encoder(store):
+    from ..audio import speaker_embedding as speaker
+
+    local = store is None
+    if local:
+        store = _default_mac_speaker_store()
+    if store is None:
+        return None
+    profile = store.load(expected_model_sha256=speaker.MODEL_SHA256)
+    if profile is None or not profile.enabled:
+        return None
+    root = speaker.default_speaker_models_root()
+    if local:
+        speaker._sherpa()
+        if not speaker.models_ready(root):
+            raise speaker.SpeakerModelUnavailableError("Missing speaker models")
+    return profile, speaker.SpeakerEncoder(root)
+
+
 class Session:
+    private_click_negotiated = False
+    private_table_span = None
+
     def __init__(self, cfg, ws=None, task_ids=None):
         self.ws = ws
         self.local = ws is None
         self.cfg = cfg
         self.id = "s_" + uuid.uuid4().hex
         self.voice_session_id = self.id
+        # Optional gateway-owned store. No Keychain access for unconfigured sessions.
+        self.mac_speaker_store = None
         self.voice_context = VoiceContext()
         self._conversation_tasks = {}
         self.clock = SessionClock()
@@ -464,6 +501,10 @@ class Session:
         self.display = 0
         self.display_inbox: DisplayInbox | None = None
         self.live = None
+        self._detached_voice_job = None
+        self._qwen_text_agent = None
+        self._qwen_text_scope = None
+        self._skydive_text_epoch = 0
         self._live_writes: set[asyncio.Task[None]] = set()
         self._last_seed_metrics = None
         # A mode change on the control connection can stop a Doubao turn
@@ -541,9 +582,15 @@ class Session:
         # here; it reaches only the planner prompt.
         self.memory = ""
         self.desktop_memory = None
+        self._fastbrain_task_seq = 0
+        self._pending_fastbrain_purge = False
+        self._retiring_live_agents: set = set()
         self.user_tasks = set()  # task ids the user started in the app (origin "user")
         self.routines = {}  # supplied by this client only, never read from another session
         self.displays = {}  # display id -> session.create display info (origin, size in points)
+        from ..skydive.pointer_trail import HumanPointerTrail
+
+        self.pointer_trail = HumanPointerTrail()
         self.last_scroll = None  # (brain clock, dx, dy) of the last scroll that ran: "again"
         self.request_pointer = None  # the most recent talk-key release for on-device transcription
         self._start_pointer = None  # handed to start() once, immediately before the call
@@ -553,17 +600,23 @@ class Session:
 
             self.telemetry = Telemetry(cfg.runs_dir, self.clock, session_id=self.id)
 
-    async def emit(self, kind, **data):
+    async def emit(self, kind, /, **data):
         if kind == "ink.draw" and self.platform == "windows" and data.get("shape") == "clear":
             # Streaming cancellation can clear ink outside the drawing loop.
-            if self.desktop:
-                await self.desktop.show(self, Command("clear", {}, ""), self.ring.newest())
-            return
+            return bool(self.desktop and await self.desktop.show(self, Command("clear", {}, ""), self.ring.newest()))
         if self.desktop:
             if kind in ("live.state", "live.transcript", "live.activity") and os.environ.get("STARDIVE_LIVE") == "1":
-                self.desktop.send("live", kind=kind.split(".")[1], **data)
+                desktop_data = dict(data)
+                if kind == "live.transcript" and "kind" in desktop_data:
+                    desktop_data["question"] = desktop_data.pop("kind") == "question"
+                self.desktop.send("live", kind=kind.split(".")[1], **desktop_data)
             if kind == "say":
-                self.desktop.send("say", text=data["text"])
+                say_extra = {}
+                if data.get("kind") == "question":
+                    say_extra["question"] = True
+                if isinstance(data.get("options"), list):
+                    say_extra["options"] = data["options"]
+                self.desktop.send("say", text=data["text"], **say_extra)
             elif kind == "computer.label.updated":
                 self.desktop.send("status", label=data["label"])
             elif kind == "error":
@@ -608,6 +661,7 @@ class Session:
     async def label(self, value, *, nack_id=None):
         if value in ("Paused", "Listening"):
             self.held.clear()
+            self.private_table_span = None
         # Two stops can bracket new PCM even when the label has not changed.
         if value != self.status or (value == "Paused" and "audio.fallback_id" in self.capabilities):
             self.status = value
@@ -711,6 +765,16 @@ class Session:
                 self.capabilities.add("draw")
                 if os.environ.get("STARDIVE_LIVE") == "1" and self.cfg.provider.startswith("ark:"):
                     self.capabilities.add("seed.direct")
+                if (
+                    self.private_capture
+                    and capture == "app"
+                    and "input.private_click" in self.capabilities
+                    and self.ring.newest() is None
+                ):
+                    from .windows_click import PRIVATE_CLICK_MAX_FRAMES
+
+                    self.private_click_negotiated = True
+                    self.ring = FrameRing(max(self.cfg.ring_size, PRIVATE_CLICK_MAX_FRAMES))
         if data.get("app_notes") is False:
             self.app_notes = False
         if data.get("instructions") is False:
@@ -770,6 +834,8 @@ class Session:
                     self.live.record_frame(frame)
             return
         if kind == 2 and self.live is not None:
+            if getattr(self.live, "audio_paused", False):
+                return
             if self.desktop and os.environ.get("STARDIVE_FILTER_MIC") == "1":
                 # This mode owns a single filtered input, the Windows UI pipe.
                 return
@@ -855,6 +921,7 @@ class Session:
                 table = self.elements.latest
                 if invalidated and table is not None and table.frame_seq >= seq:
                     self.elements.clear()
+                    self.private_table_span = None
         if self._frame_generation:
             meta["hold_generation"] = self._frame_generation if self.frames_held is None else -1
         pushed = self.ring.push(
@@ -1190,11 +1257,34 @@ class Session:
                     "display" in d and (type(d["display"]) is not int or not 0 <= d["display"] <= 0xFFFFFFFF)
                 ):
                     raise ValueError("invalid frame metadata")
-                for f in self.ring.latest(self.cfg.ring_size):
+                from .windows_click import PRIVATE_CLICK_MAX_FRAMES
+
+                limit = (
+                    max(self.cfg.ring_size, PRIVATE_CLICK_MAX_FRAMES)
+                    if self.private_click_negotiated
+                    else self.cfg.ring_size
+                )
+                for f in self.ring.latest(limit):
                     if f.seq == d["seq"]:
                         f.meta.update(
                             {k: d[k] for k in ("display", "scale", "changed_rect", "region", "windows") if k in d}
                         )
+                        if "tile_grid" in d:
+                            from ..skydive.vision import decode_tile_grid_rgb, rgb_grid_to_luma
+
+                            raw_grid = decode_tile_grid_rgb(d["tile_grid"])
+                            if raw_grid is not None:
+                                f.meta["tile_grid_rgb"] = raw_grid
+                                f.meta["tile_grid_luma"] = rgb_grid_to_luma(raw_grid)
+                        for ratio_key in ("tile_diff_ratio", "tile_rgb_diff_ratio"):
+                            val = d.get(ratio_key)
+                            if (
+                                isinstance(val, (int, float))
+                                and not isinstance(val, bool)
+                                and math.isfinite(val)
+                                and 0.0 <= float(val) <= 1.0
+                            ):
+                                f.meta[ratio_key] = float(val)
                         # When the pixels were captured (client clock). Only a
                         # real time at or before the frame's own `ts` counts:
                         # _settle trusts it to place the frame after an input.
@@ -1214,6 +1304,8 @@ class Session:
                             floor = d.get("mapping_floor")
                             self.mapping_floor = floor if type(floor) is int and 0 <= floor <= f.seq else None
                         f.meta["meta_received"] = True
+                        if hasattr(self.live, "record_frame_meta"):
+                            self.live.record_frame_meta(f)
                         if (
                             self.desktop
                             and self.platform == "windows"
@@ -1249,6 +1341,8 @@ class Session:
                 if d.get("discard") is True:
                     self.audio_overflow = False
                     self.drop_audio()
+                    if self.live is not None and hasattr(self.live, "discard_audio"):
+                        self.live.discard_audio()
                     return
                 if self.audio_overflow:
                     self.audio_overflow = False
@@ -1299,6 +1393,9 @@ class Session:
                     # as speech, with the pointer from its input.audio.end.
                     await self.heard(d["text"])
                 else:
+                    live_provider = d.get("live_provider")
+                    if live_provider is not None and not isinstance(live_provider, str):
+                        raise ValueError("invalid live_provider")
                     self.request_pointer = None
                     pointer = _point(d.get("pointer"))
                     # Typed by the user, unless it is a History replay: a replayed
@@ -1310,7 +1407,26 @@ class Session:
                             raise ValueError("所选点不在共享窗口中，请清除标记后重新定位。")
                     await self.acknowledge_manual_input()
                     self._start_pointer = pointer
-                    await self.start(d["text"], user=not replay, **({"selection": selection} if selection else {}))
+                    from ..live.qwen_direct import QwenDirectLiveAgent
+
+                    if (
+                        not replay
+                        and not required
+                        and isinstance(self.live, QwenDirectLiveAgent)
+                        and self.live.submit_text(d["text"], pointer=pointer, selection=selection)
+                    ):
+                        pass
+                    elif (
+                        not replay
+                        and not required
+                        and (self.live is None or isinstance(self.live, QwenDirectLiveAgent))
+                        and (qwen_spec := self._resolve_qwen_text_spec(live_provider)) is not None
+                    ):
+                        if self.live is not None and getattr(self.live, "audio_paused", False):
+                            await self.live_stop(notify=False)
+                        await self.start_qwen_text(d["text"], qwen_spec, pointer=pointer, selection=selection)
+                    else:
+                        await self.start(d["text"], user=not replay, **({"selection": selection} if selection else {}))
             case "client.state":
                 held = d.get("held", [])
                 if not isinstance(held, list) or not all(isinstance(k, str) for k in held):
@@ -1333,6 +1449,22 @@ class Session:
                     if not self.display_inbox.contains_pointer(d.get("pointer")):
                         self.state.pop("pointer", None)
                 self.state_t = time.monotonic()
+                kept_pointer = self.state.get("pointer")
+                if (
+                    isinstance(kept_pointer, dict)
+                    and type(kept_pointer.get("x")) in (int, float)
+                    and type(kept_pointer.get("y")) in (int, float)
+                ):
+                    self.pointer_trail.record_pointer(
+                        float(kept_pointer["x"]),
+                        float(kept_pointer["y"]),
+                        ts=self.state_t,
+                        source=str(kept_pointer.get("source", "human")),
+                        injected=bool(kept_pointer.get("injected", False)),
+                        from_client_state=True,
+                    )
+                else:
+                    self.pointer_trail.clear_current(ts=self.state_t)
                 if "drive_consent" in d:
                     self.consent = self.drive_consent(d["drive_consent"])
                     if not self.consent and self.mode == "drive":
@@ -1346,6 +1478,10 @@ class Session:
                     # session sent: skip it, keep the others (public #1226).
                     current = getattr(self, "cmd_id", None)
                     if current is not None and isinstance(r, dict) and r.get("cmd_id") == current:
+                        if self.private_click_negotiated and "input.bound_type" in self.capabilities:
+                            # A background click can settle after OS dispatch. Keep the
+                            # envelope clock separate from the actual posting time.
+                            r = r | {"_result_ts": event.get("ts")}
                         self.resolve(current, r)
             case "confirm.reply":
                 if d["confirm_id"] != getattr(self, "cmd_id", None):
@@ -1390,7 +1526,12 @@ class Session:
                     ):
                         self.drop_audio()
             case "live.stop":
-                await self.live_stop()
+                keep_task = d.get("keep_task", False)
+                if not isinstance(keep_task, bool):
+                    raise ValueError("invalid keep_task flag")
+                if set(d) - {"keep_task"}:
+                    raise ValueError("unknown live.stop field")
+                await self.live_stop(keep_task=keep_task, explicit=True)
             case "ax.result":
                 self.resolve(d["query_id"], d)
             case "ax.elements":
@@ -1398,13 +1539,27 @@ class Session:
                 # that app's elements and nothing else (PROTOCOL.md).
                 if not self.target_app or self.local:
                     raise ValueError("element tables need a client with a target app")
-                self.elements.receive(d, ordered=True)
+                # The client starts its chain in live mode. An in-flight
+                # command can still change focus before its acknowledgement.
+                if not (
+                    self.private_click_negotiated
+                    and self.mode == "background"
+                    and self.live is not None
+                    and self.sent_cmd_id not in self.pending
+                ):
+                    self.elements.receive(d, ordered=True)
+                else:
+                    before_table = self.elements.latest
+                    before_received = self.elements.received
+                    self.elements.receive(d, ordered=True)
+                    if self.elements.received > before_received:
+                        self._note_private_table(before_table, d["frame_seq"], d.get("unchanged") is True)
             case "task.activate" | "task.dismiss" | "task.finish":
                 task = self._lookup_task(d["task_id"])
                 if task is None:
                     raise ValueError("unknown task")
                 key = task.id
-                if self.current == key or (event["type"] == "task.activate" and self.job and not self.job.done()):
+                if self.current == key or (event["type"] == "task.activate" and self.turn_busy()):
                     await self.stop()
                 if event["type"] == "task.activate":
                     # Re-activation keeps the task's origin: a model-added task stays "model".
@@ -1419,6 +1574,22 @@ class Session:
                     await self.publish_tasks()
             case _:
                 raise ValueError("unknown event")
+
+    def _note_private_table(self, before_table, seq: int, unchanged: bool) -> None:
+        current = self.elements.latest
+        if current is None or current.truncated:
+            self.private_table_span = None
+            return
+        span = self.private_table_span
+        if span is not None and seq <= span[2]:
+            self.private_table_span = (None, span[2], span[2])
+        elif unchanged and current is before_table:
+            if span is not None and span[0] is current and seq == span[2] + 1:
+                self.private_table_span = (current, span[1], seq)
+            else:
+                self.private_table_span = (current, seq, seq)
+        else:
+            self.private_table_span = (current, seq, seq)
 
     def draw_event(self, d):
         """`draw.event` from the client: the user cleared or dismissed drawings,
@@ -1549,6 +1720,13 @@ class Session:
         sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider))
         sink.sync_held()
         guide = self.mode == "guide"
+        gate = WireGate(
+            self,
+            decision,
+            direct=self.direct_live_client and (current_action.get() is not None or live_step is not None),
+            live_step=live_step,
+        )
+        sink.gate = gate
         b = SessionBrain(
             provider=model or get_provider(provider or cfg.provider, cfg),
             decider=decision,
@@ -1556,11 +1734,7 @@ class Session:
             executor=sink,
             clock=self.clock,
             tasks=self.tasks,
-            gate=WireGate(
-                self,
-                decision,
-                direct=self.direct_live_client and (current_action.get() is not None or live_step is not None),
-            ),
+            gate=gate,
             printer=lambda _: None,
             pointer=None if guide else self.pointer(),  # the pointer lane clicks: never in Guide
             elements=self.elements if self.target_app and not self.local else None,
@@ -1654,24 +1828,135 @@ class Session:
             b.provider.use_session_hint(self._openrouter_reasoning)
         return b
 
+    def _purge_managed_fastbrain_db(self) -> None:
+        """Purge the managed fast-brain SQLite store for an authenticated local owner.
+
+        Performs fast row deletion immediately so all 4 tables read 0 rows at once,
+        then offloads slow VACUUM + WAL truncation to a worker thread whenever an
+        event loop is running so audio/frame/Esc latency stays unaffected.
+        """
+        if not self.owner:
+            return
+        data_dir = getattr(self.cfg, "data_dir", "") or ""
+        if not data_dir:
+            return
+        from pathlib import Path
+
+        db_path = Path(data_dir).expanduser() / "fastbrain-memory.sqlite"
+        if not db_path.exists() or db_path.is_symlink():
+            self._pending_fastbrain_purge = False
+            return
+        from ..skydive.context import ColdMemoryStore
+
+        def _vacuum_disk() -> None:
+            st = ColdMemoryStore(db_path, encrypt=False)
+            try:
+                st._checkpoint_and_vacuum(force=True, raise_on_error=True)
+            finally:
+                st.close()
+
+        try:
+            store = ColdMemoryStore(db_path, encrypt=False)
+            try:
+                store.purge_scope("", vacuum=False)
+            finally:
+                store.close()
+        except Exception as exc:
+            self._pending_fastbrain_purge = True
+            log(f"memory.clear managed fastbrain store failed: {type(exc).__name__}: {exc}")
+            return
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            try:
+                _vacuum_disk()
+                self._pending_fastbrain_purge = False
+            except Exception as exc:
+                self._pending_fastbrain_purge = True
+                log(f"memory.clear managed fastbrain vacuum failed: {type(exc).__name__}: {exc}")
+            return
+
+        async def _bg_vacuum() -> None:
+            try:
+                await asyncio.to_thread(_vacuum_disk)
+                self._pending_fastbrain_purge = False
+            except Exception as exc:
+                self._pending_fastbrain_purge = True
+                log(f"memory.clear managed fastbrain vacuum failed: {type(exc).__name__}: {exc}")
+
+        task = loop.create_task(_bg_vacuum(), name="fastbrain-db-vacuum")
+        self._live_writes.add(task)
+        task.add_done_callback(self._live_writes.discard)
+
     def set_memory(self, text):
         if not isinstance(text, str) or len(text) > MAX_MEMORY_CHARS:
             raise ValueError("invalid memory")
         updated = text.strip()
-        if self.memory and self.memory != updated:
-            # A provider dialog can retain its original instructions. Never
-            # attach an obsolete memory snapshot to a future wake.
-            self.voice_session_id = "s_" + uuid.uuid4().hex
-            if not updated:
-                # A cold provider can otherwise recover erased information from
-                # a prior reply or from a task that completes after revocation.
-                self.voice_context.reset_history()
-                self._conversation_tasks.clear()
-                if isinstance(self.live, SeedRealtimeAgent) and getattr(self.live, "hosted", None):
-                    self.live.revoke_memory()
-        self.memory = updated
-        if not self.memory:
+        changed = self.memory != updated
+        if not updated:
+            had_memory = bool(self.memory)
+            if had_memory or self.live is not None or self._qwen_text_agent is not None:
+                self.voice_session_id = "s_" + uuid.uuid4().hex
+            self.voice_context.reset_history()
+            self._conversation_tasks.clear()
             self._history.clear()
+            if had_memory:
+                self.guide_history.clear()
+                self._guide_history_times.clear()
+            revoked_disk = False
+            if isinstance(self.live, SeedRealtimeAgent) and getattr(self.live, "hosted", None):
+                self.live.revoke_memory()
+            elif self.live is not None and hasattr(self.live, "revoke_memory"):
+                if getattr(self.live, "_managed_disk_db", False):
+                    revoked_disk = True
+                self.live.revoke_memory()
+            if self._qwen_text_agent is not None and hasattr(self._qwen_text_agent, "revoke_memory"):
+                if getattr(self._qwen_text_agent, "_managed_disk_db", False):
+                    revoked_disk = True
+                self._qwen_text_agent.revoke_memory()
+            for retiring in list(self._retiring_live_agents):
+                if hasattr(retiring, "revoke_memory"):
+                    if getattr(retiring, "_managed_disk_db", False):
+                        revoked_disk = True
+                    retiring.revoke_memory()
+            if not revoked_disk:
+                self._purge_managed_fastbrain_db()
+        elif self.memory and changed:
+            self.voice_session_id = "s_" + uuid.uuid4().hex
+        self.memory = updated
+        if updated and changed:
+            if self.live is not None and hasattr(self.live, "refresh_user_context"):
+                self.live.refresh_user_context()
+            if self._qwen_text_agent is not None and hasattr(self._qwen_text_agent, "refresh_user_context"):
+                self._qwen_text_agent.refresh_user_context()
+
+    async def record_fastbrain_task(self, title: str, *, outcome: str = "done") -> None:
+        """Write back a completed user-initiated fast-brain task to client Memory without mutating TaskStore."""
+        if self.mode == "dry-run":
+            return
+        from ..skydive.context import contains_sensitive_secret, redact_memory_text
+
+        if not isinstance(title, str) or not title.strip() or contains_sensitive_secret(title):
+            return
+        safe_title = redact_memory_text(title.strip(), limit=200).strip()
+        if not safe_title or "[redacted" in safe_title:
+            return
+        if self.desktop_memory is not None:
+            try:
+                self.desktop_memory.record(safe_title)
+            except (OSError, ValueError):
+                pass
+            else:
+                self.memory = self.desktop_memory.context()
+        self._fastbrain_task_seq += 1
+        task_id = f"fb_{self._fastbrain_task_seq}"
+        await self.emit("task.updated", task_id=task_id, state="active", title=safe_title, origin="user")
+        final_state = "done" if outcome in ("done", "asked") else "stopped"
+        payload = {"task_id": task_id, "state": final_state, "title": safe_title, "origin": "user"}
+        if outcome == "asked":
+            payload["needs_input"] = True
+        await self.emit("task.updated", **payload)
 
     @property
     def memory_on(self):
@@ -1737,9 +2022,110 @@ class Session:
         self._history.append((self.clock.now(), self.mode, t.title[:300], outcome[:400], t.id in self.user_tasks))
         del self._history[:-TASK_HISTORY]
 
-    def turn_busy(self):
-        """True while a planner task or a Live `act` owns the single turn."""
-        return self.stopping or self.acting or (self.job is not None and not self.job.done())
+    def turn_busy(self, *, excluding=None):
+        """True while a planner task or a Live turn owns the single turn."""
+        job_busy = self.job is not None and not self.job.done() and self.job is not excluding
+        live = self.live
+        live_busy = False
+        if live is not None:
+            live_turn = getattr(live, "_active_turn", None)
+            if live_turn is not None and not live_turn.done() and live_turn is not getattr(live, "_opening", None):
+                live_busy = live_turn is not excluding
+            elif getattr(live, "_has_queued_task", None) and live._has_queued_task():
+                live_busy = True
+        return self.stopping or self.acting or job_busy or live_busy
+
+    def _resolve_qwen_text_spec(self, requested: str | None) -> str | None:
+        """Resolve an eligible Qwen Live spec for mic-off typed instructions."""
+        spec = requested if requested is not None else self.cfg.live_provider
+        if not spec:
+            return None
+        is_qwen_live = spec == RAIXIS_SKYDIVE or split_spec(spec)[0] == "qwen-direct"
+        if not is_qwen_live:
+            return None
+        if raixis_auth.is_official_build() and spec != RAIXIS_SKYDIVE:
+            raise ValueError(raixis_auth.RAIXIS_ONLY_ERROR)
+        if requested is not None and not self.owner:
+            spec = egress.check("live provider", requested, self.cfg)
+        if spec == RAIXIS_SKYDIVE:
+            if not (
+                self.owner and raixis_auth.is_raixis_provider(self.cfg.provider) and is_ark_live_spec(self.cfg.provider)
+            ):
+                if requested is not None:
+                    raise ValueError("请在本机 StarDive 中登录锐识账号后再发送指令。")
+                return None
+        return spec
+
+    def _track_retiring_live(self, agent) -> None:
+        if not hasattr(agent, "revoke_memory"):
+            return
+        writer = getattr(agent, "_write_worker", None)
+        if writer is not None and not writer.done():
+            self._retiring_live_agents.add(agent)
+            writer.add_done_callback(lambda _t, a=agent: self._retiring_live_agents.discard(a))
+
+    async def _drain_retiring_writes(self, timeout: float = 0.5) -> None:
+        writers = [t for t in list(self._live_writes) if not t.done()]
+        if writers:
+            await asyncio.wait(writers, timeout=timeout)
+
+    async def _close_qwen_text_agent(self) -> None:
+        agent, self._qwen_text_agent = self._qwen_text_agent, None
+        self._qwen_text_scope = None
+        if agent is not None:
+            self._skydive_text_epoch = max(self._skydive_text_epoch, int(getattr(agent, "_interrupt_seq", 0)))
+            self._track_retiring_live(agent)
+            await agent.stop_stream(self._live_writes)
+
+    async def start_qwen_text(self, text: str, spec: str, *, pointer=None, selection=None):
+        """Run a typed instruction on QwenDirectLiveAgent without opening the microphone."""
+        from ..live.qwen_direct import QwenDirectLiveAgent
+        from ..skydive.adapters.qwen_realtime import hosted_error
+
+        cleaned = text.strip()
+        if not cleaned:
+            raise ValueError("empty task")
+        await self.wait_finishing_job()
+        self.idle()
+        self.validate_mode(self.mode)
+        scope = (spec, self.mode, self.capture_mode, self.target_app, self.voice_session_id, self.memory)
+        if self._qwen_text_agent is not None and self._qwen_text_scope != scope:
+            await self._close_qwen_text_agent()
+        if self._qwen_text_agent is None and self._live_writes:
+            await self._drain_retiring_writes()
+        if self._closed:
+            raise ValueError("session closed")
+        self.idle()
+        self.validate_mode(self.mode)
+        scope = (spec, self.mode, self.capture_mode, self.target_app, self.voice_session_id, self.memory)
+        if self._qwen_text_agent is not None and self._qwen_text_scope != scope:
+            raise ValueError("session changed while starting task")
+        if self._qwen_text_agent is None:
+            self._qwen_text_agent = QwenDirectLiveAgent(
+                self,
+                spec,
+                speak=False,
+                stream_audio_live=False,
+                initial_epoch=self._skydive_text_epoch,
+            )
+            self._qwen_text_scope = scope
+        agent = self._qwen_text_agent
+
+        async def _run():
+            try:
+                await agent.run_text_once(cleaned, pointer=pointer, selection=selection)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                msg = hosted_error(exc).strip() if spec == RAIXIS_SKYDIVE else redact(str(exc))
+                if not msg:
+                    msg = "发送指令失败，请稍后重试。"
+                await self.emit("error", code="task", message=msg)
+                if not self._closed and not self.stopping:
+                    await self.label("Listening")
+
+        self.job = asyncio.create_task(_run())
+        return self.job
 
     def idle(self):
         if self.turn_busy():
@@ -2183,6 +2569,7 @@ class Session:
             raise ValueError("invalid frames_held")
         if self.frames_held is None:
             self._frame_generation += 1
+            self.private_table_span = None
             if self.display_inbox:
                 self.display_inbox.clear()
         self.frames_held = (reason, self.frames_held[1] if self.frames_held else self.clock.now())
@@ -2359,6 +2746,95 @@ class Session:
         with suppress(Exception):
             await self.label("Listening")
 
+    def _live_strategy_provider(self):
+        """Return a RaixisProvider for text-only strategy confirmation when eligible, else None."""
+        from ..providers.raixis import RaixisProvider
+
+        try:
+            provider = get_provider(self.cfg.provider, self.cfg)
+        except Exception:
+            provider = None
+        if isinstance(provider, RaixisProvider):
+            return provider
+        active_live = self.live or self._qwen_text_agent
+        if active_live is not None and getattr(active_live, "spec", "") == RAIXIS_SKYDIVE:
+            try:
+                hosted = get_provider(RAIXIS_SEED, self.cfg)
+            except Exception:
+                return None
+            if isinstance(hosted, RaixisProvider):
+                return hosted
+        return None
+
+    def live_strategy_options(self, text: str) -> dict:
+        """Zero-network check for whether a live voice/text request matches a local strategy."""
+        cleaned = (text or "").strip()
+        if (
+            not cleaned
+            or len(cleaned) > 512
+            or self.local
+            or self.mode in ("dry-run", "guide")
+            or not (
+                resolve_platform(self.platform) == "macos"
+                or (
+                    resolve_platform(self.platform) == "windows"
+                    and self.mode == "background"
+                    and self.private_capture
+                    and "input.single_window" in self.capabilities
+                )
+            )
+        ):
+            return {}
+        options = strategy.candidates(cleaned)
+        if not options:
+            return {}
+        return options if self._live_strategy_provider() is not None else {}
+
+    async def try_live_strategy(self, text: str, *, text_input: bool = False) -> str | None:
+        """Hand off an explicit continuous-strategy request (e.g. 2048) from fast-brain to local strategy.
+
+        Preserves ADR 0001 boundaries: text-only Raixis gateway confirmation (no frame),
+        strict single-window background enforcement, SafetyGate, and immediate stop/takeover release.
+        Returns the strategy status ('done' | 'asked' | 'stopped' | 'unverified') when handled, else None.
+        """
+        cleaned = (text or "").strip()
+        options = self.live_strategy_options(cleaned)
+        if not options:
+            return None
+        provider = self._live_strategy_provider()
+        if provider is None:
+            return None
+        current = asyncio.current_task()
+        if self.job is not None and not self.job.done() and self.job is not current:
+            return None
+        brain = self.brain(planning=True, model=provider)
+        options = strategy.eligible(self, brain, cleaned)
+        if not options:
+            return None
+
+        prev_job = self.job
+        prev_planning = self.planning
+        self.job = current
+        self.planning = brain
+        brain.agent_trace_sink = log
+        try:
+            await self.label("Working")
+            async with asyncio.timeout(self.cfg.max_seconds) as deadline:
+                result = await strategy.execute(brain, cleaned, options, deadline)
+        finally:
+            self.planning = prev_planning
+            self.job = prev_job
+            if not self._closed and not self.stopping:
+                await self.label("Listening")
+
+        reply_text = (result.summary or result.error or "").strip()
+        if reply_text and not (self._closed or self.stopping or brain._stopping()):
+            if text_input:
+                await self.emit("say", text=reply_text)
+            else:
+                await self.emit("live.transcript", role="agent", text=reply_text, final=True)
+        return result.status
+
     async def plan(self, b, t, routine=None, *, options=None):
         from ..windows_timing import mark, planner_run, request_number
 
@@ -2388,6 +2864,8 @@ class Session:
                 if trace:
                     trace("planning")
                 self.planning = b
+                b.agent_trace_sink = log
+                b._trace_task_id = str(t.id)
                 try:
                     if options:
                         result = await strategy.execute(b, t.title, options, deadline)
@@ -2403,6 +2881,8 @@ class Session:
                                 raise ValueError("capture stopped")
                             hint = routines.handoff(b, routine)
                             b = self.planning = self.brain(planning=True)
+                            b.agent_trace_sink = log
+                            b._trace_task_id = str(t.id)
                             b.hints.append(hint)
                             b.private_hints.append(hint)
                             result = await b.run(routine.request)
@@ -2843,11 +3323,18 @@ class Session:
 
         # Finish the mode change, including the previous off acknowledgement,
         # before counting a new attempt. Release the lock before connecting.
+        resuming_paused = False
         async with self._mode_change:
-            if self.live is not None or self.guard_tripped():
+            if self.guard_tripped():
                 return
-            self.live_starts += 1
-            self._skydive_start = None
+            if self.live is not None:
+                if not getattr(self.live, "audio_paused", False):
+                    return
+                resuming_paused = True
+            else:
+                await self._close_qwen_text_agent()
+                self.live_starts += 1
+                self._skydive_start = None
         cfg = self.cfg
         if provider is not None and not isinstance(provider, str):
             raise ValueError("invalid live provider")
@@ -2859,7 +3346,7 @@ class Session:
             and isinstance(spec, str)
             and split_spec(spec)[0] == "qwen-direct"
         ):
-            reason = "录制需要使用 macOS 开源版 StarDive 启动的本机服务，并选择 Skydive 模式。"
+            reason = "录制需要使用 macOS 开源版 StarDive 启动的本机服务，并在语音设置中选择「多步任务」。"
             await self.emit("live.state", on=False, error=reason)
             raise LiveStartError(reason)
         if not spec or (
@@ -2882,7 +3369,7 @@ class Session:
         if spec == RAIXIS_SKYDIVE and not (
             self.owner and raixis_auth.is_raixis_provider(cfg.provider) and is_ark_live_spec(cfg.provider)
         ):
-            reason = "Skydive 需要由本机所有者使用锐识桌面模型启动。"
+            reason = "请在本机 StarDive 中登录锐识账号后开启实时语音。"
             await self.emit("live.state", on=False, provider=spec, error=reason)
             raise LiveStartError(reason)
         if voice_stays_local(cfg) and split_spec(spec)[0] != "fake":
@@ -2904,10 +3391,40 @@ class Session:
                 error=f"{why}: Live mode would stream your voice to its model",
             )
             if spec == RAIXIS_SKYDIVE:
-                raise LiveStartError("Skydive is off while voice stays on this Mac")
+                raise LiveStartError("Live voice is off while audio stays on this Mac")
             if spec in REALTIME_SPECS:
                 raise LiveStartError("Seed-Realtime is off while voice stays on this Mac")
             raise ValueError("live mode is off while voice stays on this Mac")
+        if resuming_paused:
+            async with self._mode_change:
+                if self.guard_tripped():
+                    return
+                if self.live is not None:
+                    if not getattr(self.live, "audio_paused", False):
+                        return
+                    resume_fn = getattr(self.live, "resume_audio", None)
+                    if callable(resume_fn) and resume_fn(spec, record_replay=record_replay):
+                        self.drop_audio()
+                        self.audio_overflow = False
+                        await self.emit(
+                            "live.state",
+                            on=True,
+                            audio_on=True,
+                            task_active=bool(self.live.is_running_task()),
+                            provider=self.live.backend.name,
+                            fps=getattr(self.live.backend, "max_fps", None),
+                            audio_rate=24000,
+                            **(
+                                {"replay_id": self.live.replay.episode_id}
+                                if record_replay and getattr(self.live, "replay", None)
+                                else {}
+                            ),
+                        )
+                        return
+                    await self.live_stop(notify=False)
+                await self._close_qwen_text_agent()
+                self.live_starts += 1
+                self._skydive_start = None
         # The chosen model first, then the same company's fallbacks (a model
         # out of quota or not served yet). A client other than the app gets a
         # fallback only when the brain's config allows it too.
@@ -2952,17 +3469,57 @@ class Session:
                     from ..live.qwen_direct import QwenDirectLiveAgent
 
                     filtered = await self._windows_live_input(microphone, candidate == RAIXIS_SKYDIVE)
+                    if self._live_writes:
+                        await self._drain_retiring_writes()
                     if self._skydive_start != opening:
                         return
                     if self._closed or self.guard_tripped():
                         await self.live_stop()
                         return
+                    audio_options = {}
+                    speaker_lock = None
+                    if self.owner and resolve_platform(self.platform) == "macos":
+                        from ..live.speaker_lock import SpeakerExecutionLock
+
+                        try:
+                            loaded = await asyncio.to_thread(_mac_speaker_encoder, self.mac_speaker_store)
+                        except Exception:
+                            raise LiveStartError("请前往「设置 → 语音」修复或关闭个人声纹。") from None
+                        if self._skydive_start != opening:
+                            return
+                        if loaded:
+                            profile, encoder = loaded
+                            speaker_lock = SpeakerExecutionLock(self.voice_session_id, profile, encoder=encoder)
+                        from pathlib import Path
+
+                        from ..audio.mic_calibration import AudioEvalLog, MicProfileStore
+                        from ..skydive.audio_gate import AudioGate
+
+                        root = Path(self.cfg.data_dir).expanduser()
+                        settings, mic = MicProfileStore(root).resolve_gate_profile()
+                        gate = AudioGate(profile=settings)
+                        meta = dict(
+                            mic_uid=mic.mic_uid,
+                            device_name=mic.device_name,
+                            calibrated=mic.calibrated,
+                            sensitivity_mode=mic.sensitivity_mode,
+                            vad_backend=gate.detector.backend,
+                            profile_snr_db=mic.snr_db,
+                            effective_min_rms=settings.min_rms,
+                            effective_vad_threshold=settings.vad_threshold,
+                            speaker_lock_enabled=bool(loaded),
+                        )
+                        audio_options = dict(
+                            audio_gate=gate, audio_eval=AudioEvalLog(root / "audio-eval.jsonl", meta=meta)
+                        )
                     agent = QwenDirectLiveAgent(
                         self,
                         candidate,
-                        speak=speak,
+                        speak=False,
                         stream_audio_live=self.direct_live_client,
+                        speaker_lock=speaker_lock,
                         record_replay=record_replay,
+                        **audio_options,
                     )
                     ready = False
                     try:
@@ -2976,8 +3533,7 @@ class Session:
                             return
                         ready = True
                     finally:
-                        # start() closes failed handshakes itself. We own any
-                        # remaining resources until publication, even on cancellation.
+                        # Own resources until publication, even on cancellation.
                         if not ready and not agent._closed:
                             await agent.close()
                     break
@@ -3080,7 +3636,12 @@ class Session:
                     self._skydive_start = None
                 # Say why (no key, a dead proxy) instead of a bare "cannot start".
                 # redact() scrubs URL credentials and the proxy passwords in use.
-                reason = " ".join(redact(f"{type(exc).__name__}: {exc}").split())[:300]
+                detail = (
+                    str(exc)
+                    if candidate == RAIXIS_SKYDIVE and isinstance(exc, ProviderError)
+                    else f"{type(exc).__name__}: {exc}"
+                )
+                reason = " ".join(redact(detail).split())[:300]
                 if self.owner and isinstance(exc, MissingLiveKey):
                     reason = f"Add {exc.account} in Settings > Models > API keys, then try Live again."
                 first_reason = first_reason or reason
@@ -3088,7 +3649,7 @@ class Session:
                 if backend is not None:
                     with suppress(Exception):  # keep the original startup error
                         await backend.close()
-                if not isinstance(exc, MissingLiveKey) and n + 1 < len(candidates):
+                if not isinstance(exc, (MissingLiveKey, LiveStartError)) and n + 1 < len(candidates):
                     continue
                 name = redact(spec)
                 await self.emit("live.state", on=False, provider=name, error=first_reason)
@@ -3097,6 +3658,7 @@ class Session:
             log(f"Live: {redact(spec)} did not connect; using {backend.name} (same company)")
         if skydive:
             self._skydive_start = None
+        self._skydive_text_epoch = 0
         self.live = agent
         try:
             self.drop_audio()
@@ -3117,16 +3679,104 @@ class Session:
                 await self.live_stop()
             raise
 
-    async def live_stop(self, notify=True, *, disconnected=False):
+    def detach_voice_job(self, job: asyncio.Task, task_id: int | None, provider: str) -> None:
+        """Track a voice-started job detached via `live.stop(keep_task=True)` so completion and hard stops see it."""
+        if job is None or job.done():
+            return
+        detached = _DetachedVoiceTask(job=job, task_id=task_id, provider=provider)
+        self._detached_voice_job = detached
+
+        def _on_done(_done_job: asyncio.Task) -> None:
+            if self._detached_voice_job is not detached:
+                return
+            self._detached_voice_job = None
+            if self._closed or self.live is not None or self.desktop is not None:
+                return
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+            loop.create_task(
+                self.emit(
+                    "live.state",
+                    on=False,
+                    audio_on=False,
+                    task_active=False,
+                    provider=detached.provider,
+                )
+            )
+
+        job.add_done_callback(_on_done)
+
+    async def retire_paused_live(self, agent) -> None:
+        async with self._mode_change:
+            if self.live is agent and getattr(agent, "audio_paused", False) and not agent.is_running_task():
+                provider = agent.backend.name
+                has_pending_options = bool(getattr(agent, "_pending_ask_options", None))
+                await self.live_stop(notify=False)
+                if self.desktop is None and not self._closed and self.live is None:
+                    await self.emit(
+                        "live.state",
+                        on=False,
+                        audio_on=False,
+                        task_active=False,
+                        provider=provider,
+                    )
+                if self.desktop is not None and not has_pending_options and not self.turn_busy():
+                    notify_idle = getattr(self.desktop, "notify_muted_idle", None)
+                    if callable(notify_idle):
+                        notify_idle(self)
+
+    async def live_stop(self, notify=True, *, disconnected=False, keep_task=False, explicit=False):
+        from ..live.qwen_direct import QwenDirectLiveAgent
+
+        if (
+            keep_task
+            and notify
+            and not disconnected
+            and not self._closed
+            and not self.guard_tripped()
+            and self.live is not None
+        ):
+            pause_fn = getattr(self.live, "pause_audio", None)
+            if callable(pause_fn) and pause_fn():
+                self.live._paused_notified = True
+                await self.emit(
+                    "live.state",
+                    on=False,
+                    audio_on=False,
+                    task_active=True,
+                    provider=self.live.backend.name,
+                )
+                return
         opening, self._skydive_start = self._skydive_start, None
         agent, self.live = self.live, None
+        if isinstance(agent, QwenDirectLiveAgent):
+            # Turning off the mic does not reset the client's epoch floor. A
+            # subsequent typed turn must also supersede late live packets.
+            self._skydive_text_epoch = max(self._skydive_text_epoch, agent._interrupt_seq + 1)
         self.click_history = None
+        self.private_table_span = None
         if agent is None:
+            if not keep_task and self._detached_voice_job is not None:
+                detached, self._detached_voice_job = self._detached_voice_job, None
+                if detached.job is self.job and not detached.job.done():
+                    await self.stop(notify=False)
+                if notify and not self._closed:
+                    await self.emit(
+                        "live.state",
+                        on=False,
+                        audio_on=False,
+                        task_active=False,
+                        provider=detached.provider,
+                    )
+                return
             # Retire the unpublished attempt before yielding. No commands can
             # originate from it, and the client waits for a provider-matched off.
             if notify and opening is not None and not self._closed:
                 await self.emit("live.state", on=False, provider=opening[1])
             return
+        already_notified = getattr(agent, "_paused_notified", False) is True
         if (replay := getattr(agent, "replay", None)) is not None:
             reason = "stop_listening"
             if disconnected:
@@ -3145,8 +3795,16 @@ class Session:
         try:
             # A stopped stream can still be saving the previous conversation.
             stop_stream = getattr(agent, "stop_stream", None)
-            if notify and not self._closed and stop_stream is not None:
-                await stop_stream(self._live_writes)
+            if not self._closed and stop_stream is not None:
+                self._track_retiring_live(agent)
+                from ..live.qwen_direct import QwenDirectLiveAgent
+
+                if isinstance(agent, QwenDirectLiveAgent):
+                    await stop_stream(self._live_writes, emit_draft=explicit and not disconnected)
+                else:
+                    await stop_stream(self._live_writes)
+            elif keep_task and stop_stream is None:
+                await agent.close(keep_task=True)
             else:
                 await agent.close()
         finally:
@@ -3155,9 +3813,27 @@ class Session:
             # A replacement may have started while the old backend was closing,
             # and may even have stopped or been refused already (public #1374):
             # then `self.live` is None again, but this old end is not news.
-            if notify and self.live is None and self.live_starts == starts:
+            emit_off = notify and (disconnected or explicit or not already_notified)
+            if emit_off and self.live is None and self.live_starts == starts:
                 reason = getattr(agent.backend, "terminal_error", None) or "live session closed"
-                detail = {"error": reason} if disconnected else {}
+                detached_active = (
+                    keep_task
+                    and not disconnected
+                    and self._detached_voice_job is not None
+                    and not self._detached_voice_job.job.done()
+                )
+                detail: dict[str, object] = {}
+                if disconnected:
+                    detail["error"] = reason
+                    if already_notified:
+                        detail["audio_on"] = False
+                        detail["task_active"] = False
+                elif detached_active:
+                    detail["audio_on"] = False
+                    detail["task_active"] = True
+                elif already_notified:
+                    detail["audio_on"] = False
+                    detail["task_active"] = False
                 await self.emit("live.state", on=False, provider=agent.backend.name, **detail)
                 if (
                     delegated is not None
@@ -3224,7 +3900,7 @@ class Session:
         if self.acting and self.acting_owner is owner:
             yield True
             return
-        if self.turn_busy():
+        if self.turn_busy(excluding=owner):
             yield False
             return
         self.acting, self.acting_owner = True, owner
@@ -3241,6 +3917,7 @@ class Session:
         click is in flight: both share `cmd_id`, the first acknowledgement is
         dropped, and the model retries an action that already ran.
         """
+        nested = self.acting and self.acting_owner is asyncio.current_task()
         with self.live_turn() as held:
             if not held:
                 return ["busy: another action is running (task stop to cancel it)"]
@@ -3253,7 +3930,8 @@ class Session:
                     "drive_consent_required" if self.mode == "drive" and not self.consent else "mode_unavailable"
                 )
                 return ["denied: " + step.error]
-            if self.live is not None and scripted(self.live.backend.name) and not self.scripted_ok(self.mode):
+            active_live = self.live or self._qwen_text_agent
+            if active_live is not None and scripted(active_live.backend.name) and not self.scripted_ok(self.mode):
                 return ["denied: " + DryRunOnly.MESSAGE]
             if self.frames_held is not None:
                 # The last frame may be stale: nothing acts on it.
@@ -3263,11 +3941,21 @@ class Session:
                 action = current_action.get()
                 if action and not action.valid():
                     return ["denied: stale_view"]
+                from .windows_click import is_plain_left_click_line
+
                 windows_step = step is not None and self.platform == "windows"
                 if step and (
                     len(lines) != 1
                     or self.local
-                    or not step.valid(self, windows_click=windows_step and lines[0].startswith("click "))
+                    or not step.valid(
+                        self,
+                        windows_click=windows_step and lines[0].startswith("click "),
+                        private_click=windows_step and is_plain_left_click_line(lines[0]),
+                        typing=windows_step and lines[0].startswith("type "),
+                        windows_open=windows_step and lines[0].startswith("open "),
+                        windows_drive_input=windows_step
+                        and lines[0].startswith(("type ", "press ", "hotkey ", "scroll ")),
+                    )
                 ):
                     return ["denied: stale_view"]
                 brain = self.brain(direct=True, live_step=step) if step else self.brain(direct=True)
@@ -3282,9 +3970,10 @@ class Session:
                     return await brain.raw(lines, frame=step.source)
                 return await brain.raw(lines)
             finally:
-                # A frame-driven turn owns the label until its last step.
-                # Listening releases the client's one-shot clicked field.
-                if step is None:
+                # A frame-driven turn or an outer live_turn batch owns the label
+                # until its last step. Listening releases the client's one-shot
+                # clicked field and held keys.
+                if step is None and not nested and not self.stopping and not self._closed:
                     await self.label("Listening")
 
     async def insert_answer(self, text):
@@ -3333,6 +4022,7 @@ class Session:
             self.control_question = None
             self.stopping = True
             self._invalidate_observations()
+            self.private_table_span = None
             if self.display_inbox:
                 self.display_inbox.clear()
             try:
@@ -3344,6 +4034,8 @@ class Session:
                     # Live act/draw/delegate tools, not the one calling stop (the
                     # Live `task stop` tool runs this and must finish it).
                     tools = self.live.cancel_tools()
+                elif self._qwen_text_agent is not None:
+                    tools = self._qwen_text_agent.cancel_tools()
                 self.fresh_after = self.clock.now()
                 for job in (self.transcription, self.job):
                     if job and not job.done() and job != asyncio.current_task():
@@ -3367,11 +4059,27 @@ class Session:
                     self.tasks.done(self.current)
                     self.current = None
                     self.tasks.requeue_active()  # as at the end of plan()
+                detached_provider = None
+                if self._detached_voice_job is not None:
+                    detached_provider = self._detached_voice_job.provider
+                    self._detached_voice_job = None
+                if self.live is not None and getattr(self.live, "audio_paused", False):
+                    detached_provider = self.live.backend.name
+                    await self.live_stop(notify=False)
             finally:
                 # Never leave the session busy for good, even when the caller is
                 # cancelled while waiting.
                 self.stopping = False
             if notify:
+                if self.desktop is None and detached_provider is not None and not self._closed and self.live is None:
+                    with suppress(Exception):
+                        await self.emit(
+                            "live.state",
+                            on=False,
+                            audio_on=False,
+                            task_active=False,
+                            provider=detached_provider,
+                        )
                 # A failed task update must not prevent clients from releasing held input.
                 try:
                     await self.publish_tasks()
@@ -3439,6 +4147,7 @@ class Session:
             for writer in self._live_writes:
                 cleanup.push_async_callback(asyncio.shield, writer)
             cleanup.callback(self._stop_local_capture)
+            cleanup.push_async_callback(self._close_qwen_text_agent)
             cleanup.push_async_callback(self.live_stop, notify=False)
             if self.warming and not self.warming.done():
                 self.warming.cancel()  # a half-started app-server is closed by shared_client
@@ -3556,6 +4265,8 @@ class Session:
                         # withdrawn while the cancelled transcription drains.
                         self.idle()
                         self.validate_mode(mode)
+                    if mode != self.mode:
+                        self.private_table_span = None
                     self.mode = mode
                     return dict(mode=self.mode)
             case "stop":

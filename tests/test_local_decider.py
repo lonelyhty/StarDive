@@ -72,6 +72,37 @@ def test_addressed_to_agent_follows_imperative_words():
     assert decide(q, text="nice weather today")[0].probability == 0.3
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Open the browser",
+        "Can you open the browser",
+        "Could you please close this tab",
+        "Hey StarDive, scroll down",
+        "help me with this page",
+        "Can you summarize this report?",
+        "Please explain this chart.",
+    ],
+)
+def test_addressed_to_agent_accepts_a_request_that_opens_with_the_verb(text):
+    q = Question("addressed_to_agent", "predicate", "Is this for the agent?")
+    assert decide(q, text=text)[0].probability == 0.85
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "We were discussing Search yesterday.",
+        "They will open a new store next month.",
+        "I hope they close the shop early.",
+        "She likes to write poems.",
+    ],
+)
+def test_addressed_to_agent_ignores_background_talk_that_mentions_a_verb(text):
+    q = Question("addressed_to_agent", "predicate", "Is this for the agent?")
+    assert decide(q, text=text)[0].probability == 0.3
+
+
 def test_other_predicates_have_fixed_answers():
     replan = Question("needs_replan", "predicate", "Did the screen change?")
     other = Question("step_done", "predicate", "Is it done?")
@@ -86,11 +117,103 @@ def test_choice_prefers_the_option_sharing_most_words():
     assert sum(a.probabilities.values()) == pytest.approx(1.0)
 
 
+def test_choice_with_no_overlap_prefers_the_abstention_option():
+    q = Question("target", "choice", "Which?", options=["1. AXButton 'Save'", "none of these"])
+    (a,) = decide(q, text="Publish")
+    assert a.choice == "none of these"
+    assert a.probabilities["none of these"] > a.probabilities["1. AXButton 'Save'"]
+
+
 def test_choice_with_no_overlap_picks_the_first_option():
     q = Question("target", "choice", "Which?", options=["alpha", "beta"])
     (a,) = decide(q, text="nothing in common")
     assert a.choice == "alpha"
     assert a.probabilities["alpha"] == pytest.approx(0.5)
+
+
+def test_choice_matches_cjk_labels_inside_a_longer_phrase():
+    q = Question("target", "choice", "Which?", options=["保存", "取消"])
+    (a,) = decide(q, text="请保存这个文件")
+    assert a.choice == "保存"
+    assert a.probabilities["保存"] > a.probabilities["取消"]
+
+
+@pytest.mark.parametrize(
+    "options,expected",
+    [
+        (["项目记录2", "项目2"], "项目2"),
+        (["项目2", "项目记录2"], "项目2"),
+        (["Button '项目记录2'", "Group '项目2'"], "Group '项目2'"),
+        (["Group '项目2'", "Button '项目记录2'"], "Group '项目2'"),
+    ],
+)
+def test_choice_prefers_a_whole_cjk_label_over_a_shared_bigram(options, expected):
+    q = Question("target", "choice", "Which?", options=options)
+    (a,) = decide(q, text="User said: Show this 项目2")
+    other = next(o for o in options if o != expected)
+    assert a.choice == expected
+    assert a.probabilities[expected] > a.probabilities[other]
+
+
+@pytest.mark.parametrize(
+    "text,options,expected",
+    [
+        ("点击项目2", ["项目记录2", "项目2"], "项目2"),
+        ("打开项目2", ["项目记录2", "项目2"], "项目2"),
+        ("请选择项目2", ["项目记录2", "项目2"], "项目2"),
+        ("项目2按钮", ["项目记录2", "项目2"], "项目2"),
+        ("点击保存", ["保存并发送", "保存"], "保存"),
+        ("打开保存", ["保存草稿", "保存"], "保存"),
+        ("点击Save", ["Save As", "Save"], "Save"),
+        ("帮我点一下Download", ["Download All", "Download"], "Download"),
+    ],
+)
+def test_cjk_request_keeps_the_whole_label_against_a_shared_bigram(text, options, expected):
+    # A visible name next to Han characters has no spaces around it; it is
+    # still the whole label and must beat an option that only shares bigrams.
+    q = Question("target", "choice", "Which?", options=options)
+    (a,) = decide(q, text=text)
+    other = next(o for o in options if o != expected)
+    assert a.choice == expected
+    assert a.probabilities[expected] > a.probabilities[other]
+
+
+def test_a_label_inside_a_longer_number_is_not_a_whole_label():
+    q = Question("target", "choice", "Which?", options=["项目2", "项目20"])
+    (a,) = decide(q, text="打开项目20")
+    assert a.choice == "项目20"
+    assert a.probabilities["项目20"] > a.probabilities["项目2"]
+
+
+def test_choice_asks_when_two_options_fit_equally():
+    q = Question("target", "choice", "Which?", options=["Left Search", "Right Search", "Ask for clarification"])
+    (a,) = decide(q, text="Two panels both show Search. Select Search.")
+    assert a.choice == "Ask for clarification"
+    assert a.probabilities["Ask for clarification"] > a.probabilities["Left Search"]
+    assert sum(a.probabilities.values()) == pytest.approx(1.0)
+    (b,) = decide(q, text="Two panels both show Search. Select left Search.")
+    assert b.choice == "Left Search"
+
+
+def test_choice_does_not_treat_a_real_ask_control_as_clarification():
+    q = Question(
+        "target",
+        "choice",
+        "Which?",
+        options=["Left Search", "Right Search", "Ask Copilot", "Ask for clarification"],
+    )
+    (a,) = decide(q, text="Select Search")
+    assert a.choice == "Ask for clarification"
+    assert a.probabilities["Ask for clarification"] > a.probabilities["Left Search"]
+    assert a.probabilities["Ask for clarification"] > a.probabilities["Ask Copilot"]
+
+
+def test_choice_uses_ax_element_names_for_role_prefixed_options():
+    options = ["Button 'Left Search'", "Button 'Right Search'", "Button 'Ask Copilot'", "Group 'Ask for clarification'"]
+    q = Question("target", "choice", "Which?", options=options)
+    (a,) = decide(q, text="User said: Select Search")
+    assert a.choice == "Group 'Ask for clarification'"
+    assert a.probabilities["Group 'Ask for clarification'"] > a.probabilities["Button 'Left Search'"]
 
 
 def test_choice_without_options_has_no_answer():

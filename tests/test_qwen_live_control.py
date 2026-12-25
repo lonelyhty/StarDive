@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 
 import pytest
 
@@ -9,6 +10,14 @@ from freefall.config import Config
 from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.server.session import HEADER, Session
 from test_qwen_direct_session import _StubAdapter, _jpeg
+
+
+def speech_gate():
+    from freefall.audio.silero import SileroDetector
+    from freefall.skydive.audio_gate import AudioGate
+
+    # Synthetic sine waves exercise the real packet/onset gate with deterministic VAD.
+    return AudioGate(SileroDetector(probability=lambda samples: 1))
 
 
 class Client:
@@ -94,13 +103,15 @@ def test_live_input_requires_result_and_fresh_screen(outcome, tmp_path):
             assert not s.pending and not s.acting
             if outcome == "success":
                 assert client.commands == ["click 320 200", 'type "correct"']
-                assert client.answers == ["verified"]
+                assert client.answers == ["未能核实文字是否写入目标输入框。\n模型回复「verified」"]
             else:
                 assert client.commands == ([] if outcome in {"no_consent", "dry-run"} else ["click 320 200"])
                 assert "false" not in client.answers
         finally:
             await agent.close()
         rows = [json.loads(line) for line in agent.flywheel.trajectory_path.read_text().splitlines()]
+        if outcome == "success":
+            assert [r["payload"]["status"] for r in rows if r["kind"] == "turn_end"] == ["unknown"]
         if outcome == "takeover":
             assert agent.stats["takeovers"] == 1
             assert [r["payload"]["scope"] for r in rows if r["kind"] == "takeover"] == ["input"]
@@ -210,7 +221,7 @@ def test_stop_acknowledges_before_locked_history_and_disconnect_drains(tmp_path,
     asyncio.run(run())
 
 
-def test_interrupted_stop_still_finishes_the_writer_and_audio(tmp_path):
+def test_interrupted_stop_still_finishes_the_writer_and_audio(tmp_path, monkeypatch):
     import sqlite3
 
     from freefall.skydive.adapters.qwen_realtime import QwenRealtimeAdapter
@@ -218,33 +229,39 @@ def test_interrupted_stop_still_finishes_the_writer_and_audio(tmp_path):
     async def run():
         closing = asyncio.Event()
 
-        class Socket:
+        from unittest.mock import AsyncMock
+        from test_skydive_ws_window import _Peer, _Turn
+
+        class Socket(_Peer):
             async def close(self):
                 closing.set()
                 await asyncio.Future()
 
-        class Model(QwenRealtimeAdapter):
-            async def open(self, prompt):
-                self._ws = Socket()
-
-            async def stream_turn(self, **kwargs):
-                yield "click 500 500\n"
-
+        socket = Socket([_Turn("click 500 500", "点击")])
+        socket.transport = None
+        dial = AsyncMock(return_value=socket)
+        monkeypatch.setattr("freefall.skydive.adapters.qwen_realtime.ws_connect", dial)
         client = Client("takeover")
         s = client.session
-        agent = s.live = QwenDirectLiveAgent(s, adapter=Model("offline"), stream_audio_live=True, flywheel_dir=tmp_path)
+        agent = s.live = QwenDirectLiveAgent(
+            s, adapter=QwenRealtimeAdapter("offline"), stream_audio_live=True, flywheel_dir=tmp_path
+        )
         await agent.start()
+        dial.assert_not_called()
         client.frame(1)
         agent._queue.put_nowait(("utterance", (bytes(640), False)))
         async with asyncio.timeout(3):
             await client.sent.wait()
+            dial.assert_awaited_once()
             stop = asyncio.create_task(s.live_stop())
             await closing.wait()
             stop.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await stop
             await s.close()
-            assert agent._audio_tx_worker.done() and agent._write_worker.done()
+            assert agent._write_worker.done() and agent._worker.done()
+            assert agent.duplex.current is None and agent.duplex.transport._closed
+            assert agent.duplex.transport._turn is None and agent.adapter._ws is None
             with pytest.raises(sqlite3.ProgrammingError):
                 agent.context.store.db.execute("SELECT 1")
             assert len(client.commands) == 1 and not s.pending
@@ -285,27 +302,36 @@ def test_direct_handshake_failure_closes_socket_and_store(monkeypatch, stage):
     async def run():
         socket = Socket()
 
-        async def connect(*args, **kwargs):
-            return socket
+        from unittest.mock import AsyncMock
 
+        connect = AsyncMock(return_value=socket)
         monkeypatch.setattr(qwen_realtime, "ws_connect", connect)
         adapter = qwen_realtime.QwenRealtimeAdapter("offline")
-        agent = QwenDirectLiveAgent(Client("success").session, adapter=adapter)
-        startup = asyncio.create_task(agent.start())
-        if stage == "cancel":
-            await asyncio.wait_for(socket.waiting.wait(), 2)
-            startup.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await startup
-        else:
-            with pytest.raises(RuntimeError) as err:
-                await startup
-            assert "private detail" not in str(err.value)
+        client = Client("success")
+        agent = client.session.live = QwenDirectLiveAgent(client.session, adapter=adapter)
+        await agent.start()
+        try:
+            connect.assert_not_called()
+            client.frame(1)
+            request = asyncio.create_task(agent._run_utterance(bytes(640)))
+            if stage == "cancel":
+                await asyncio.wait_for(socket.waiting.wait(), 2)
+                request.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await request
+            else:
+                await request
+                assert agent.stats["last_error"] == "RuntimeError"
+                assert client.answers and "private detail" not in str(client.answers)
+            connect.assert_awaited_once()
+            assert socket.closed == 1 and adapter._ws is None
+        finally:
+            await agent.close()
         assert socket.sent == ([] if stage == "created" else ["session.update"])
         assert socket.closed == 1 and adapter._ws is None
         with pytest.raises(sqlite3.ProgrammingError):
             agent.context.store.db.execute("SELECT 1")
-        assert agent._worker is None
+        assert agent._worker.done() and agent._write_worker.done()
 
     asyncio.run(run())
 
@@ -423,21 +449,7 @@ def test_reverted_flash_does_not_establish_a_click_result(delayed_result, tmp_pa
     asyncio.run(run())
 
 
-@pytest.mark.parametrize(
-    ("before", "first_at", "result_at", "expected"),
-    [
-        ((56, 36, 36), 0.07, 0.61, 3),  # A prompt loading frame followed by a slower render.
-        ((56, 36, 36), 0.48, 0.78, 3),  # A late transition still gets another capture.
-        ((56, 36, 36), 0.37, 0.88, 3),  # One unchanged sample before the result and its metadata.
-        ((56, 36, 36), 0.365, 0.998, 3),  # Rendering and delivery both lagged the capture cadence.
-        ((56, 36, 36), 0.48, 1.20, 2),  # A slow first frame must not consume the full heartbeat.
-        ((56, 36, 36), 0.07, 0.91, 2),  # Do not extend ordinary transitions.
-        ((56, 36, 36), 1.33, 1.62, 2),  # Never extend the overall observation budget.
-        ((20, 20, 20), 0.48, 0.51, 2),  # Minor change, no scene transition.
-        ((235, 235, 235), 0.48, 0.51, 2),  # Strong response at the click.
-    ],
-)
-def test_click_observes_followup_render_before_planning(tmp_path, monkeypatch, before, first_at, result_at, expected):
+def test_fast_click_forwards_first_meaningful_frame_with_zero_settle_delay(tmp_path, monkeypatch):
     seen = []
 
     class Adapter(_StubAdapter):
@@ -455,42 +467,99 @@ def test_click_observes_followup_render_before_planning(tmp_path, monkeypatch, b
             flywheel_dir=tmp_path,
         )
         first_change = s.ring.wait_change_after
-        wait_for = s.ring.wait_for
+
+        async def fail_if_waits_for_second_frame(*args, **kwargs):
+            raise AssertionError("fast-brain click should not wait for a transition settle frame")
 
         async def render(ack, *args):
-            # Advance the session clock at each frame, without sleeping in real time.
-            monkeypatch.setattr(s.clock, "now", lambda: ack + first_at)
+            monkeypatch.setattr(s.clock, "now", lambda: ack + 0.05)
             client.frame(2)
             first = await first_change(ack, *args)
             assert first is not None and first.seq == 2
-
-            async def followup(predicate, timeout):
-                monkeypatch.setattr(s.ring, "wait_for", wait_for)
-                if first_at + timeout >= result_at:
-                    monkeypatch.setattr(s.clock, "now", lambda: ack + result_at)
-                    client.frame(3)
-                return await wait_for(predicate, 0)
-
-            monkeypatch.setattr(s.ring, "wait_for", followup)
+            monkeypatch.setattr(s.ring, "wait_for", fail_if_waits_for_second_frame)
             return first
 
         monkeypatch.setattr(s.ring, "wait_change_after", render)
         await agent.start()
-        s.media(HEADER.pack(1, 1.0, 1) + _jpeg(640, 400, before))
+        s.media(HEADER.pack(1, 1.0, 1) + _jpeg(640, 400, (56, 36, 36)))
         try:
             await agent._run_utterance(bytes(640))
             assert client.commands == ["click 320 200"]
-            assert seen == [1, expected]
+            assert seen == [1, 2]
         finally:
             await agent.close()
         evidence = agent.flywheel.trajectory_path.parent / "frames/evidence_000001.jpg"
-        assert evidence.read_bytes() == _jpeg(640, 400, (expected * 20, 20, 20))
+        assert evidence.read_bytes() == _jpeg(640, 400, (40, 20, 20))
 
     asyncio.run(run())
 
 
+def test_unrelated_corner_noise_does_not_confirm_empty_click_and_schedules_next_inspect(tmp_path):
+    from io import BytesIO
+    from PIL import Image, ImageDraw
+
+    def _frame_with_corner_tick(tick: bool) -> bytes:
+        im = Image.new("RGB", (640, 400), (240, 240, 240))
+        if tick:
+            # Tiny 10x10 clock tick in top-right corner (< 1.5% of screen tiles, far from click 500,500)
+            ImageDraw.Draw(im).rectangle((620, 2, 630, 12), fill=(20, 20, 20))
+        buf = BytesIO()
+        im.save(buf, format="JPEG", quality=80)
+        return buf.getvalue()
+
+    tiers = []
+
+    class Adapter(_StubAdapter):
+        async def stream_turn(self, **kwargs):
+            tiers.append((kwargs["frame"].tier, kwargs["user_text"]))
+            async for delta in super().stream_turn(**kwargs):
+                yield delta
+
+    async def run():
+        client = Client("frozen")
+        s = client.session
+        agent = s.live = QwenDirectLiveAgent(
+            s,
+            adapter=Adapter(["click 500 500\n", "done ok\n"]),
+            heartbeat_s=0.06,
+            flywheel_dir=tmp_path,
+        )
+        await agent.start()
+        s.media(HEADER.pack(1, 1.0, 1) + _frame_with_corner_tick(False))
+
+        async def push_noise():
+            await asyncio.sleep(0.01)
+            s.media(HEADER.pack(1, 2.0, 2) + _frame_with_corner_tick(True))
+
+        noise_task = asyncio.create_task(push_noise())
+        try:
+            await agent._run_utterance(bytes(640))
+            await noise_task
+            assert agent.stats["last_error"] == "effect_unknown"
+            assert "no_visual_change@500,500" in agent._unconfirmed
+            assert "click 320 200" in agent._unknown_lines
+            assert agent._inspect_next_turn is True
+            # Next turn automatically escalates to inspect (2048t) and carries the detailed prev_receipt.
+            await agent._run_utterance(bytes(640))
+            assert tiers[0][0] == "cruise"
+            assert tiers[1][0] == "inspect"
+            assert "no_visual_change@500,500" in tiers[1][1]
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+@pytest.fixture
+def without_local_asr(monkeypatch):
+    # Onset-only interruption must not depend on the host's installed speech models.
+    from freefall.audio import local_speech
+
+    monkeypatch.setattr(local_speech, "is_bundled", lambda _: False)
+
+
 @pytest.mark.parametrize("after_takeover", [False, True])
-def test_voice_burst_supersedes_a_queued_turn_before_the_worker_runs(after_takeover):
+def test_voice_burst_supersedes_a_queued_turn_before_the_worker_runs(without_local_asr, after_takeover):
     from freefall.live.base import resample_pcm16
     from test_qwen_direct_session import _pcm24k_tone
 
@@ -532,10 +601,21 @@ def test_voice_burst_supersedes_a_queued_turn_before_the_worker_runs(after_takeo
 
 
 @pytest.mark.parametrize("voice", [True, False])
-def test_barge_in_and_recording_agree_after_background_noise(voice):
+@pytest.mark.parametrize("bundled", [False, True])
+def test_barge_in_and_recording_agree_after_background_noise(monkeypatch, voice, bundled):
     import struct
 
+    from freefall.audio import local_speech
     from test_qwen_direct_session import _pcm24k_tone
+
+    checked = []
+
+    async def transcribe(self, pcm, rate):
+        checked.append((pcm, rate))
+        return "改点这里"
+
+    monkeypatch.setattr(local_speech, "is_bundled", lambda _: bundled)
+    monkeypatch.setattr(local_speech.LocalTranscription, "transcribe", transcribe)
 
     async def run():
         client = Client("success")
@@ -550,6 +630,11 @@ def test_barge_in_and_recording_agree_after_background_noise(voice):
             else:
                 agent.feed_audio(struct.pack("<h", 1500) * (480 * 20))
             agent.flush_audio()
+            if bundled and voice:
+                assert agent.stats["barge_ins"] == 0
+                assert not agent._speech_ready.is_set()
+                (check,) = agent._speech_checks
+                await check
             assert agent.stats["barge_ins"] == int(voice)
             pending = []
             while not agent._queue.empty():
@@ -558,6 +643,7 @@ def test_barge_in_and_recording_agree_after_background_noise(voice):
                     pending.append(payload[0])
             assert len(pending) == 1
             (pcm,) = pending
+            assert checked == ([(pcm, 16000)] if bundled and voice else [])
             peak = max(struct.unpack(f"<{len(pcm) // 2}h", pcm))
             assert 400 < peak <= 480 if voice else peak > 4000
         finally:
@@ -566,7 +652,7 @@ def test_barge_in_and_recording_agree_after_background_noise(voice):
     asyncio.run(run())
 
 
-def test_sustained_voice_interrupts_blocked_response_without_losing_new_audio():
+def test_sustained_voice_interrupts_blocked_response_without_losing_new_audio(without_local_asr):
     from freefall.live.base import resample_pcm16
     from test_qwen_direct_session import _pcm24k_tone
 
@@ -651,7 +737,7 @@ def test_guide_keeps_marks_without_claiming_blocked_input(tmp_path, tail, capsys
 
 
 @pytest.mark.parametrize("case", ["ready", "late", "takeover", "stop", "reject", "hold", "stalled_hold"])
-def test_voice_correction_prepares_only_the_connection(monkeypatch, case):
+def test_voice_correction_prepares_only_the_connection(without_local_asr, monkeypatch, case):
     import base64
 
     from freefall.live.base import resample_pcm16
@@ -713,42 +799,56 @@ def test_voice_correction_prepares_only_the_connection(monkeypatch, case):
         s = client.session
         adapter = qwen_realtime.QwenRealtimeAdapter("offline")
         agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, stream_audio_live=True, heartbeat_s=0.05)
+        agent.duplex.gate = speech_gate()
         await agent.start()
         try:
+            assert not sockets
             client.frame(1)
             agent._queue.put_nowait(("utterance", (bytes(640), False)))
             async with asyncio.timeout(2):
                 await reading.wait()
+                old = agent.turn
                 pcm = _pcm24k_tone(320)
                 agent.feed_audio(pcm)
-                await opening.wait()  # The user has not finished speaking yet.
-                assert agent.vad.is_speaking and sockets[0].closed
-                assert [m["type"] for m in sockets[1].sent] == ["session.update"]
-                if case == "stop":
-                    await agent.close()
-                    assert sockets[1].closed and agent._worker.done()
-                    return
-                if case == "takeover":
-                    await agent.takeover()
-                    assert sockets[1].closed and not agent.vad.is_speaking
-                    agent.feed_audio(pcm)
-                if case in {"hold", "stalled_hold"}:
+                await asyncio.gather(old, return_exceptions=True)
+                await agent.duplex.events.join()
+                assert agent.duplex.gate.state == "open" and sockets[0].closed
+                assert len(sockets) == 1 and agent.stats["barge_ins"] == 1
+                if case == "hold":
                     s.note_frames_held("private")
                 if case == "ready":
                     release.set()
-                    await agent._active_turn
-                    assert [m["type"] for m in sockets[1].sent] == ["session.update"]
                 agent.flush_audio()
-                if case != "stalled_hold":
-                    release.set()
+                await agent.duplex.events.join()
+                if case == "hold":
+                    assert agent.stats["last_error"] == "frame_held" and len(client.answers) == 1
+                    assert len(sockets) == 1 and not client.commands
+                    return
+                await opening.wait()
+                if case != "ready":
+                    assert [m["type"] for m in sockets[1].sent] == ["session.update"]
+                if case == "stop":
+                    await agent.close()
+                    assert sockets[1].closed and agent._worker.done()
+                    assert len(sockets[1].sent) == 1 and not client.commands
+                    return
+                if case == "takeover":
+                    await agent.takeover()
+                    assert sockets[1].closed and agent.duplex.gate.state == "closed"
+                    assert len(sockets[1].sent) == 1
+                    agent.feed_audio(pcm)
+                    agent.flush_audio()
+                if case == "stalled_hold":
+                    s.note_frames_held("private")
+                release.set()
                 await delivered.wait()
                 await agent.turn
                 assert not client.commands and agent.stats["barge_ins"] == 1
-                if case in {"reject", "hold", "stalled_hold"}:
+                if case in {"reject", "stalled_hold"}:
                     assert len(sockets) == 2 and sockets[1].closed
                     assert [m["type"] for m in sockets[1].sent] == ["session.update"]
                     assert agent.stats["last_error"] == ("RuntimeError" if case == "reject" else "frame_held")
-                    assert len(client.answers) == 1
+                    assert len(client.answers) == 1 and "corrected" not in client.answers
                     return
                 assert len(sockets) == (3 if case == "takeover" else 2)
                 messages = sockets[-1].sent
@@ -762,10 +862,13 @@ def test_voice_correction_prepares_only_the_connection(monkeypatch, case):
             if not agent._closed:
                 await agent.close()
 
+    if case == "takeover":
+        # Adjacent interrupts can share one coarse clock tick (Windows GetTickCount64).
+        monkeypatch.setattr(time, "monotonic", lambda: 1234.5)
     asyncio.run(run())
 
 
-def test_voice_barge_in_stops_pending_client_input_before_model_socket_close():
+def test_voice_barge_in_stops_pending_client_input_before_model_socket_close(without_local_asr):
     from freefall.skydive.adapters.qwen_realtime import QwenRealtimeAdapter
     from test_qwen_direct_session import _pcm24k_tone
 
@@ -794,7 +897,9 @@ def test_voice_barge_in_stops_pending_client_input_before_model_socket_close():
                 yield "click 500 500\n"
 
         client = Desktop("takeover")
-        agent = client.session.live = QwenDirectLiveAgent(client.session, adapter=Model("offline"))
+        agent = client.session.live = QwenDirectLiveAgent(
+            client.session, adapter=Model("offline"), audio_gate=speech_gate()
+        )
         await agent.start()
         try:
             client.frame(1)
@@ -957,7 +1062,6 @@ def test_live_response_status_controls_final_output(status, delta):
 
 @pytest.mark.parametrize("case", ["direct", "no_frame", "held", "windows", "guest", "legacy"])
 def test_direct_sends_detected_speech_early_only_in_the_native_session(monkeypatch, case):
-    from freefall.skydive.adapters.qwen_realtime import QwenRealtimeAdapter
     from test_qwen_direct_session import _pcm24k_tone
 
     async def run():
@@ -968,19 +1072,12 @@ def test_direct_sends_detected_speech_early_only_in_the_native_session(monkeypat
         if case != "legacy":
             s.capabilities.add("seed.direct")
         s.cfg.live_provider = "qwen-direct:qwen3.8-omni-flash-realtime"
-        sent = []
+        from test_lazy_transport import Peer
+        from unittest.mock import AsyncMock
 
-        class Socket:
-            async def send(self, raw):
-                sent.append(json.loads(raw)["type"])
-
-            async def close(self):
-                pass
-
-        async def open_offline(adapter, prompt):
-            adapter._ws = Socket()
-
-        monkeypatch.setattr(QwenRealtimeAdapter, "open", open_offline)
+        peer = Peer()
+        dial = AsyncMock(return_value=peer)
+        monkeypatch.setattr("freefall.skydive.adapters.qwen_realtime.ws_connect", dial)
         monkeypatch.setattr(Config, "api_key", lambda self, vendor: "offline")
         await s.live_start()
         try:
@@ -990,17 +1087,29 @@ def test_direct_sends_detected_speech_early_only_in_the_native_session(monkeypat
             if case == "held":
                 s.frames_held = ("secure", s.clock.now())
             agent = s.live
+            agent.duplex.gate = speech_gate()
             agent.feed_audio(bytes(960 * 10) + _pcm24k_tone(40))
-            await agent._audio_tx_queue.join()
-            assert sent == []
+            await agent.duplex.events.join()
+            dial.assert_not_called()
             agent.feed_audio(_pcm24k_tone(300))
-            await agent._audio_tx_queue.join()
-            assert agent.vad.is_speaking and agent.turn is None
-            assert set(sent) == ({"input_audio_buffer.append"} if case == "direct" else set())
+            await agent.duplex.events.join()
+            assert agent.duplex.gate.state == "open"
+            if case == "held":
+                dial.assert_not_called()
+                assert not peer.sent and not peer.audio
+                assert agent.turn is None
+                agent.feed_audio(bytes(960 * 35))
+                await agent.duplex.events.join()
+                assert agent.duplex.gate.state == "closed"
+                assert not peer.audio
+            assert agent.turn is None
             if case == "direct":
-                # 340 ms of speech should start uploading before the pause
-                # without a separate WebSocket message per 20 ms audio packet.
-                assert 2 <= len(sent) <= 4
+                await asyncio.wait_for(peer.appended.wait(), 2)
+                dial.assert_awaited_once()
+                assert peer.audio and {m["type"] for m in peer.sent} == {"session.update", "input_audio_buffer.append"}
+            else:
+                dial.assert_not_called()
+                assert not peer.sent
         finally:
             await s.close()
 
@@ -1027,14 +1136,23 @@ def test_pending_live_audio_is_discarded_on_interrupt(stop):
             pass
 
     async def run():
-        s = Client("success").session
-        adapter = QwenRealtimeAdapter("offline")
-        socket = adapter._ws = Socket()
-        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, stream_audio_live=True)
+        from test_qwen_direct_session import _pcm24k_tone
+
+        client = Client("success")
+        s = client.session
+        socket = Socket()
+
+        class Offline(QwenRealtimeAdapter):
+            async def open(self, prompt):
+                self._ws = socket
+
+        adapter = Offline("offline")
+        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, stream_audio_live=True, audio_gate=speech_gate())
         await agent.start()
         try:
-            for _ in range(4):
-                agent._audio_tx_queue.put_nowait(bytes(640))
+            client.frame(1)
+            agent.feed_audio(_pcm24k_tone(320))
+            await agent.duplex.events.join()
             await asyncio.wait_for(socket.started.wait(), 2)
             # The network never resumes on its own. Stopping must release the
             # in-flight write as well as the queued tail, with no second append.
@@ -1043,7 +1161,8 @@ def test_pending_live_audio_is_discarded_on_interrupt(stop):
                     await agent.takeover()
                 else:
                     await agent.close()
-                await agent._audio_tx_queue.join()
+                assert agent.duplex.transport._turn is None
+                assert agent.duplex.current is None
             assert socket.appends == 1
             assert adapter._ws is None
         finally:
@@ -1054,21 +1173,40 @@ def test_pending_live_audio_is_discarded_on_interrupt(stop):
     asyncio.run(run())
 
 
+def test_bound_legacy_value_must_not_be_a_truncated_preview():
+    from freefall.server.dispatch import _bound_text_verified
+
+    text = "字" * 200
+    legacy = {"via": "ax-insert", "value": text}
+    assert not _bound_text_verified(legacy, text)
+    assert not _bound_text_verified(dict(legacy, value="abc", truncated=True), "abc")
+    assert _bound_text_verified(dict(legacy, value=text[:-1]), text[:-1])
+    assert _bound_text_verified({"via": "ax-insert", "ax_result": "insertion_verified"}, text)
+
+
 @pytest.mark.parametrize(
-    "via,value,screen,platform,verified",
+    "via,evidence,screen,platform,verified",
     [
-        ("", "", "changed", "macos", False),
-        ("ax-value", "abc", "same", "macos", True),
-        ("ax-value", "abc", "same", "implicit", True),
-        ("ax-insert", "abc", "same", "macos", True),
-        ("ax-value", "abcd", "same", "macos", False),
-        ("pid-events", "abc", "same", "macos", False),
-        ("ax-value", "abc", "absent", "macos", False),
-        ("ax-value", "abc", "same", None, False),
+        ("", {"value": ""}, "changed", "macos", False),
+        ("ax-value", {"value": "abc"}, "same", "macos", True),
+        ("ax-value", {"value": "abc"}, "same", "implicit", True),
+        ("ax-insert", {"value": "abc"}, "same", "macos", True),
+        ("ax-value", {"value": "abcd"}, "same", "macos", False),
+        ("pid-events", {"value": "abc"}, "same", "macos", False),
+        ("ax-value", {"value": "abc"}, "absent", "macos", False),
+        ("ax-value", {"value": "abc"}, "same", None, False),
+        ("ax-value", {"ax_result": "insertion_verified"}, "same", "macos", True),
+        ("ax-insert", {"ax_result": "insertion_verified"}, "same", "implicit", True),
+        ("ax-insert", {"ax_result": "insertion_verified"}, "absent", "macos", False),
+        ("ax-insert", {"ax_result": "insertion_verified"}, "same", None, False),
+        ("pid-events", {"ax_result": "insertion_verified"}, "same", "macos", False),
+        ("ax-value", {"ax_result": "insertion_verified"}, "same", "linux", False),
+        ("ax-value", {"ax_result": "insertion_verified", "value": "abc"}, "same", "macos", False),
+        ("ax-value", {"ax_result": "unverified", "value": "abc"}, "same", "macos", False),
     ],
 )
 def test_background_type_follows_bound_click_on_unchanged_heartbeat(
-    via, value, screen, platform, verified, monkeypatch
+    via, evidence, screen, platform, verified, monkeypatch
 ):
     from brain_host import as_brain_host
 
@@ -1089,7 +1227,7 @@ def test_background_type_follows_bound_click_on_unchanged_heartbeat(
                 result["observed"] = {"text_target": "bound"}
                 image = _jpeg(640, 400, (20, 20, 20))
             else:
-                result["observed"] = {"via": via, "value": value}
+                result["observed"] = {"via": via, **evidence}
                 image = _jpeg(640, 400, (70 if screen == "changed" else 20, 20, 20))
             self.session.resolve(item["cmd_id"], result)
             if seq == 2 or screen != "absent":
@@ -1116,8 +1254,11 @@ def test_background_type_follows_bound_click_on_unchanged_heartbeat(
             assert write["after_click"] == click["cmd_id"]
             assert write["frame_seq"] > click["frame_seq"]
             if screen == "changed" or verified:
-                assert client.answers == ["verified"]
+                assert client.answers == (
+                    ["verified"] if verified else ["未能核实文字是否写入目标输入框。\n模型回复「verified」"]
+                )
                 assert ("type->field_value_verified" in agent.adapter.turn_texts[-1]) is verified
+                assert ("核对目标输入框" in agent.adapter.turn_texts[-1]) is (not verified)
             else:
                 assert agent.stats["last_error"] == "effect_unknown"
         finally:
@@ -1485,8 +1626,8 @@ def test_replay_pins_actual_model_view_and_evidence_when_diff_skips_both(tmp_pat
     assert (episode / "frames/evidence_000001.jpg").read_bytes() == evidence
 
 
-@pytest.mark.parametrize("case", ["whole", "cropped", "app", "unknown", "invalid"])
-def test_sei_uses_current_shared_frame_bounds(case):
+@pytest.mark.parametrize("case", ["whole", "cropped", "app", "unknown", "invalid", "outside"])
+def test_model_grid_uses_current_shared_bounds_without_exposing_desktop_geometry(case):
     views = []
 
     class Model(_StubAdapter):
@@ -1508,17 +1649,22 @@ def test_sei_uses_current_shared_frame_bounds(case):
             frame.meta["region"] = [-1500, 50, 960 if case != "invalid" else 0, 600]
         if case == "app":
             s.capture_mode = "app"
-        agent.update_pointer(500, 200, display_size=(800, 600))
+            s.target_app = "FixtureApp"
+        agent.update_pointer(500 if case == "outside" else -1440, 200, vx=9, vy=-4, display_size=(800, 600))
         try:
             await agent._run_utterance(None)
             assert len(adapter.turn_texts) == len(views) == 2
-            for text, view in zip(adapter.turn_texts, views, strict=True):
-                assert "sei_cursor_pt=" not in text
-                if case in ("unknown", "invalid", "app"):
-                    assert "display_origin" not in text
-                    continue
-                x, y, w, h = (-1500, 50, 960, 600) if case == "cropped" else (-1920, -40, 1920, 1080)
-                assert f"display_origin=({x},{y}) pt_per_px=({w / view.width:.2f},{h / view.height:.2f})" in text
+            assert [view.tier for view in views] == ["cruise", "inspect"]
+            assert all(view.frame_ts == frame.t for view in views)
+            for text in adapter.turn_texts:
+                assert "grid=0..1000" in text
+                assert not any(key in text for key in ("sei_cursor_pt", "display_origin", "pt_per_px", "vel=", "-1440"))
+                if case == "whole":
+                    assert "cursor=(250,222)" in text
+                elif case == "cropped":
+                    assert "cursor=(62,250)" in text
+                else:
+                    assert "cursor=" not in text
         finally:
             await agent.close()
 
@@ -1550,6 +1696,7 @@ def test_audio_samples_shared_cursor_at_speech_end(case):
         s.displays = {7: dict(origin=[-1600, 0], width_pt=1600, height_pt=800)}
         if case == "app":
             s.capture_mode = "app"
+            s.target_app = "FixtureApp"
         agent = s.live = QwenDirectLiveAgent(s, adapter=Model(["click 500 500\n", "done ok\n"]))
 
         async def report(x):
@@ -1566,7 +1713,7 @@ def test_audio_samples_shared_cursor_at_speech_end(case):
         if case == "missing":
             await report(None)
         if case == "stale":
-            s.state_t -= 3
+            s.state_t -= 7
         agent._enqueue_utterance(VADUtterance(bytes(640), 0, 20, 20), 1)
         if case == "no_frame":
             shared_frame()
@@ -1580,11 +1727,11 @@ def test_audio_samples_shared_cursor_at_speech_end(case):
                 while agent.turn is None:
                     await asyncio.sleep(0)
                 await agent.turn
-            assert marked[0] == (case == "moved")
+            assert not marked[0]
             if case == "moved":
                 assert not marked[1]
                 assert "cursor=(250,500)" in sent[0]
-                assert "display_origin=(-1600,0)" in sent[0]
+                assert all("display_origin" not in text and "pt_per_px" not in text for text in sent)
                 assert "指代" in sent[0] and "click" in sent[0]
                 assert "cursor=" not in sent[1]
             else:
@@ -1598,12 +1745,9 @@ def test_audio_samples_shared_cursor_at_speech_end(case):
 @pytest.mark.parametrize("pending", [False, True])
 @pytest.mark.parametrize("transcript", ["嗯", "", "改点这里", None])
 @pytest.mark.parametrize("late", [False, True])
-def test_barge_in_waits_for_this_responses_transcript(monkeypatch, pending, transcript, late):
-    from freefall.audio import local_speech
+def test_barge_in_waits_for_this_responses_transcript(without_local_asr, pending, transcript, late):
     from freefall.skydive.adapters.qwen_realtime import QwenRealtimeAdapter
     from test_qwen_direct_session import _pcm24k_tone
-
-    monkeypatch.setattr(local_speech, "is_bundled", lambda _: False)
 
     async def run():
         client = Client("takeover" if pending else "missing")
@@ -1612,9 +1756,16 @@ def test_barge_in_waits_for_this_responses_transcript(monkeypatch, pending, tran
         correction = dict(type="response.text.delta", delta="click 250 500\n")
         event = "conversation.item.input_audio_transcription.completed"
         text = [] if transcript is None else [dict(type=event, item_id="new", transcript=transcript)]
+        # To exercise takeover *during* an input, make the old utterance
+        # eligible for dispatch. The new utterance may still have no ASR.
+        old_input = [
+            dict(type="input_audio_buffer.committed", item_id="old"),
+            dict(type=event, item_id="old", transcript="点一下这里"),
+            click,
+        ]
         batches = iter(
             [
-                [click] if pending else [],
+                old_input if pending else [],
                 [
                     dict(type="conversation.item.created", item=dict(id="new", role="user")),
                     *([] if late else text),
@@ -1649,7 +1800,9 @@ def test_barge_in_waits_for_this_responses_transcript(monkeypatch, pending, tran
                 self._ws = Wire()
 
         s = client.session
-        agent = s.live = QwenDirectLiveAgent(s, adapter=Offline("offline"), stream_audio_live=True)
+        agent = s.live = QwenDirectLiveAgent(
+            s, adapter=Offline("offline"), stream_audio_live=True, audio_gate=speech_gate()
+        )
         await agent.start()
         try:
             async with asyncio.timeout(3):
@@ -1890,7 +2043,8 @@ def test_filler_keeps_the_pending_click_and_resumes_only_the_next_step(monkeypat
                 release.set()
                 await old
                 assert client.commands == ["click 320 200", 'type "next"']
-                assert client.answers == ["ok"] and agent.stats["turns"] == 1
+                assert client.answers == ["未能核实文字是否写入目标输入框。\n模型回复「ok」"]
+                assert agent.stats["turns"] == 1
         finally:
             release.set()
             await agent.close()
@@ -1898,11 +2052,8 @@ def test_filler_keeps_the_pending_click_and_resumes_only_the_next_step(monkeypat
     asyncio.run(run())
 
 
-def test_correction_evidence_does_not_confirm_the_interrupted_click(monkeypatch):
-    from freefall.audio import local_speech
+def test_correction_evidence_does_not_confirm_the_interrupted_click(without_local_asr):
     from test_qwen_direct_session import _pcm24k_tone
-
-    monkeypatch.setattr(local_speech, "is_bundled", lambda _: False)
 
     async def run():
         client = Client("takeover")

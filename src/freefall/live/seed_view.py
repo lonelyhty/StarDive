@@ -7,6 +7,7 @@ from typing import cast
 
 from PIL import Image, ImageChops, ImageDraw, ImageFont
 
+from ..capture.gate import draft
 from ..commands import GRID, Command, format_command, grid_to_frame, parse_line
 from ..types import Frame
 
@@ -205,7 +206,10 @@ def _scaled_pixels(jpeg: bytes, source: _Geometry, size: tuple[int, int]) -> Ima
             if image.size != (source.width, source.height):
                 raise ValueError("JPEG dimensions disagree with frame")
             if image.size != size:
-                return image.resize(size, Image.Resampling.LANCZOS)
+                box = draft(image, size)
+                if image.size == size:
+                    return image.copy()
+                return image.resize(size, Image.Resampling.LANCZOS, box=box)
             return image.copy()
     except (OSError, Image.DecompressionBombError) as exc:
         raise ValueError("invalid JPEG") from exc
@@ -213,7 +217,8 @@ def _scaled_pixels(jpeg: bytes, source: _Geometry, size: tuple[int, int]) -> Ima
 
 def _preview(jpeg: bytes) -> Image.Image:
     with Image.open(BytesIO(jpeg), formats=["JPEG"]) as image:
-        return image.convert("RGB").resize((64, 64), Image.Resampling.BOX)
+        box = draft(image, (64, 64))
+        return image.convert("RGB").resize((64, 64), Image.Resampling.BOX, box=box)
 
 
 def _majority(image: Image.Image):

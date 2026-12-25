@@ -29,12 +29,17 @@ public struct CapturedFrame: Sendable {
     var preview: (jpeg: Data, width: Int, height: Int)?
     /// Local luma grid for target-patch freshness checks (never leaves the client).
     public var lumaGrid: FrameLumaGrid? = nil
+    /// Privacy-masked 32x32 RGB tile grid (base64 of 3072 bytes) computed on Metal.
+    public var tileGrid: String? = nil
+    public var tileDiffRatio: Double? = nil
+    public var tileRGBDiffRatio: Double? = nil
 
     public var mapping: Mapping { Mapping(shotW: width, shotH: height, display: display) }
     public var meta: FrameMeta {
         FrameMeta(seq: seq, width: width, height: height, display: display.id, scale: display.scale, changedRect: changedRect,
                   region: cropped ? [display.x, display.y, display.widthPt, display.heightPt] : nil, windows: windows,
-                  captured: captured.map { min($0, ts) })
+                  captured: captured.map { min($0, ts) }, tileGrid: tileGrid,
+                  tileDiffRatio: tileDiffRatio, tileRGBDiffRatio: tileRGBDiffRatio)
     }
 }
 
@@ -42,6 +47,7 @@ public struct CaptureOptions: Sendable {
     public var maxFPS: Double = 4
     public var maxEdge: Int = 1280
     public var jpegQuality: Double = 0.7
+    public var inspectJPEGQuality: Double = 0.9
     /// Send at least one frame this often even when nothing changed (s).
     public var heartbeat: Double = 1.0
     /// Let the model see StarDive's own windows (overlay, popover).
@@ -52,6 +58,8 @@ public struct CaptureOptions: Sendable {
     /// The app input is aimed at (name, bundle id or pid). In `app` mode
     /// only its windows are captured, at their screen positions.
     public var targetApp: String?
+    /// A local recording recovery must not bind to a reused PID.
+    var requiredProcess: ProcessIdentity?
     /// Private mode with a target app: mask, crop and bind to its process.
     public var guardsFrames: Bool { mode.guardsFrames(targetApp: targetApp) }
     /// How long a just-launched target app gets to appear on screen.
@@ -62,6 +70,9 @@ public struct CaptureOptions: Sendable {
     /// targets for the model to point at. The window mask still applies.
     public var cropToTarget = true
     public var displayID: CGDirectDisplayID = CGMainDisplayID()
+    /// Compute and attach privacy-masked 32x32 Metal tile summaries on emitted frames.
+    /// Disabled on multi-display segmented streams to keep headers <= 2048 bytes.
+    public var emitTileGrid = true
     var makePreview = false
     var preflight: @Sendable () -> Bool = { ScreenCapturer.hasPermission }
     var discover: @Sendable () async throws -> SCShareableContent = {
@@ -117,21 +128,50 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         get { stopLock.withLock { _stream } }
         set { stopLock.withLock { _stream = newValue } }
     }
+    public static let skydiveSamplingFPS: Double = 30
+
     let queue = DispatchQueue(label: "com.starixs.StarDive.capture")
     var gate = FrameGate()
+    let tileDiffer = MetalTileDiffer()
+    var pacer = FramePacer(minInterval: 0.25)
     var seq: UInt32 = 0
-    var lastSent: Double = -1
+    var lastSent: Double = -1 {
+        didSet { if lastSent < lastEmitAttempt { lastEmitAttempt = lastSent } }
+    }
+    // Capture and callback order can differ between the stream and a snapshot.
+    // Only an actual capture time can satisfy a delayed action receipt.
+    private var newestProvenCapture = -1.0
+    private var deliveryFloor = -1.0
+    private var lastEmitAttempt: Double = -1
     let ci = CIContext(options: [.cacheIntermediates: false])
     var display: DisplayGeometry
+    /// Session-clock read for capture pacing and timestamps. Replaceable in tests.
+    var now: () -> Double
     public private(set) var framesSeen = 0
     public private(set) var framesSent = 0
+    private(set) var framesEncoded = 0
+
+    /// Applies an updated stream configuration on a live SCStream and reports
+    /// completion (`nil` error on success). Replaceable in tests.
+    lazy var updateStreamConfiguration: (SCStreamConfiguration, @escaping (Error?) -> Void) -> Void = { [weak self] cfg, done in
+        guard let self, !self.stopped, let s = self.stream else {
+            done(Self.stoppedError)
+            return
+        }
+        s.updateConfiguration(cfg, completionHandler: done)
+    }
 
     public init(options: CaptureOptions, clock: SessionClock, onFrame: @escaping (CapturedFrame) -> Void) {
         self.options = options
         self.clock = clock
+        self.now = { clock.now() }
         self.onFrame = onFrame
         self.display = Displays.geometry(for: options.displayID)
         self.fullDisplay = display
+        let baseFPS = max(1, options.maxFPS.rounded())
+        self.appliedSamplingFPS = baseFPS
+        let byFPS = 1.0 / max(1.0, options.maxFPS)
+        self.pacer = FramePacer(minInterval: options.heartbeat > 0 ? min(byFPS, options.heartbeat) : byFPS)
     }
 
     public static var hasPermission: Bool { CGPreflightScreenCaptureAccess() }
@@ -216,6 +256,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             // Bind to this process instance (pid + start time) for the whole
             // capture; a later owner of the same pid is never captured.
             guard let app = targetApp, let id = ProcessIdentity.of(app.processID) else { throw Self.stoppedError }
+            if let required = options.requiredProcess, required != id { throw Self.stoppedError }
             filter = Self.appFilter(scDisplay, app: app)
             bound = id
             // Crop only here, to the process matched and bound above.
@@ -232,17 +273,23 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         case .refuse:
             throw Self.stoppedError  // handled above; never capture on refuse
         }
-        let s = SCStream(filter: filter, configuration: configuration(for: display), delegate: self)
+        let active = skydiveSampling
+        let startedFPS = samplingFPS(for: active)
+        let s = SCStream(filter: filter, configuration: configuration(for: display, skydive: active), delegate: self)
         try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         if stopped { throw Self.stoppedError }
         // Linked displays share discovery but their starts are staggered.
         guard options.preflight() else { throw ScreenCaptureInterruption.permission }
         try await s.startCapture()
         stream = s
-        lastRegionCheck = clock.now()
+        lastRegionCheck = now()
         queue.async { [self] in
             snapshotFilter = filter
-            if !stopped { startWatchdog() }
+            appliedSamplingFPS = startedFPS
+            if !stopped {
+                startWatchdog()
+                applyStreamRateIfNeeded()
+            }
         }
         if stopped { stop() }  // stop() raced the asynchronous start
     }
@@ -257,25 +304,202 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         stopLock.lock(); defer { stopLock.unlock() }
         return _stopped
     }
+    private var _skydiveSampling = false
+    /// Active only during single-stream Skydive live sessions: samples locally at
+    /// 30 fps while keeping JPEG encoding/uploading paced to `options.maxFPS`.
+    public var skydiveSampling: Bool {
+        stopLock.withLock { _skydiveSampling }
+    }
+    private var _pendingToken: UInt64 = 0
+    private var pendingToken: UInt64 {
+        stopLock.withLock { _pendingToken }
+    }
+    func samplingFPS(for skydive: Bool) -> Double {
+        let base = max(1, options.maxFPS.rounded())
+        return skydive ? max(Self.skydiveSamplingFPS, base) : base
+    }
+    var samplingFPS: Double { samplingFPS(for: skydiveSampling) }
+    var skydiveMinSendInterval: Double {
+        let byFPS = 1.0 / max(1.0, options.maxFPS)
+        return options.heartbeat > 0 ? min(byFPS, options.heartbeat) : byFPS
+    }
+    private var appliedSamplingFPS: Double? = 4
+    private var rateUpdatePending = false
+    private var rateUpdateGeneration: UInt64 = 0
+
+    /// Recapture intent for Skydive trailing flush: never caches raw pixels
+    /// across frames, so masking and AX always evaluate on fresh pixels.
+    private struct TrailingIntent {
+        var observedAt: Double?
+        var snapshotQueued = false
+        var bypassPace = false
+    }
+    private var trailing: TrailingIntent?
+    private var trailingTimer: DispatchSourceTimer?
+    private var actionFallbackTimer: DispatchSourceTimer?
+    private var actionSnapshotQueued = false
+    var actionQuietDelay: Double = 0.15
+    private var completeGeneration: UInt64 = 0
+    var hasPending: Bool { trailing != nil }
+    var hasActionFallback: Bool { actionFallbackTimer != nil || actionSnapshotQueued }
+
+    func setSkydiveSampling(_ enabled: Bool) {
+        let changed: Bool = stopLock.withLock {
+            guard _skydiveSampling != enabled else { return false }
+            _skydiveSampling = enabled
+            if !enabled { _pendingToken &+= 1 }
+            return true
+        }
+        guard changed else { return }
+        queue.async { [weak self] in
+            guard let self else { return }
+            if !enabled {
+                self.cancelPending(resetPacer: true)
+            } else {
+                self.pacer.minInterval = self.skydiveMinSendInterval
+            }
+            self.applyStreamRateIfNeeded()
+        }
+    }
+
+    func noteSkydiveBoundary(after: Double? = nil, allowUnchanged: Bool = false) {
+        guard !stopped, skydiveSampling else { return }
+        let token = pendingToken
+        queue.async { [weak self] in
+            guard let self, !self.stopped, self.pendingToken == token, self.skydiveSampling else { return }
+            if allowUnchanged, let after, self.newestProvenCapture > after { return }
+            let flush = self.pacer.noteBoundary(after: after, allowUnchanged: allowUnchanged,
+                                                pendingCaptured: self.trailing?.observedAt)
+            if allowUnchanged { self.scheduleActionFallback(token: token) }
+            if flush { self.flushPending(token: token, bypassPace: true) }
+        }
+    }
+
+    private func applyStreamRateIfNeeded(retryDecrease: Bool = true) {
+        guard !stopped, !regionPending, movingTo == nil, !rateUpdatePending else { return }
+        let active = skydiveSampling
+        let desired = samplingFPS(for: active)
+        guard appliedSamplingFPS != desired else { return }
+        let cfg = configuration(for: display, skydive: active)
+        let gen = rateUpdateGeneration
+        let area = display
+        rateUpdatePending = true
+        updateStreamConfiguration(cfg) { [weak self] error in
+            guard let self else { return }
+            self.queue.async {
+                self.rateUpdatePending = false
+                guard !self.stopped else { return }
+                if error == nil {
+                    if self.rateUpdateGeneration == gen, self.display == area {
+                        self.appliedSamplingFPS = desired
+                    }
+                    self.applyStreamRateIfNeeded()
+                } else if self.samplingFPS != desired {
+                    self.applyStreamRateIfNeeded()
+                } else if !active, retryDecrease {
+                    self.applyStreamRateIfNeeded(retryDecrease: false)
+                }
+                if !self.rateUpdatePending {
+                    self.refreshRegionIfDue()
+                }
+            }
+        }
+    }
+
+    private func cancelPending(resetPacer: Bool = false) {
+        trailingTimer?.cancel()
+        trailingTimer = nil
+        trailing = nil
+        if resetPacer {
+            newestProvenCapture = -1
+            deliveryFloor = -1
+            pacer.reset()
+            cancelActionFallback()
+        } else {
+            pacer.clearPending()
+            if !pacer.hasActionBoundary { cancelActionFallback() }
+        }
+    }
+
+    private func cancelActionFallback() {
+        actionFallbackTimer?.cancel()
+        actionFallbackTimer = nil
+        actionSnapshotQueued = false
+    }
+
+    private func scheduleActionFallback(token: UInt64) {
+        actionFallbackTimer?.cancel()
+        actionSnapshotQueued = false
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now() + max(0.001, actionQuietDelay))
+        t.setEventHandler { [weak self] in self?.flushActionBoundary(token: token) }
+        actionFallbackTimer = t
+        t.resume()
+    }
+
+    func flushActionBoundary(token: UInt64? = nil) {
+        if let token, pendingToken != token {
+            cancelActionFallback()
+            return
+        }
+        guard !stopped, skydiveSampling, pacer.hasActionBoundary, lastHold == nil else {
+            cancelActionFallback()
+            return
+        }
+        actionFallbackTimer?.cancel()
+        actionFallbackTimer = nil
+        refreshRegionIfDue()
+        guard !stopped, skydiveSampling, pacer.hasActionBoundary, !regionPending, movingTo == nil else { return }
+        requestSnapshot(.actionBoundary)
+    }
+
+    private func schedulePendingFlush(after delay: Double) {
+        guard trailingTimer == nil else { return }
+        let token = pendingToken
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now() + max(0.001, delay))
+        t.setEventHandler { [weak self] in self?.flushPending(token: token, bypassPace: true) }
+        trailingTimer = t
+        t.resume()
+    }
+
+    func flushPending(token: UInt64? = nil, bypassPace: Bool = true) {
+        if let token, pendingToken != token {
+            cancelPending()
+            return
+        }
+        guard !stopped, skydiveSampling, var intent = trailing else {
+            cancelPending()
+            return
+        }
+        trailingTimer?.cancel()
+        trailingTimer = nil
+        intent.bypassPace = intent.bypassPace || bypassPace
+        trailing = intent
+        refreshRegionIfDue()
+        guard !stopped, skydiveSampling, trailing != nil, !regionPending, movingTo == nil else { return }
+        requestSnapshot(.trailing(bypassPace: intent.bypassPace))
+    }
 
     var fullDisplay: DisplayGeometry
     var targetPID: pid_t?
     var lastRegionCheck: Double = 0
 
     /// `full`: the display the stream captures (default: the current one).
-    func configuration(for area: DisplayGeometry, full: DisplayGeometry? = nil) -> SCStreamConfiguration {
+    func configuration(for area: DisplayGeometry, full: DisplayGeometry? = nil, skydive: Bool? = nil, maxEdge: Int? = nil) -> SCStreamConfiguration {
         let full = full ?? fullDisplay
+        let active = skydive ?? skydiveSampling
         let cfg = SCStreamConfiguration()
-        let (w, h) = Mapping.frameSize(widthPt: area.widthPt, heightPt: area.heightPt, scale: area.scale, maxEdge: options.maxEdge)
+        let (w, h) = Mapping.frameSize(widthPt: area.widthPt, heightPt: area.heightPt, scale: area.scale, maxEdge: maxEdge ?? options.maxEdge)
         cfg.width = w
         cfg.height = h
         if area != full {
             cfg.sourceRect = CGRect(x: area.x - full.x, y: area.y - full.y, width: area.widthPt, height: area.heightPt)
         }
-        cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, options.maxFPS.rounded())))
+        cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(samplingFPS(for: active)))
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
         cfg.showsCursor = true
-        cfg.queueDepth = 3
+        cfg.queueDepth = active ? 4 : 3
         return cfg
     }
 
@@ -334,11 +558,13 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
 
     // MARK: Display moves (public #844)
 
-    /// A finished move: the new display, the area frames show, and the filter now on the stream.
+    /// A finished move: the new display, the area frames show, the filter now
+    /// on the stream, and the exact sampling FPS applied (nil when unknown).
     struct DisplayMove {
         var full: DisplayGeometry
         var area: DisplayGeometry
         var filter: SCContentFilter?
+        var appliedFPS: Double? = nil
     }
 
     /// The bound app's on-screen normal windows (Quartz points). Replaceable in tests.
@@ -365,13 +591,16 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             let full = Displays.geometry(for: dest)
             let area = crop ? (ScreenCapturer.appRegion(pid: id.pid, in: full) ?? full) : full
             let filter = ScreenCapturer.appFilter(d, app: app)
+            let active = self.skydiveSampling
+            let appliedFPS = self.samplingFPS(for: active)
+            let cfg = self.configuration(for: area, full: full, skydive: active)
             do {
                 try await s.updateContentFilter(filter)
-                try await s.updateConfiguration(self.configuration(for: area, full: full))
+                try await s.updateConfiguration(cfg)
             } catch {
                 return done(nil)
             }
-            done(DisplayMove(full: full, area: area, filter: filter))
+            done(DisplayMove(full: full, area: area, filter: filter, appliedFPS: appliedFPS))
         }
     }
 
@@ -385,7 +614,9 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Returns true while a move is in progress. Runs on the capture queue.
     func followDisplay(_ id: ProcessIdentity) -> Bool {
         guard let dest = Self.movedDisplay(from: fullDisplay.id, displays: displays(), windows: appWindows(id.pid)) else {
+            let wasMoving = movingTo != nil
             movingTo = nil  // back on (or partly on) the capture display, or hidden: no move
+            if wasMoving { applyStreamRateIfNeeded() }
             return false
         }
         if movingTo != dest { willMoveCapture?() }
@@ -393,6 +624,8 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         movingTo = dest
         regionPending = true
         filterGeneration &+= 1
+        rateUpdateGeneration &+= 1
+        cancelPending(resetPacer: true)
         retarget(dest, id) { [weak self] move in
             guard let self else { return }
             let applied = mach_absolute_time()
@@ -411,8 +644,12 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 self.filterGeneration &+= 1
                 self.regionSince = applied
                 self.gate.reset()
+                self.tileDiffer.reset()
+                self.cancelPending(resetPacer: true)
                 self.movingTo = nil
                 self.moveFailReported = nil
+                self.appliedSamplingFPS = move.appliedFPS
+                self.applyStreamRateIfNeeded()
                 self.onLog?("capture region \(Self.describe(move.area)) on display \(move.full.id)")
             }
         }
@@ -422,8 +659,8 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Follow the target app's windows (moved to another display, moved,
     /// resized, a dialog opened). Runs on the capture queue at most once a second.
     func refreshRegionIfDue() {
-        guard let id = bound, !regionPending, clock.now() - lastRegionCheck >= 1 else { return }
-        lastRegionCheck = clock.now()
+        guard let id = bound, !regionPending, !rateUpdatePending, now() - lastRegionCheck >= 1 else { return }
+        lastRegionCheck = now()
         if followDisplay(id) { return }
         guard let pid = targetPID, let s = stream else { return }
         if let onLog {
@@ -444,7 +681,12 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         // only frames captured after the switch (and of the new size) are
         // used, so no frame is masked or mapped with the other geometry.
         regionPending = true
-        s.updateConfiguration(configuration(for: next)) { [weak self] error in
+        filterGeneration &+= 1
+        rateUpdateGeneration &+= 1
+        cancelPending(resetPacer: true)
+        let active = skydiveSampling
+        let configuredFPS = samplingFPS(for: active)
+        s.updateConfiguration(configuration(for: next, skydive: active)) { [weak self] error in
             guard let self else { return }
             let applied = mach_absolute_time()
             self.queue.async {
@@ -452,8 +694,12 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                     self.display = next
                     self.regionSince = applied
                     self.gate.reset()
+                    self.tileDiffer.reset()
+                    self.cancelPending(resetPacer: true)
+                    self.appliedSamplingFPS = configuredFPS
                 }
                 self.regionPending = false
+                self.applyStreamRateIfNeeded()
             }
         }
     }
@@ -486,10 +732,10 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
 
     /// The geometry `pb` was captured with, or nil when the frame may belong
     /// to a configuration other than the current one.
-    func geometry(of pb: CVPixelBuffer, displayTime: UInt64?) -> DisplayGeometry? {
+    func geometry(of pb: CVPixelBuffer, displayTime: UInt64?, maxEdge: Int? = nil) -> DisplayGeometry? {
         if regionPending || movingTo != nil { return nil }
         if let t = displayTime, t < regionSince { return nil }
-        let (w, h) = Mapping.frameSize(widthPt: display.widthPt, heightPt: display.heightPt, scale: display.scale, maxEdge: options.maxEdge)
+        let (w, h) = Mapping.frameSize(widthPt: display.widthPt, heightPt: display.heightPt, scale: display.scale, maxEdge: maxEdge ?? options.maxEdge)
         guard CVPixelBufferGetWidth(pb) == w, CVPixelBufferGetHeight(pb) == h else { return nil }
         return display
     }
@@ -529,7 +775,11 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 let me = ProcessInfo.processInfo.processIdentifier
                 let filter = Self.displayFilter(d, content: content, includeOwn: includeOwn, me: me)
                 try? await s.updateContentFilter(filter)
-                self.queue.async { self.snapshotFilter = filter }  // quiet-stream snapshots see the same windows
+                self.queue.async {
+                    self.snapshotFilter = filter
+                    self.filterGeneration &+= 1
+                    self.cancelPending()
+                }  // quiet-stream snapshots see the same windows
             }
         }
         let installed: Bool = stopLock.withLock {
@@ -543,6 +793,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     public func stop() {
         let (observer, s): (NSObjectProtocol?, SCStream?) = stopLock.withLock {
             _stopped = true
+            _pendingToken &+= 1
             let o = _drawObserver
             _drawObserver = nil
             let st = _stream
@@ -551,6 +802,10 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         if let o = observer { NotificationCenter.default.removeObserver(o) }
         stopWatchdog()
+        queue.async { [self] in
+            rateUpdateGeneration &+= 1
+            cancelPending(resetPacer: true)
+        }
         Task { try? await s?.stopCapture() }
     }
 
@@ -591,7 +846,9 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             holdReported = nil
             return fields
         case .hold(let why):
-            let now = clock.now()
+            cancelPending()
+            cancelActionFallback()
+            let now = self.now()
             let since = holdSince ?? now
             holdSince = since
             if now - since >= holdReportAfter, holdReported != why {
@@ -613,7 +870,13 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     /// then the watchdog must not take the dead stream's silence for a quiet
     /// screen and send pictures of its old display.
     func streamStopped(_ error: Error) {
+        stopLock.withLock { _pendingToken &+= 1 }
         stopWatchdog()
+        queue.async { [self] in
+            filterGeneration &+= 1
+            rateUpdateGeneration &+= 1
+            cancelPending(resetPacer: true)
+        }
         guard !stopped else { return }
         if let reason = ScreenCaptureInterruption.reason(for: error) {
             if onStop == nil { onError?(reason.message) }
@@ -650,30 +913,140 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: cfg) { sb, _ in done(sb?.imageBuffer) }
     }
 
+    private var pendingInspectMaxEdge: Int?
+
+    private enum SnapshotKind {
+        case quiet(afterHold: Bool)
+        case trailing(bypassPace: Bool)
+        case actionBoundary
+        case inspect(maxEdge: Int)
+    }
+
+    /// Capture one fresh frame at up to `maxEdge` pixels on its long edge
+    /// through the current content filter, mask and geometry checks.
+    func requestInspectSnapshot(maxEdge: Int) {
+        let clamped = min(max(maxEdge, options.maxEdge), 4096)
+        queue.async { [weak self] in
+            guard let self, !self.stopped, self.lastHold == nil else { return }
+            self.refreshRegionIfDue()
+            self.requestSnapshot(.inspect(maxEdge: clamped))
+        }
+    }
+
     /// A quiet stream can go silent or keep delivering empty samples. Only a
     /// frame actually sent satisfies the heartbeat. Take a fresh snapshot
     /// through the same filter, geometry checks and mask on the capture queue.
     func quietTick(afterHold: Bool = false) {
-        guard !stopped, !snapshotPending, !regionPending else { return }
-        let asked = clock.now()
-        if afterHold {
-            // The frame that cleared the hold was captured before the new
-            // grant. Request fresh pixels, without a loop on a flapping hold.
-            if let lastRecovery, asked - lastRecovery < max(1, options.heartbeat) { return }
-            lastRecovery = asked
-        } else {
-            guard asked - lastSent >= options.heartbeat else { return }
+        if !afterHold, movingTo != nil {
+            refreshRegionIfDue()
+            return
+        }
+        requestSnapshot(.quiet(afterHold: afterHold))
+    }
+
+    private func requestSnapshot(_ kind: SnapshotKind) {
+        guard !stopped, !snapshotPending, !regionPending, movingTo == nil else {
+            if snapshotPending, !stopped, !regionPending, movingTo == nil {
+                switch kind {
+                case .inspect(let maxEdge):
+                    pendingInspectMaxEdge = max(pendingInspectMaxEdge ?? 0, maxEdge)
+                case .trailing(let bypassPace) where skydiveSampling:
+                    if var intent = trailing {
+                        intent.snapshotQueued = true
+                        intent.bypassPace = intent.bypassPace || bypassPace
+                        trailing = intent
+                    }
+                case .actionBoundary where skydiveSampling:
+                    actionSnapshotQueued = pacer.hasActionBoundary
+                case .quiet, .trailing, .actionBoundary:
+                    break
+                }
+            }
+            return
+        }
+        let asked = now()
+        let inspectMaxEdge: Int?
+        switch kind {
+        case .quiet(let afterHold):
+            inspectMaxEdge = nil
+            if afterHold {
+                // The frame that cleared the hold was captured before the new
+                // grant. Request fresh pixels, without a loop on a flapping hold.
+                if let lastRecovery, asked - lastRecovery < max(1, options.heartbeat) { return }
+                lastRecovery = asked
+            } else {
+                guard trailing == nil, asked - lastSent >= options.heartbeat else { return }
+            }
+        case .trailing:
+            inspectMaxEdge = nil
+            guard skydiveSampling, trailing != nil else { return }
+        case .actionBoundary:
+            inspectMaxEdge = nil
+            guard skydiveSampling, pacer.actionBoundarySatisfied(by: asked) else { return }
+        case .inspect(let maxEdge):
+            inspectMaxEdge = maxEdge
+            guard lastHold == nil else { return }
         }
         snapshotPending = true
         let generation = filterGeneration
-        snapshot(configuration(for: display)) { [weak self] pb in
+        let sampleGen = completeGeneration
+        let sentSeq = seq
+        let token = pendingToken
+        snapshot(configuration(for: display, maxEdge: inspectMaxEdge)) { [weak self] pb in
             guard let self else { return }
             self.queue.async {
                 self.snapshotPending = false
-                // A newer frame or a changed filter supersedes the snapshot.
-                guard let pb, !self.stopped, self.lastSent < asked, self.filterGeneration == generation else { return }
-                // The pixels were taken after `asked`: that is the earliest they can date from.
-                self.process(pb, status: nil, displayTime: nil, captured: asked, afterHold: afterHold)
+                let retryInspect = self.pendingInspectMaxEdge
+                self.pendingInspectMaxEdge = nil
+                let retryTrailing = self.trailing?.snapshotQueued == true
+                let retryBypass = self.trailing?.bypassPace == true
+                if retryTrailing {
+                    self.trailing?.snapshotQueued = false
+                }
+                let retryAction = self.actionSnapshotQueued
+                self.actionSnapshotQueued = false
+                defer {
+                    if !self.stopped, !self.snapshotPending, !self.regionPending, self.movingTo == nil {
+                        if let edge = retryInspect, self.lastHold == nil {
+                            self.requestSnapshot(.inspect(maxEdge: edge))
+                        } else if self.skydiveSampling {
+                            if retryAction, self.pacer.hasActionBoundary, self.lastHold == nil {
+                                self.requestSnapshot(.actionBoundary)
+                            } else if retryTrailing, self.trailing != nil {
+                                self.requestSnapshot(.trailing(bypassPace: retryBypass))
+                            }
+                        }
+                    }
+                }
+                guard let pb else {
+                    if case .trailing = kind, self.completeGeneration == sampleGen, !retryTrailing {
+                        self.cancelPending()
+                    }
+                    return
+                }
+                guard !self.stopped, self.filterGeneration == generation else { return }
+                // An older stream callback may arrive while a snapshot is in flight.
+                // Unknown timing can veto a late snapshot but cannot prove freshness.
+                switch kind {
+                case .inspect(let maxEdge):
+                    guard self.lastHold == nil else { return }
+                    self.process(pb, status: nil, displayTime: nil, captured: asked,
+                                 afterHold: false, fromSnapshot: true, bypassPace: true, maxEdge: maxEdge)
+                case .actionBoundary:
+                    guard self.skydiveSampling, self.pendingToken == token, self.lastHold == nil,
+                          self.seq == sentSeq || self.deliveryFloor < asked,
+                          self.pacer.actionBoundarySatisfied(by: asked) else { return }
+                    self.process(pb, status: nil, displayTime: nil, captured: asked, fromSnapshot: true)
+                case .quiet(let afterHold):
+                    guard self.lastSent < asked, self.completeGeneration == sampleGen else { return }
+                    self.process(pb, status: nil, displayTime: nil, captured: asked, afterHold: afterHold, fromSnapshot: true)
+                case .trailing(let bypassPace):
+                    guard self.lastSent < asked, self.completeGeneration == sampleGen else { return }
+                    guard self.skydiveSampling, self.pendingToken == token, self.trailing != nil else { return }
+                    self.cancelPending()
+                    self.process(pb, status: nil, displayTime: nil, captured: asked,
+                                 afterHold: false, fromSnapshot: true, bypassPace: bypassPace)
+                }
             }
         }
     }
@@ -693,65 +1066,177 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
+    private func sampleGrid(_ pb: CVPixelBuffer, width: Int, height: Int) -> [UInt8]? {
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+        return CVPixelBufferGetBaseAddress(pb).map {
+            FrameGate.grid(bytes: $0, width: width, height: height, bytesPerRow: CVPixelBufferGetBytesPerRow(pb), color: true)
+        }
+    }
+
     /// One picture from the stream or a quiet-stream snapshot. `status` nil:
     /// a complete frame.
-    func process(_ pb: CVPixelBuffer, status: SCFrameStatus?, displayTime: UInt64?, captured: Double?, afterHold: Bool = false) {
+    func process(_ pb: CVPixelBuffer, status: SCFrameStatus?, displayTime: UInt64?, captured: Double?,
+                 afterHold: Bool = false, fromSnapshot: Bool = false, bypassPace: Bool = false,
+                 maxEdge: Int? = nil) {
         refreshRegionIfDue()
         // This frame's own geometry: masking and mapping never use another config's.
-        guard let area = geometry(of: pb, displayTime: displayTime) else { return }
+        guard let area = geometry(of: pb, displayTime: displayTime, maxEdge: maxEdge) else { return }
+        if skydiveSampling, maxEdge == nil, let captured, captured < deliveryFloor { return }
+        // A rejected or in-flight rate decrease can leave a 30 Hz stream
+        // feeding ordinary capture. Cap work locally until the change lands.
+        if !skydiveSampling, maxEdge == nil, !afterHold, rateUpdatePending || appliedSamplingFPS != samplingFPS(for: false),
+           now() - max(lastSent, lastEmitAttempt) < skydiveMinSendInterval { return }
         // Only complete frames carry new pixels; idle/blank/suspended do not.
         if let status, status != .complete {
             if status != .idle { return }
             heartbeatIfDue(pb, area: area, captured: captured)
             return
         }
+        if !fromSnapshot { completeGeneration &+= 1 }
         framesSeen += 1
         let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
-        CVPixelBufferLockBaseAddress(pb, .readOnly)
-        let grid = CVPixelBufferGetBaseAddress(pb).map {
-            FrameGate.grid(bytes: $0, width: w, height: h, bytesPerRow: CVPixelBufferGetBytesPerRow(pb), color: true)
+        guard let grid = sampleGrid(pb, width: w, height: h) else { return }
+        let changed = gate.diff(grid, width: w, height: h)
+        if maxEdge != nil {
+            cancelPending()
+            let quality = max(options.jpegQuality, options.inspectJPEGQuality)
+            emitCommitted(pb, width: w, height: h, changed: changed ?? [], area: area, captured: captured,
+                          grid: grid, quality: quality)
+            return
         }
-        CVPixelBufferUnlockBaseAddress(pb, .readOnly)
-        guard let grid else { return }
-        var candidate = gate
-        let changed = candidate.feed(grid, width: w, height: h)
-        if afterHold || changed != nil || clock.now() - lastSent >= options.heartbeat {
-            // An empty rect marks a heartbeat: same picture, nothing to re-check.
-            let before = seq
-            let lumaGrid = FrameLumaGrid(cols: FrameGate.cols, rows: FrameGate.rows, width: w, height: h, samples: grid)
-            emit(pb, width: w, height: h, changed: changed ?? [], area: area, captured: captured, lumaGrid: lumaGrid)
-            // A held or unencodable frame never became the receiver's baseline.
-            if seq != before { gate = candidate }
+        let currentTime = now()
+        if !skydiveSampling {
+            if afterHold || changed != nil || currentTime - lastSent >= options.heartbeat {
+                // An empty rect marks a heartbeat: same picture, nothing to re-check.
+                emitCommitted(pb, width: w, height: h, changed: changed ?? [], area: area, captured: captured, grid: grid)
+            }
+            return
         }
+        pacer.minInterval = skydiveMinSendInterval
+        let flushNow = bypassPace || (trailing?.bypassPace == true)
+        if flushNow, let changed {
+            pacer.noteSent(captured: captured)
+            cancelPending()
+            emitCommitted(pb, width: w, height: h, changed: changed, area: area, captured: captured, grid: grid)
+            return
+        }
+        switch pacer.onSample(changed: changed != nil, now: currentTime, lastSent: lastSent,
+                              lastAttempt: lastEmitAttempt, heartbeat: options.heartbeat,
+                              captured: captured, afterHold: afterHold) {
+        case .sendNow:
+            cancelPending()
+            emitCommitted(pb, width: w, height: h, changed: changed ?? [], area: area, captured: captured, grid: grid)
+        case .deferUntil(let delay):
+            // Never retain an unmasked pixel buffer across frames; only record a
+            // recapture intent, and do not arm one while frames are held.
+            if lastHold != nil {
+                cancelPending()
+                return
+            }
+            if var existing = trailing {
+                existing.observedAt = captured
+                trailing = existing
+            } else {
+                trailing = TrailingIntent(observedAt: captured)
+            }
+            schedulePendingFlush(after: delay)
+        case .skip(let clearPending):
+            if clearPending { cancelPending() }
+        }
+    }
+
+    private func emitCommitted(_ pb: CVPixelBuffer, width: Int, height: Int, changed: [Int],
+                               area: DisplayGeometry, captured: Double?, grid: [UInt8],
+                               quality: Double? = nil) {
+        let before = seq
+        lastEmitAttempt = now()
+        let lumaGrid = FrameLumaGrid(cols: FrameGate.cols, rows: FrameGate.rows, width: width, height: height, samples: grid)
+        emit(pb, width: width, height: height, changed: changed, area: area, captured: captured,
+             lumaGrid: lumaGrid, quality: quality)
+        // Advance the diff baseline only when a real change was actually sent so
+        // heartbeats preserve gradual drift and held frames retry on the next sample.
+        if seq != before && !changed.isEmpty { gate.commit(grid) }
     }
 
     func heartbeatIfDue(_ pb: CVPixelBuffer, area: DisplayGeometry, captured: Double? = nil) {
-        guard clock.now() - lastSent >= options.heartbeat else { return }
-        emit(pb, width: CVPixelBufferGetWidth(pb), height: CVPixelBufferGetHeight(pb), changed: [], area: area, captured: captured)
+        let currentTime = now()
+        let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
+        if !skydiveSampling {
+            guard currentTime - lastSent >= options.heartbeat else { return }
+            lastEmitAttempt = currentTime
+            emit(pb, width: w, height: h, changed: [], area: area, captured: captured)
+            return
+        }
+        if pacer.consumeIdleBoundary(now: currentTime, captured: captured) {
+            cancelPending()
+            if let grid = sampleGrid(pb, width: w, height: h) {
+                let changed = gate.diff(grid, width: w, height: h) ?? []
+                emitCommitted(pb, width: w, height: h, changed: changed, area: area, captured: captured, grid: grid)
+            } else {
+                lastEmitAttempt = currentTime
+                emit(pb, width: w, height: h, changed: [], area: area, captured: captured)
+            }
+            return
+        }
+        let recentAttempt = max(lastSent, lastEmitAttempt)
+        let paceElapsed = recentAttempt < 0 ? Double.infinity : max(0, currentTime - recentAttempt)
+        guard paceElapsed >= skydiveMinSendInterval else { return }
+        if trailing != nil {
+            cancelPending()
+            if let grid = sampleGrid(pb, width: w, height: h) {
+                if let changed = gate.diff(grid, width: w, height: h) {
+                    pacer.noteSent(captured: captured)
+                    if !pacer.hasActionBoundary { cancelActionFallback() }
+                    emitCommitted(pb, width: w, height: h, changed: changed, area: area, captured: captured, grid: grid)
+                    return
+                }
+                if currentTime - lastSent >= options.heartbeat {
+                    emitCommitted(pb, width: w, height: h, changed: [], area: area, captured: captured, grid: grid)
+                }
+                return
+            }
+        }
+        guard currentTime - lastSent >= options.heartbeat else { return }
+        lastEmitAttempt = currentTime
+        emit(pb, width: w, height: h, changed: [], area: area, captured: captured)
     }
 
     func emit(_ pb: CVPixelBuffer, width: Int, height: Int, changed: [Int]?, area: DisplayGeometry, captured: Double? = nil,
-              lumaGrid: FrameLumaGrid? = nil) {
+              lumaGrid: FrameLumaGrid? = nil, quality: Double? = nil) {
         guard !stopped else { return }
+        let jpegQuality = quality ?? options.jpegQuality
         let jpeg: Data?
         var windows: Int?
+        var tileDiff: TileDiffResult?
         if options.guardsFrames {
             // Private mode: only while the bound process instance is
             // alive, and only the pixels inside its own window rectangles,
             // whatever the capture filter returned. No window here: send nothing.
             guard let id = bound, boundAlive(id), let fields = maskFields(.app(id.pid)) else { return }
+            let rects = CaptureSource.maskRects(windows: appWindows(id.pid), mapping: Mapping(shotW: width, shotH: height, display: area))
+            guard !rects.isEmpty else { return }
+            framesEncoded += 1
             let image = Self.redacted(CIImage(cvPixelBuffer: pb), fields: fields, width: width, height: height, area: area)
-            guard let out = Self.maskedJPEG(image, windows: appWindows(id.pid),
-                                            width: width, height: height, area: area, quality: options.jpegQuality, context: ci)
-            else { return }
-            windows = out.windows
-            jpeg = out.jpeg
+            guard let out = Self.jpeg(Self.masked(image, rects: rects, height: height), quality: jpegQuality, context: ci) else { return }
+            windows = rects.count
+            jpeg = out
             // The process may have exited while encoding: drop the frame.
             guard boundAlive(id) else { return }
+            if options.emitTileGrid {
+                let redacted = TilePixelRect.redactedRects(fields: fields, width: width, height: height, area: area)
+                let allowed = TilePixelRect.allowedRects(rects: rects, width: width, height: height)
+                tileDiff = tileDiffer.compute(pb, width: width, height: height, redacted: redacted, allowed: allowed)
+            }
         } else {
             guard let fields = maskFields(.screen(front: Apps.frontmost?.processIdentifier)) else { return }
+            framesEncoded += 1
             let image = Self.redacted(CIImage(cvPixelBuffer: pb), fields: fields, width: width, height: height, area: area)
-            jpeg = Self.jpeg(image, quality: options.jpegQuality, context: ci)
+            jpeg = Self.jpeg(image, quality: jpegQuality, context: ci)
+            if options.emitTileGrid, jpeg != nil, !stopped {
+                let redacted = TilePixelRect.redactedRects(fields: fields, width: width, height: height, area: area)
+                tileDiff = tileDiffer.compute(pb, width: width, height: height, redacted: redacted, allowed: nil)
+            }
             if options.makePreview, let jpeg, !stopped {
                 let ratio = min(1, 480 / Double(max(width, height)))
                 let small = image.transformed(by: CGAffineTransform(scaleX: ratio, y: ratio))
@@ -761,13 +1246,13 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                     preview = (data, cg.width, cg.height)
                 }
                 send(jpeg, width: width, height: height, changed: changed, area: area, windows: windows,
-                     captured: captured, preview: preview, lumaGrid: lumaGrid)
+                     captured: captured, preview: preview, lumaGrid: lumaGrid, tileDiff: tileDiff)
                 return
             }
         }
         guard let jpeg, !stopped else { return }
         send(jpeg, width: width, height: height, changed: changed, area: area, windows: windows, captured: captured,
-             lumaGrid: lumaGrid)
+             lumaGrid: lumaGrid, tileDiff: tileDiff)
     }
 
     /// True while the bound process still runs under its pid. Once it exits
@@ -831,14 +1316,18 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func send(_ jpeg: Data, width: Int, height: Int, changed: [Int]?, area: DisplayGeometry, windows: Int?, captured: Double? = nil,
-              preview: (Data, Int, Int)? = nil, lumaGrid: FrameLumaGrid? = nil) {
+              preview: (Data, Int, Int)? = nil, lumaGrid: FrameLumaGrid? = nil, tileDiff: TileDiffResult? = nil) {
         seq &+= 1
-        let ts = clock.now()
+        let ts = now()
         lastSent = ts
+        if let captured { newestProvenCapture = max(newestProvenCapture, captured) }
+        deliveryFloor = max(deliveryFloor, captured ?? ts)
         framesSent += 1
+        if let tileDiff { tileDiffer.commit(tileDiff) }
         onFrame(CapturedFrame(jpeg: jpeg, seq: seq, ts: ts, width: width, height: height, display: area, changedRect: changed,
                               cropped: area != fullDisplay, windows: windows, captured: captured, preview: preview,
-                              lumaGrid: lumaGrid))
+                              lumaGrid: lumaGrid, tileGrid: tileDiff?.base64RGB,
+                              tileDiffRatio: tileDiff?.lumaChangeRatio, tileRGBDiffRatio: tileDiff?.rgbChangeRatio))
     }
 
     static func jpeg(_ pb: CVPixelBuffer, quality: Double, context: CIContext) -> Data? {

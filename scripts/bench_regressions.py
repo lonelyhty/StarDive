@@ -12,10 +12,11 @@ import math
 from pathlib import Path
 
 if __package__:
-    from . import bench_report
+    from . import bench_report, bench_semantic
     from .bench_compare import SPEED_CASES, unique_json_keys
 else:
     import bench_report
+    import bench_semantic
     from bench_compare import SPEED_CASES, unique_json_keys
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -41,10 +42,12 @@ def finite(raw):
     return v
 
 
+def decode(text):
+    return json.loads(text, object_pairs_hook=unique_json_keys, parse_constant=finite, parse_float=finite)
+
+
 def read(path):
-    return json.loads(
-        path.read_text(encoding="utf-8"), object_pairs_hook=unique_json_keys, parse_constant=finite, parse_float=finite
-    )
+    return decode(path.read_text(encoding="utf-8"))
 
 
 def require(condition, why):
@@ -218,6 +221,7 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--suite", type=Path, help="additional local result assertions")
     p.add_argument("--speech-controls", type=Path, help="verify a generated --compare-endpoints report")
+    p.add_argument("--semantic-index", type=Path, help="check a local calibrated v3 semantic benchmark index")
     args = p.parse_args(argv)
     try:
         checks = published(ROOT)
@@ -225,6 +229,9 @@ def main(argv=None):
             checks += speech_checks(read(args.speech_controls))
         if args.suite:
             checks += local_checks(args.suite)
+        if args.semantic_index:
+            payload = bench_semantic.index_payload(args.semantic_index.read_text(encoding="utf-8"))
+            checks += bench_semantic.semantic_checks(decode(payload))
         require(len({r["id"] for r in checks}) == len(checks), "duplicate check name")
     except (KeyError, TypeError, ValueError, AttributeError, OSError, OverflowError, RecursionError):
         p.error("cannot read report set or invalid regression suite")

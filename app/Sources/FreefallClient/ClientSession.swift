@@ -80,9 +80,9 @@ public struct SessionConfig {
     /// brain and the session without recording anything.
     public var blankFrames = false
     /// The model sees its own drawings in the frames (Settings > Drawings,
-    /// on by default). Full-screen capture only: Private mode frames never
-    /// hold the drawing layer.
-    public var drawingsVisible = true
+    /// off by default to prevent annotations from contaminating model frames).
+    /// Full-screen capture only: Private mode frames never hold the drawing layer.
+    public var drawingsVisible = false
     public init() {}
 }
 
@@ -109,6 +109,8 @@ public struct SessionEvents {
     public var task: (TaskUpdated) -> Void = { _ in }
     public var clock: (ClockReport) -> Void = { _ in }
     public var say: (String) -> Void = { _ in }
+    /// Structured clarification question with optional clickable choices (`say` with `kind == "question"`).
+    public var sayQuestion: ((String, [String]) -> Void)?
     /// Finder labels belong only in the local UI, never in speech or CLI logs.
     public var directoryClarification: ((String) -> Void)?
     public var error: (ErrorEvent) -> Void = { _ in }
@@ -128,6 +130,8 @@ public struct SessionEvents {
     public var frame: (CapturedFrame) -> Void = { _ in }
     public var liveState: (LiveState) -> Void = { _ in }
     public var skydiveStopped: () -> Void = {}
+    public var audioPauseSettled: () -> Void = {}
+    public var drainingTaskChanged: (Bool) -> Void = { _ in }
     public var liveTranscript: (LiveTranscript) -> Void = { _ in }
     public var liveActivity: (LiveActivity) -> Void = { _ in }
     public var axQuery: (AXQuery, Int, Double) -> Void = { _, _, _ in }  // (query, elements, ms)
@@ -148,6 +152,9 @@ public final class ClientSession {
     public var speakLive: Bool { didSet { if oldValue, !speakLive { flushVoice() } } }
     public var events = SessionEvents()
     public let clock = SessionClock()
+    /// Pure-memory five-gate client final-review fence executed before OS input
+    /// dispatch and screen annotation rendering.
+    public let finalReviewGate = FinalReviewGate()
     public let executor: Executor
     public let connection: BrainConnection
     public let overlay: OverlayController?
@@ -164,10 +171,11 @@ public final class ClientSession {
     private static let seedPCMBytesPerSecond = 24_000.0 * 2
     private var playbackEcho = PlaybackEcho()
     private var seedAudioUntil = 0.0
-    private var seedLive: Bool { LiveProviders.isSeedStream(live?.provider) }
+    private var effectiveLiveProvider: String? { live?.provider ?? drainingLiveProvider }
+    private var seedLive: Bool { LiveProviders.isSeedStream(effectiveLiveProvider) }
     // Hosted voice submits planner tasks. The presence of an open mic cannot
     // turn a planned folder gesture into an unchecked coordinate command.
-    private var hostedVoice: Bool { live?.provider == LiveProviders.raixisRealtime }
+    private var hostedVoice: Bool { effectiveLiveProvider == LiveProviders.raixisRealtime }
     private var seedActions: Bool { seedLive && !(hostedVoice && activeTaskID != nil) }
     private var liveBlocked: Bool {
         seedReply == .takingOver || seedReply == .interrupted || pendingLiveStops.contains {
@@ -240,12 +248,40 @@ public final class ClientSession {
     let work = DispatchQueue(label: "com.starixs.StarDive.exec")
     let axWork = DispatchQueue(label: "com.starixs.StarDive.ax")
     public private(set) var live: LiveState? {
-        didSet { if skipsElementTables { retireElementTables() } }
+        didSet {
+            if skipsElementTables { retireElementTables() }
+            syncSkydiveSampling()
+        }
     }
     // The brain processes these controls in order. Each tracked Live
     // request ends with one off, even when startup itself was refused.
     private var requestedLiveProvider: String?
     private var pendingLiveStops: [String] = []
+    /// Provider of a live agent whose mic was paused (`live.stop keep_task=true`)
+    /// while its already running task continues executing to completion.
+    private var drainingLiveProvider: String?
+    /// True once the brain explicitly declared `live.state(on: false, task_active: true)`,
+    /// so intermediate `Listening` labels clear one-shot click/held state without ending
+    /// the draining session before `live.state(on: false, task_active: false)`.
+    private var drainingExplicit = false
+    /// Remembered briefly after an audio-only pause so an in-flight `Working`
+    /// label arriving immediately after `stopLive(keepTask: true)` keeps
+    /// Skydive/Seed execution semantics (`LocalAXGuard`, `after_click`, ink).
+    private var lastAudioPausedProvider: String?
+    private var pendingAudioPauses: [String] = []
+    public var hasDrainingLive: Bool { drainingLiveProvider != nil }
+    public var hasExplicitDrainingTask: Bool { drainingLiveProvider != nil && drainingExplicit }
+
+    private func setDraining(provider: String?, explicit: Bool) {
+        let wasExplicit = hasExplicitDrainingTask
+        drainingLiveProvider = provider
+        drainingExplicit = provider != nil && explicit
+        syncSkydiveSampling()
+        let isExplicit = hasExplicitDrainingTask
+        if isExplicit != wasExplicit {
+            events.drainingTaskChanged(isExplicit)
+        }
+    }
     // Sequence numbers only. Never keep approval audio or reuse it across cards.
     private var decisionAudio: Set<UInt32> = []
     /// Whether the app's microphone is capturing right now (push to talk
@@ -256,7 +292,13 @@ public final class ClientSession {
     public var acceptsLiveCaption: (() -> Bool)?
     lazy var voice: any LiveVoiceOutput = VoicePlayer()
     private var reports = ClientStateReports()
-    var lastFocus: (role: String, title: String, context: String)?
+    // Reports are sampled every 500 ms. An earlier focus is a hint only
+    // for one sampling interval plus scheduling slack.
+    static let focusHintLifetime = 0.75
+    var lastFocusReadAt: Double?
+    var lastFocus: (role: String, title: String, context: String)? {
+        didSet { lastFocusReadAt = lastFocus == nil ? nil : clock.now() }
+    }
     var lastFocusAfter: String?  // the last command run when `lastFocus` was read
     var seenCmds = SeenCommands()  // each cmd_id runs once per session
     var readingFocus = false
@@ -285,10 +327,54 @@ public final class ClientSession {
         return (win, owner.map { SecureFields.rects(pid: $0) } ?? [])
     }
 
-    private var skydive: Bool { LiveProviders.isSkydive(live?.provider) }
+    private var hasActiveLiveWork: Bool {
+        planning || busy || inputUnfinished || activeTaskID != nil || seedResponding || overlay?.model.confirm != nil
+    }
+    private var skydive: Bool { LiveProviders.isSkydive(effectiveLiveProvider) }
+    private var skydiveSamplingActive: Bool {
+        guard config.linkedDisplays == nil && !closed else { return false }
+        if LiveProviders.isSkydive(live?.provider) { return true }
+        return LiveProviders.isSkydive(drainingLiveProvider) && (drainingExplicit || hasActiveLiveWork)
+    }
+    // Paused typed Qwen turns use the same direct bridge without opening
+    // a live microphone. Epoch and sensitive intent travel on the command.
+    private func needsDirectReview(_ cmd: WireCommand) -> Bool {
+        skydive || cmd.epoch != nil || cmd.sensitive_intent == true
+    }
+
+    private func syncSkydiveSampling() {
+        guard config.linkedDisplays == nil else { return }
+        capturer?.setSkydiveSampling(skydiveSamplingActive)
+    }
     private var localReview: (id: String, resolve: (Bool) -> Void)?
-    var readClickTarget: (CGPoint) -> AXTargetSnapshot? = LocalAXGuard.systemAXRead
-    var readAppClickTarget: (pid_t, CGPoint) -> AXTargetSnapshot? = LocalAXGuard.appAXRead
+    var readClickOutcome: (CGPoint) -> AXReadOutcome = LocalAXGuard.systemAXReadOutcome
+    var readAppClickOutcome: (pid_t, CGPoint) -> AXReadOutcome = LocalAXGuard.appAXReadOutcome
+    var readFocusedOutcome: () -> AXReadOutcome = LocalAXGuard.systemFocusedOutcome
+    var readAppFocusedOutcome: (pid_t) -> AXReadOutcome = LocalAXGuard.appFocusedOutcome
+    var readClickTarget: (CGPoint) -> AXTargetSnapshot? = LocalAXGuard.systemAXRead {
+        didSet {
+            let reader = readClickTarget
+            readClickOutcome = { reader($0).map(AXReadOutcome.resolved) ?? .empty }
+        }
+    }
+    var readAppClickTarget: (pid_t, CGPoint) -> AXTargetSnapshot? = LocalAXGuard.appAXRead {
+        didSet {
+            let reader = readAppClickTarget
+            readAppClickOutcome = { reader($0, $1).map(AXReadOutcome.resolved) ?? .empty }
+        }
+    }
+    var readFocusedTarget: () -> AXTargetSnapshot? = LocalAXGuard.systemFocusedTarget {
+        didSet {
+            let reader = readFocusedTarget
+            readFocusedOutcome = { reader().map(AXReadOutcome.resolved) ?? .empty }
+        }
+    }
+    var readAppFocusedTarget: (pid_t) -> AXTargetSnapshot? = LocalAXGuard.appFocusedTarget {
+        didSet {
+            let reader = readAppFocusedTarget
+            readAppFocusedOutcome = { reader($0).map(AXReadOutcome.resolved) ?? .empty }
+        }
+    }
 
     public convenience init(config: SessionConfig, overlay: OverlayController? = nil) {
         self.init(config: config, overlay: overlay, poster: nil)
@@ -364,11 +450,13 @@ public final class ClientSession {
         if config.onDeviceSpeech != nil { c.append("audio.fallback_id") }
         if supportsSingleWindow { c.append("input.single_window") }
         if supportsScreenDirectory { c += ["ax.directory", "ax.directory.local", "ax.directory.window"] }
+        if config.captureEnabled && config.linkedDisplays == nil { c += ["frame.inspect", "vision.tile_grid"] }
         if config.seedDirect { c.append("seed.direct") }
         if config.seedJev { c.append("seed.jev") }
         if linkedSelection != nil { c += ["live.shared-displays", "screen.segments.v1"] }
         if overlay != nil {
             c.append("draw")
+            c.append("ink.norm1000")
             if config.drawingsVisible && config.captureMode == .screen && !config.isPrivate { c.append("draw.visible") }
         }
         return c
@@ -384,6 +472,16 @@ public final class ClientSession {
 
     public func start() {
         KeyboardLayout.shared.warmUp()
+        start(installTap: { $0.start() }) {
+            connection.connect()
+            bindOverlay()
+            installCrashRelease()
+        }
+    }
+
+    /// Keep the actual session callbacks testable without installing an
+    /// OS event tap, connecting a socket, or requesting permissions.
+    func start(installTap: (UserInputTap) -> Bool, ready: () -> Void) {
         connection.onOpen = { [weak self] in self?.opened() }
         connection.onEvent = { [weak self] in self?.handle($0) }
         connection.onMedia = { [weak self] in self?.receiveMedia($0) }
@@ -397,13 +495,12 @@ public final class ClientSession {
             t.tolerance = config.takeoverTolerance
             t.agentBusy = { [weak self] in self?.acceptsTakeover ?? false }
             t.onDecision = { [weak self] d, input in
-                if self?.isReviewInteraction(d, input) == true { return }
-                DispatchQueue.main.async { self?.userInput(d) }
+                self?.handleTapDecision(d, input)
             }
             t.onEscape = { [weak self] in
                 DispatchQueue.main.async { self?.escapePressed() }
             }
-            if !t.start() {
+            if !installTap(t) {
                 if config.mode == .drive {
                     events.disconnected("Drive requires Input Monitoring")
                     return
@@ -414,9 +511,7 @@ public final class ClientSession {
         } else {
             events.log("input tap off for this session")
         }
-        connection.connect()
-        bindOverlay()
-        installCrashRelease()
+        ready()
     }
 
     private func flushVoice() {
@@ -427,7 +522,7 @@ public final class ClientSession {
 
     func receiveMedia(_ frame: MediaFrame) {
         guard mayTalk, frame.kind == .voice, !liveBlocked, seedReply != .manual, seedReply != .playbackCanceled,
-              live != nil, live?.provider != LiveProviders.raixisSkydive, speakLive, !stopped,
+              live != nil, !skydive, speakLive, !stopped,
               overlay?.model.confirm?.voice != true else { return }
         if seedLive {
             seedAudioUntil = max(clock.now(), seedAudioUntil) + Double(frame.payload.count) / Self.seedPCMBytesPerSecond
@@ -461,6 +556,13 @@ public final class ClientSession {
     }
 
     public func close() {
+        pendingMuteModifierWork?.cancel()
+        pendingMuteModifierWork = nil
+        exemptReleaseCapWork?.cancel()
+        exemptReleaseCapWork = nil
+        exemptShortcutAwaitingModifierRelease = false
+        muteModifierHoldActive = false
+        muteModifierSuppressedUntil = 0
         closed = true
         guidePointsEnabled = false
         canDiscardAudio = false
@@ -472,10 +574,15 @@ public final class ClientSession {
         linkedCapture = nil
         Self.clearCurrentIf(self)
         if live != nil { flushVoice() }
+        setDraining(provider: nil, explicit: false)
+        lastAudioPausedProvider = nil
+        pendingAudioPauses.removeAll()
         if seedLive {
             live = nil
             awaitingManualInput = false
             seedReply = .idle
+        } else if skydive {
+            live = nil
         }
         connection.onMedia = nil
         connection.onEvent = nil
@@ -643,6 +750,10 @@ public final class ClientSession {
 
     private func invalidateSharedSurface(_ epoch: UUID = UUID()) {
         windowProofs.removeAll()
+        lastFocus = nil
+        lastFocusAfter = nil
+        linkedFocusPID = nil
+        reports.discardRead()
         invalidThrough = history.latest?.seq
         generationLock.withLock { _surfaceEpoch = epoch }
         if skydive { overlay?.model.clearInk() }
@@ -712,14 +823,23 @@ public final class ClientSession {
         let c = ScreenCapturer(options: configCapture(), clock: clock) { [weak self] f in
             DispatchQueue.main.async {
                 guard let self, self.captureEpoch == epoch, let source = self.capturer else { return }
+                guard !self.screensAsleep else { return }
                 // Compare the actual crop to current Quartz geometry. The
                 // capture worker may already be retargeting a private window.
-                let screens = self.inventory()?.geometries ?? []
+                let topology = self.inventory()
+                let screens = topology?.geometries ?? []
                 guard let screen = screens.first(where: { $0.id == f.display.id }),
                       ScreenCapturer.validRegion(f.display, capturedOn: screen, active: screens),
                       self.config.isPrivate || (source.options.displayID == f.display.id && screen == f.display) else {
-                    if self.config.isPrivate { self.retireDisplay() }
-                    else { self.endDisplaySharing("display_changed") }
+                    if self.config.isPrivate {
+                        self.retireDisplay()
+                    } else if topology == nil || topology?.members[f.display.id]?.sleeping == true {
+                        // Lid close / display sleep / mid-reconfiguration: drop this
+                        // late frame and let captureStopped + screensWoke recover.
+                        return
+                    } else {
+                        self.endDisplaySharing("display_changed")
+                    }
                     return
                 }
                 self.noteScreenFrame(f)
@@ -733,6 +853,7 @@ public final class ClientSession {
             }
         }
         c.seq = max(c.seq, lastFrameSeq)
+        if skydiveSamplingActive { c.setSkydiveSampling(true) }
         return c
     }
 
@@ -784,7 +905,9 @@ public final class ClientSession {
     var captureRestart: DispatchWorkItem?
     /// The displays sleep: a capture cannot start until they wake.
     var screensAsleep = false
+    private var wakeRestartScheduled = false
     private var screenObservers: [NSObjectProtocol] = []
+    private var screenObserverCenter: NotificationCenter?
 
     /// One second after the first stop in a row, doubling up to 30 seconds.
     static func captureRestartDelay(after restarts: Int) -> TimeInterval {
@@ -803,6 +926,12 @@ public final class ClientSession {
             return
         }
         guard captureRestart == nil else { return }
+        if screensAsleep {
+            capturing = false
+            captureRestarts = max(captureRestarts, 1)
+            events.log("capture: waiting for the displays to wake")
+            return
+        }
         scheduleCaptureRestart(of: source, why: "capture: stopped by the system")
     }
 
@@ -817,13 +946,17 @@ public final class ClientSession {
     func cancelCaptureRestart() {
         captureRestart?.cancel()
         captureRestart = nil
+        wakeRestartScheduled = false
     }
 
     private func stopCaptureRetries() {
         cancelCaptureRestart()
-        (appObservers + screenObservers).forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
+        appObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
         appObservers.removeAll()
+        let center = screenObserverCenter ?? NSWorkspace.shared.notificationCenter
+        screenObservers.forEach { center.removeObserver($0) }
         screenObservers.removeAll()
+        screenObserverCenter = nil
     }
 
     /// A frame got through: the last interruption is over, and the next one
@@ -859,17 +992,34 @@ public final class ClientSession {
     /// A restart while the displays sleep fails (there is nothing to capture),
     /// and the system stops no stream when they wake. So: know when they
     /// sleep, and restart as soon as they wake.
-    func watchScreens() {
+    func watchScreens(center: NotificationCenter = NSWorkspace.shared.notificationCenter) {
         guard screenObservers.isEmpty else { return }
-        let ws = NSWorkspace.shared.notificationCenter
+        screenObserverCenter = center
         screenObservers = [
-            ws.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
-                DispatchQueue.main.async { self?.screensAsleep = true }
+            center.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.screensSlept()
             },
-            ws.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
-                DispatchQueue.main.async { self?.screensWoke() }
+            center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.screensSlept()
+            },
+            center.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.screensWoke()
+            },
+            center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.screensWoke()
             },
         ]
+    }
+
+    /// Displays or the Mac entered sleep: drop late frames and defer any
+    /// pending capture restart until wake.
+    func screensSlept() {
+        screensAsleep = true
+        wakeRestartScheduled = false
+        if captureRestart != nil {
+            cancelCaptureRestart()
+            capturing = false
+        }
     }
 
     /// The displays woke: a capture the system stopped, waiting or failed,
@@ -877,7 +1027,9 @@ public final class ClientSession {
     func screensWoke() {
         screensAsleep = false
         guard captureRestarts > 0, captureRestart != nil || !capturing, let c = capturer else { return }
+        if captureRestart != nil && wakeRestartScheduled { return }
         scheduleCaptureRestart(of: c, after: 1, why: "capture: the displays woke")
+        wakeRestartScheduled = captureRestart != nil
     }
 
     private var lastCaptureFailure: String?
@@ -950,6 +1102,16 @@ public final class ClientSession {
         ]
     }
 
+    private var recordingDisplay: UInt32?
+
+    /// A manual recorder and this session must make a single pointer-screen
+    /// choice, including when the recorder starts before the first frame.
+    public func pinDisplayForRecording() -> UInt32? {
+        guard config.captureEnabled, config.captureMode == .screen, config.linkedDisplays == nil else { return nil }
+        recordingDisplay = configCapture().displayID
+        return recordingDisplay
+    }
+
     func configCapture(pointerDisplay: () -> UInt32? = { Displays.containing(Displays.pointer)?.id }) -> CaptureOptions {
         var o = config.capture
         if o.targetApp == nil { o.targetApp = config.targetApp }
@@ -957,7 +1119,7 @@ public final class ClientSession {
         if o.mode == .screen {
             // “Pointer screen at start” selects once. A restart must wait for
             // that display if missing, even if the pointer moved during sleep.
-            o.displayID = config.sharedDisplayID ?? capturer?.options.displayID ?? pointerDisplay() ?? o.displayID
+            o.displayID = config.sharedDisplayID ?? capturer?.options.displayID ?? recordingDisplay ?? pointerDisplay() ?? o.displayID
         }
         return o
     }
@@ -1047,12 +1209,14 @@ public final class ClientSession {
     /// `replay: true` (History's replay) asks the brain to start it as a
     /// model task: the title may be model text, so it is never remembered.
     @discardableResult
-    public func sendText(_ text: String, replay: Bool = false, references: GuidePoints? = nil) -> Bool {
+    public func sendText(_ text: String, replay: Bool = false, references: GuidePoints? = nil,
+                         liveProvider: String? = nil) -> Bool {
         if let references, replay || !guidePointsEnabled || references.seq != lastFrameSeq || framesHeld != nil { return false }
-        var request = InputTextAppend(text: text, replay: replay ? true : nil)
+        var request = InputTextAppend(text: text, replay: replay ? true : nil, liveProvider: replay ? nil : liveProvider)
         request.guide_points = references
         resumeManualInput()
         send(EventType.inputTextAppend, request)
+        if skydiveSamplingActive { capturer?.noteSkydiveBoundary() }
         return true
     }
 
@@ -1180,6 +1344,16 @@ public final class ClientSession {
         }
     }
 
+    /// Discard in-flight live microphone audio (e.g. before sleep, double-Esc,
+    /// or idle silence pause) without cancelling any running task.
+    public func discardLiveAudio() {
+        invalidateTalk()
+        flushVoice()
+        if canDiscardAudio {
+            send(EventType.inputAudioEnd, ["discard": true])
+        }
+    }
+
     /// Push to talk released. Carries the pointer at that moment, so a spoken
     /// "click" (an instant command) lands where the user points. Typed text
     /// carries none: the pointer is then on the popover, not on the app.
@@ -1205,6 +1379,7 @@ public final class ClientSession {
             pointer = .init(x: p.x.rounded(), y: p.y.rounded())
         }
         send(EventType.inputAudioEnd, End(pointer: pointer, guide_points: references), id: id)
+        if skydiveSamplingActive { capturer?.noteSkydiveBoundary() }
         return true
     }
 
@@ -1259,12 +1434,16 @@ public final class ClientSession {
             guard provider == LiveProviders.qwenDirect, canRecordSkydive else { return }
         }
         // Switching to continuous audio retires a delayed push-to-talk retry.
+        // Keep drainingLiveProvider intact until live.state(on: true) lands so
+        // in-flight commands never lose LocalAXGuard / after_click / sampling
+        // semantics during the resume RTT window.
         invalidateTalk()
         resumeInput()
+        lastAudioPausedProvider = nil
         if mayTalk, LiveProviders.isDoubao(provider) || LiveProviders.isSeedStream(provider) || LiveProviders.isSkydive(provider) {
             requestedLiveProvider = provider
         }
-        let speak = provider != LiveProviders.raixisSkydive && (LiveProviders.isDoubao(provider) ? speaksDoubaoReplies : speakLive)
+        let speak = !LiveProviders.isSkydive(provider) && (LiveProviders.isDoubao(provider) ? speaksDoubaoReplies : speakLive)
         send(EventType.liveStart, LiveStart(provider: provider, speak: speak, record_replay: recordReplay ? true : nil))
     }
 
@@ -1275,22 +1454,56 @@ public final class ClientSession {
         seedReply = .idle
     }
 
-    public func stopLive() {
-        if skydive || LiveProviders.isSkydive(requestedLiveProvider) { halt(nack: nil) }
+    public func stopLive(keepTask: Bool = false) {
+        if keepTask {
+            decisionAudio.removeAll()
+            let provider = requestedLiveProvider ?? live?.provider
+            let taskActive = hasActiveLiveWork
+            let wasSpokenLive = LiveProviders.isDoubao(live?.provider) || seedLive || skydive
+            if let provider {
+                setDraining(provider: taskActive ? provider : nil, explicit: false)
+                lastAudioPausedProvider = provider
+                pendingAudioPauses.append(provider)
+                requestedLiveProvider = nil
+            }
+            if wasSpokenLive { stopSpeaking() }
+            // Clear live for every provider (including generic Gemini/OpenAI)
+            // because pendingAudioPauses consumes the incoming live.state(on: false).
+            live = nil
+            if !taskActive, LiveProviders.isSeedStream(provider) {
+                awaitingManualInput = false
+                seedReply = .idle
+            }
+            send(EventType.liveStop, LiveStop(keepTask: true))
+            flushVoice()
+            syncSkydiveSampling()
+            return
+        }
+        let wasSkydive = skydive || LiveProviders.isSkydive(requestedLiveProvider)
+        let stopProvider = requestedLiveProvider ?? live?.provider ?? drainingLiveProvider
+        let wasSpokenLive = LiveProviders.isDoubao(effectiveLiveProvider) || seedLive || skydive
+        if !pendingAudioPauses.isEmpty {
+            // Migrate unacknowledged audio-pause acks so late `on: false` frames
+            // cannot kill a subsequent `startLive`.
+            pendingLiveStops.append(contentsOf: pendingAudioPauses)
+            pendingAudioPauses.removeAll()
+        }
+        if wasSkydive { halt(nack: nil) }
         endSeedReply()
         decisionAudio.removeAll()
         // An in-flight command can still arrive after halt() cleared the queue.
         // Keep it blocked until this run's off acknowledgement.
-        if let provider = requestedLiveProvider ?? (skydive ? live?.provider : nil) {
+        if let provider = stopProvider {
             pendingLiveStops.append(provider)
             requestedLiveProvider = nil
         }
-        if LiveProviders.isDoubao(live?.provider) || seedLive || skydive {
-            stopSpeaking()
-            live = nil
-        }
-        send(EventType.liveStop, [String: String]())
+        if wasSpokenLive { stopSpeaking() }
+        live = nil
+        setDraining(provider: nil, explicit: false)
+        lastAudioPausedProvider = nil
+        send(EventType.liveStop, LiveStop())
         flushVoice()
+        syncSkydiveSampling()
     }
 
     private var userDirectoryTask = false
@@ -1486,8 +1699,13 @@ public final class ClientSession {
     func recordFrame(_ f: CapturedFrame) {
         captureRecovered()
         lastFrameSeq = max(lastFrameSeq, f.seq)
-        if latest != f.mapping { invalidateSharedSurface() }
-        history.record(seq: f.seq, ts: f.ts, changedRect: f.changedRect, grid: f.lumaGrid)
+        // Only invalidate when the shared display or crop geometry actually changes;
+        // a high-res inspect snapshot and a cruise frame share the same display surface.
+        if let current = latest, current.display != f.mapping.display {
+            invalidateSharedSurface()
+        }
+        history.record(seq: f.seq, ts: f.ts, changedRect: f.changedRect, grid: f.lumaGrid,
+                       captured: f.captured, display: f.display)
         frames[f.seq] = f.mapping
         if frames.count > 64, let oldest = frames.keys.min() { frames[oldest] = nil }
         latest = f.mapping
@@ -1707,6 +1925,7 @@ public final class ClientSession {
             let preview = previewFrame.flatMap { seq in identity.map { InitialTextFocus(frame: seq, app: $0) } }
             currentPreview = preview
             let ticket = generation
+            let surface = surfaceEpoch
             let session = sessionID
             DispatchQueue.global(qos: .utility).async { [weak self] in
                 let scoped = self?.executor.acceptsLinkedKey(app?.processIdentifier) == true
@@ -1714,8 +1933,10 @@ public final class ClientSession {
                 DispatchQueue.main.async {
                     guard let self else { return }
                     self.readingFocus = false
-                    guard self.generation == ticket, self.sessionID == session else { return }
+                    guard self.generation == ticket, self.sessionID == session,
+                          self.surfaceEpoch == surface else { return }
                     self.lastFocus = f
+                    self.lastFocusReadAt = f == nil ? nil : began
                     self.linkedFocusPID = scoped ? app?.processIdentifier : nil
                     self.lastFocusAfter = after
                     self.reports.read(started: began, app: identity)
@@ -1791,6 +2012,9 @@ public final class ClientSession {
                 // The first response can take seconds. A confirmation
                 // is waiting for the user to click or type.
                 planning = l.label == "Thinking" || l.label == "Working"
+                if planning, live == nil, drainingLiveProvider == nil, let paused = lastAudioPausedProvider {
+                    setDraining(provider: paused, explicit: false)
+                }
                 if l.label == "Paused" || l.label == "Listening" {
                     if l.label == "Paused" {
                         // A local stop already discarded its recording. Its acknowledgement
@@ -1803,13 +2027,24 @@ public final class ClientSession {
                             speechGeneration = UUID()
                         }
                     }
+                    if live == nil, (l.label == "Paused" || !drainingExplicit) {
+                        let finishedDraining = drainingLiveProvider
+                        setDraining(provider: nil, explicit: false)
+                        lastAudioPausedProvider = nil
+                        if finishedDraining == LiveProviders.qwenDirect
+                            && !pendingLiveStops.contains(LiveProviders.qwenDirect)
+                            && !pendingAudioPauses.contains(LiveProviders.qwenDirect)
+                            && requestedLiveProvider != LiveProviders.qwenDirect {
+                            events.skydiveStopped()
+                        }
+                    }
                     ordinaryTakeover = false
                     halt(nack: nil)
                 }
                 // A Paused acknowledgement restores the local hint without changing the label event.
                 if stopped && l.label == AgentLabel.paused.rawValue {
                     showStoppedHint()
-                } else {
+                } else if !(live == nil && drainingExplicit && l.label == "Listening") {
                     overlay?.model.setLabel(Self.shownLabel(l.label, microphoneOpen: microphoneCapturing), detail: l.detail)
                 }
                 events.label(l)
@@ -1833,7 +2068,15 @@ public final class ClientSession {
                 }
                 queue += fresh.map { cmd in
                     var w = cmd
+                    let guarded = w.single_window != nil || w.private_click_seq != nil || w.after_click != nil
                     if w.frame_seq == nil && w.single_window == nil { w.frame_seq = c.frame_seq }
+                    if !guarded {
+                        if w.frame_ts == nil { w.frame_ts = c.frame_ts }
+                        if w.epoch == nil { w.epoch = c.epoch }
+                    }
+                    // A command can tighten a batch policy, never relax it.
+                    if c.readonly_mode == true { w.readonly_mode = true }
+                    if c.sensitive_intent == true { w.sensitive_intent = true }
                     return w
                 }
                 pump()
@@ -1857,7 +2100,9 @@ public final class ClientSession {
         case EventType.say:
             readingAnswerID = nil
             guard !liveBlocked else { return }
-            if let s = try? env.payload(SayEvent.self) { say(s.text) }
+            if let s = try? env.payload(SayEvent.self) {
+                say(s.text, question: s.kind == "question", options: s.options ?? [])
+            }
         case EventType.taskUpdated:
             readingAnswerID = nil
             if let t = try? env.payload(TaskUpdated.self) {
@@ -1883,31 +2128,126 @@ public final class ClientSession {
             }
         case EventType.axQuery:
             if let q = try? env.payload(AXQuery.self) { answerAX(q) }
+        case EventType.frameRequest:
+            if !stopped, !closed, framesHeld == nil, let req = try? env.payload(FrameRequest.self) {
+                capturer?.requestInspectSnapshot(maxEdge: req.max_edge)
+            }
         case EventType.liveState:
             if let l = try? env.payload(LiveState.self) {
                 // A stopped run may still deliver its on/off pair after a restart.
                 if let provider = l.provider, let index = pendingLiveStops.firstIndex(of: provider) {
                     if !l.on {
                         pendingLiveStops.remove(at: index)
-                        if provider == LiveProviders.qwenDirect && !pendingLiveStops.contains(provider) {
+                        events.audioPauseSettled()
+                        if l.task_active != true
+                            && provider == LiveProviders.qwenDirect
+                            && !pendingLiveStops.contains(provider)
+                            && !pendingAudioPauses.contains(provider)
+                            && requestedLiveProvider != provider {
                             events.skydiveStopped()
                         }
                     }
                     return
                 }
-                if !l.on, l.provider == nil, !pendingLiveStops.isEmpty { return }
+                if let provider = l.provider, let index = pendingAudioPauses.firstIndex(of: provider) {
+                    if !l.on {
+                        pendingAudioPauses.remove(at: index)
+                        events.audioPauseSettled()
+                        if l.task_active == true {
+                            setDraining(provider: provider, explicit: true)
+                        } else if l.task_active == false || !hasActiveLiveWork {
+                            setDraining(provider: nil, explicit: false)
+                            lastAudioPausedProvider = nil
+                            if provider == LiveProviders.qwenDirect
+                                && !pendingLiveStops.contains(provider)
+                                && !pendingAudioPauses.contains(provider)
+                                && requestedLiveProvider != provider {
+                                events.skydiveStopped()
+                            }
+                        }
+                    }
+                    return
+                }
+                if !l.on, l.provider == nil, (!pendingLiveStops.isEmpty || !pendingAudioPauses.isEmpty) { return }
+                if !l.on, l.task_active == true {
+                    if requestedLiveProvider == nil {
+                        let provider = l.provider ?? drainingLiveProvider ?? lastAudioPausedProvider ?? live?.provider
+                        live = nil
+                        setDraining(provider: provider, explicit: provider != nil)
+                        flushVoice()
+                    }
+                    return
+                }
+                if !l.on, l.task_active == false, l.error == nil, live == nil {
+                    if let draining = drainingLiveProvider, l.provider == nil || l.provider == draining {
+                        let wasSkydive = LiveProviders.isSkydive(draining)
+                        let wasSeed = LiveProviders.isSeedStream(draining)
+                        if wasSeed {
+                            if !hostedVoice { halt(nack: nil) }
+                            awaitingManualInput = false
+                            seedReply = .idle
+                        } else if wasSkydive {
+                            halt(nack: nil)
+                        }
+                        planning = false
+                        setDraining(provider: nil, explicit: false)
+                        lastAudioPausedProvider = nil
+                        flushVoice()
+                        if !hasActiveLiveWork {
+                            overlay?.model.set(state: .idle)
+                        }
+                        if requestedLiveProvider == nil,
+                           draining == LiveProviders.qwenDirect,
+                           !pendingLiveStops.contains(draining),
+                           !pendingAudioPauses.contains(draining) {
+                            events.skydiveStopped()
+                        }
+                    }
+                    return
+                }
                 if let requestedLiveProvider {
                     guard l.provider == requestedLiveProvider || (!l.on && l.provider == nil) else { return }
                     if !l.on { self.requestedLiveProvider = nil }
+                } else if !l.on, let draining = drainingLiveProvider, l.provider == draining || l.provider == nil {
+                    // Unexpected disconnect while draining an audio-paused task: let it fall through to halt & notify.
                 } else if l.provider == LiveProviders.raixisSkydive || (l.on && LiveProviders.isSeedStream(l.provider)) {
                     return
                 }
-                if !l.on && LiveProviders.isDoubao(live?.provider) { stopSpeaking() }
-                if !l.on { endSeedReply() }
-                if skydive && (!l.on || l.provider != live?.provider) { halt(nack: nil) }
+                let wasSkydive = skydive
+                let wasDoubao = LiveProviders.isDoubao(effectiveLiveProvider)
+                let stoppedDraining = !l.on ? drainingLiveProvider : nil
+                if !l.on && wasDoubao { stopSpeaking() }
+                if !l.on {
+                    endSeedReply()
+                    if wasSkydive { halt(nack: nil) }
+                    setDraining(provider: nil, explicit: false)
+                    lastAudioPausedProvider = nil
+                } else if wasSkydive && l.provider != live?.provider && l.provider != drainingLiveProvider {
+                    halt(nack: nil)
+                }
+                // A keep_task pause clears live but the server can resume
+                // the exact same agent. Its old epoch floor must survive.
+                let resumedTask = drainingLiveProvider != nil && l.provider == drainingLiveProvider
+                    && l.audio_on == true && l.task_active != nil
+                if l.on && !resumedTask && (live == nil || live?.provider != l.provider) {
+                    finalReviewGate.resetEpochForNewLiveRun()
+                }
                 live = l.on ? l : nil
+                if l.on {
+                    setDraining(provider: nil, explicit: false)
+                    lastAudioPausedProvider = nil
+                }
                 if !l.on { flushVoice() }
-                overlay?.model.set(state: l.on && config.sendsMicrophone ? .listening : .idle)
+                syncSkydiveSampling()
+                if !l.on, stoppedDraining == LiveProviders.qwenDirect,
+                   !pendingLiveStops.contains(LiveProviders.qwenDirect),
+                   !pendingAudioPauses.contains(LiveProviders.qwenDirect),
+                   requestedLiveProvider != LiveProviders.qwenDirect {
+                    events.skydiveStopped()
+                }
+                if !hasActiveLiveWork {
+                    overlay?.model.set(state: l.on && config.sendsMicrophone ? .listening : .idle)
+                }
                 if let e = l.error { overlay?.model.showError(e) }
                 events.liveState(l)
             }
@@ -1918,9 +2258,12 @@ public final class ClientSession {
                     receiveSpokenDecision(t)
                     return
                 }
-                if t.role == "user", t.final == true { linkedCapture?.prioritize(t.text) }
+                if t.role == "user", t.final == true, t.after_reply != true {
+                    linkedCapture?.prioritize(t.text)
+                    if skydiveSamplingActive { capturer?.noteSkydiveBoundary() }
+                }
                 if t.role == "user" {
-                    if acceptsLiveCaption?() != false { overlay?.model.showLiveCaption(t.text) }
+                    if t.after_reply != true, acceptsLiveCaption?() != false { overlay?.model.showLiveCaption(t.text) }
                 } else {
                     overlay?.model.say(t.text)
                 }
@@ -1928,6 +2271,9 @@ public final class ClientSession {
             }
         case EventType.liveActivity:
             if let a = try? env.payload(LiveActivity.self) {
+                if skydiveSamplingActive, a.who == "user", !a.active {
+                    capturer?.noteSkydiveBoundary()
+                }
                 if a.manual_input == true {
                     // Stay muted until the next real voice reply. A manual
                     // command still goes through the normal confirmation gate.
@@ -1937,6 +2283,13 @@ public final class ClientSession {
                     }
                     awaitingManualInput = false
                     return
+                }
+                // ADR 0001: playback-only interruption (interrupted=true, cancel_actions=false)
+                // must only clear audio playback without fencing pending desktop actions.
+                if a.cancel_actions == true || (a.interrupted == true && a.cancel_actions != false) {
+                    // Activity does not carry an epoch. Invalidate old
+                    // captures now and learn the new floor from the wire.
+                    finalReviewGate.recordInterrupt(at: clock.now(), advanceEpoch: false)
                 }
                 if seedLive, a.who == "agent" {
                     if a.interrupted == true && a.cancel_actions == false && (config.seedDirect || hostedVoice) {
@@ -2059,27 +2412,49 @@ public final class ClientSession {
             o.model.clearInk()
             return
         }
-        guard !stopped, framesHeld == nil, let m = latest else { return }
+        guard !stopped, framesHeld == nil, let latest else { return }
+        let capturedTs = i.frame_seq.flatMap { history.effectiveTs(for: $0) }
+        guard finalReviewGate.evaluateAnnotation(frameTs: i.frame_ts, capturedTs: capturedTs, epoch: i.epoch).isAllowed else {
+            return
+        }
+        var m = latest
         if let seq = i.frame_seq {
-            guard frames[seq] == m, invalidThrough.map({ seq > $0 }) ?? true else { return }
+            guard let sourceMap = frames[seq], sourceMap.display == m.display,
+                  invalidThrough.map({ seq > $0 }) ?? true else { return }
+            m = sourceMap
+        }
+        let normalized = i.coord_space == "norm_1000"
+        func mapPoint(_ x: Double, _ y: Double) -> (x: Double, y: Double) {
+            normalized ? m.normToGlobal(x, y) : m.toGlobal(x, y)
         }
         let rect: CGRect
         var end: CGPoint?
         if i.shape == "line" || i.shape == "arrow" {
             guard let x1 = i.params["x1"]?.double, let y1 = i.params["y1"]?.double,
                   let x2 = i.params["x2"]?.double, let y2 = i.params["y2"]?.double else { return }
-            let a = m.toGlobal(x1, y1), b = m.toGlobal(x2, y2)
+            let a = mapPoint(x1, y1), b = mapPoint(x2, y2)
             rect = CGRect(x: a.x, y: a.y, width: 0, height: 0)
             end = CGPoint(x: b.x, y: b.y)
         } else {
             let x = i.params["x"]?.double ?? 0, y = i.params["y"]?.double ?? 0
-            let a = m.toGlobal(x, y)
+            let a = mapPoint(x, y)
             if skydive, i.shape == "circle", let radius = i.params["r"]?.double, radius > 0 {
                 // Clip the ink, not its center.
-                let (rx, ry) = m.scaleDelta(radius, radius)
+                let (rx, ry): (Double, Double)
+                if normalized {
+                    let rPt = radius * min(m.display.widthPt, m.display.heightPt) / 1000.0
+                    (rx, ry) = (rPt, rPt)
+                } else {
+                    (rx, ry) = m.scaleDelta(radius, radius)
+                }
                 rect = CGRect(x: a.x - rx, y: a.y - ry, width: 2 * rx, height: 2 * ry)
             } else if skydive, i.shape == "text" {
                 rect = CGRect(x: a.x, y: a.y, width: 0, height: 0)
+            } else if normalized {
+                let w = i.params["w"]?.double ?? i.params["r"].map { ($0.double ?? 10) * 2 } ?? 40
+                let h = i.params["h"]?.double ?? w
+                let (dw, dh) = m.normDelta(w, h)
+                rect = CGRect(x: a.x, y: a.y, width: dw, height: dh)
             } else {
                 let w = i.params["w"]?.double ?? i.params["r"].map { ($0.double ?? 10) * 2 } ?? 40
                 let h = i.params["h"]?.double ?? w
@@ -2088,13 +2463,15 @@ public final class ClientSession {
             }
         }
         let text = i.params["text"]?.string ?? i.params["label"]?.string
-        o.model.draw(.init(shape: i.shape, rect: rect, color: Theme.Palette.brand,
+        let tone: BuddyModel.Ink.CalloutTone? = (skydive && i.shape == "text") ? .init(wireColor: i.color) : nil
+        o.model.draw(.init(shape: i.shape, rect: rect, color: tone?.color ?? Theme.Palette.brand,
                            until: BuddyModel.now + Double(i.ttl_ms ?? 1200) / 1000, text: text,
-                           end: end, clip: inkClip(m)), streaming: skydive)
+                           end: end, clip: inkClip(m), calloutTone: tone),
+                     streaming: skydive)
     }
 
     /// A `say` line: the bubble, and the voice unless Live is talking itself.
-    func say(_ text: String) {
+    func say(_ text: String, question: Bool = false, options: [String] = []) {
         let clarification = text.hasPrefix("找到多个匹配项") || text.hasPrefix("没有找到匹配的可见文件夹")
         let controlHint = visibleControls.flatMap { VisibleControls.question(text, $0.entries.map(\.info)) }
         let hint = clarification ? directoryHint : controlHint
@@ -2107,6 +2484,8 @@ public final class ClientSession {
         if !stopped && overlay?.model.confirm?.voice != true && (ordinary || localReply) { speaker?.speak(controlHint == nil ? text : "请确认小岛上的目标。") }
         if let hint, let show = events.directoryClarification {
             show(hint)
+        } else if question, let show = events.sayQuestion {
+            show(text, options)
         } else {
             events.say(text)
         }
@@ -2211,6 +2590,13 @@ public final class ClientSession {
     /// model, the run goes on.
     func runDraw(_ cmd: WireCommand, _ spec: DrawSpec, mapping: Mapping?, element: (node: AXNode, frame: CGRect)?, ticket: UUID) {
         func done(_ out: ExecOutcome) { if generation == ticket { finish(cmd, out) } }
+        let capturedTs = cmd.frame_seq.flatMap { history.effectiveTs(for: $0) }
+        if spec.shape != .erase,
+           case .veto(_, let err, _) = finalReviewGate.evaluateAnnotation(
+               frameTs: cmd.frame_ts, capturedTs: capturedTs, epoch: cmd.epoch) {
+            done(ExecOutcome(ok: false, error: err, via: "none"))
+            return
+        }
         guard let o = overlay else {
             done(ExecOutcome(ok: true, via: "overlay", postedAt: clock.now()))
             return
@@ -2260,6 +2646,12 @@ public final class ClientSession {
             let covers = SecureFields.covers(place, shape: spec.shape, fields: found.fields)
             let display = {
                 guard self.generation == ticket else { return }
+                if spec.shape != .erase,
+                   let err = self.finalReviewGate.checkTemporalAndEpoch(
+                       frameTs: cmd.frame_ts, capturedTs: capturedTs, epoch: cmd.epoch, recordEpoch: false).errorCode {
+                    done(ExecOutcome(ok: false, error: err, via: "none"))
+                    return
+                }
                 if covers {
                     done(ExecOutcome(ok: false, error: "draw_secure_field: never drawn over a password field", via: "none"))
                     return
@@ -2329,23 +2721,53 @@ public final class ClientSession {
         // A native live action retains the original VIEW deadline. Only
         // ordinary planning can use an uninterrupted identical heartbeat.
         if !seedActions && linkedSelection != nil && entries.dropFirst(index + 1).allSatisfy({ $0.changedRect == [] }) {
-            return entries.last?.ts
+            return entries.last?.effectiveTs
         }
-        return entries[index].ts
+        return entries[index].effectiveTs
     }
 
-    private func seedTargetsUnchanged(_ command: Command, since seq: UInt32) -> Bool {
+    private static func liveTargetsUnchanged(_ command: Command, since seq: UInt32,
+                                             mapping: Mapping, history: FrameHistory) -> Bool {
         guard let point = command.point else { return false }
-        var targets = [CGPoint(x: point.x, y: point.y)]
-        if case .drag(_, _, let x, let y) = command { targets.append(CGPoint(x: x, y: y)) }
+        var targets = [point]
+        if case .drag(_, _, let x, let y) = command { targets.append((x, y)) }
         let entries = history.entries
-        guard let first = entries.firstIndex(where: { $0.seq == seq }) else { return false }
-        for entry in entries.dropFirst(first + 1) {
-            guard let r = entry.changedRect else { return false }
+        guard let first = entries.firstIndex(where: { $0.seq == seq }),
+              mapping.shotW > 0, mapping.shotH > 0 else { return false }
+        let radius = FinalReviewGate.defaultROIPatchRadius
+        for index in entries.indices.dropFirst(first + 1) {
+            let entry = entries[index]
+            guard entry.display == nil || entry.display == mapping.display,
+                  let r = entry.changedRect else { return false }
             if r.isEmpty { continue }
             guard r.count == 4 else { return false }
-            let changed = CGRect(x: r[0], y: r[1], width: r[2], height: r[3]).insetBy(dx: -8, dy: -8)
-            if targets.contains(where: { changed.contains($0) }) { return false }
+            let changed = CGRect(x: r[0], y: r[1], width: r[2], height: r[3])
+            let sameSurface = entry.display == mapping.display
+            let sx = Double(entry.grid?.width ?? mapping.shotW) / Double(mapping.shotW)
+            let sy = Double(entry.grid?.height ?? mapping.shotH) / Double(mapping.shotH)
+            if !sameSurface && (sx != 1 || sy != 1) { return false }
+            // Filter by the entire patch in the incoming frame's coordinate
+            // space. Never use the drag source as evidence for the drop site.
+            let area = changed.insetBy(dx: -ceil(Double(radius) * sx), dy: -ceil(Double(radius) * sy))
+            for target in targets {
+                guard area.contains(CGPoint(x: Double(target.x) * sx, y: Double(target.y) * sy)) else { continue }
+                guard let current = entry.grid, let base = entries[first].grid,
+                      base.width == mapping.shotW, base.height == mapping.shotH,
+                      (0..<base.width).contains(target.x), (0..<base.height).contains(target.y) else { return false }
+                // Check both accumulated drift and single-frame changes. The
+                // first transition has just one reference.
+                for ref in index == first + 1 ? [first] : [first, index - 1] {
+                    guard let grid = entries[ref].grid else { return false }
+                    let location = (target.x * grid.width / base.width, target.y * grid.height / base.height)
+                    let scaledRadius = max(1, (radius * grid.width + base.width - 1) / base.width,
+                                           (radius * grid.height + base.height - 1) / base.height)
+                    if FinalReviewGate.isROIMutated(
+                        source: grid, latest: current, around: location, patchRadius: scaledRadius,
+                        lumaThreshold: FrameGate().threshold, allowCaretBlink: false,
+                        allowScaledSameSurface: sameSurface && entries[ref].display == mapping.display
+                    ) { return false }
+                }
+            }
         }
         return true
     }
@@ -2361,7 +2783,7 @@ public final class ClientSession {
 
     /// Run queued commands one at a time; acknowledge each.
     func pump() {
-        guard inFlight == nil, !queue.isEmpty else { return }
+        guard inFlight == nil, !queue.isEmpty, !muteModifierHoldActive else { return }
         // Let speech and read-only answers flow. A fast planner's first
         // desktop input must not beat an outstanding screen disambiguation.
         var refuseTarget = false
@@ -2384,7 +2806,13 @@ public final class ClientSession {
         overlay?.model.cancelPreview(commandID: cmd.cmd_id)
         busy = true
         events.commandBegan(cmd)
+        if cmd.private_click_seq != nil {
+            finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
+            finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+            return
+        }
         if refuseTarget {
+            finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
             var out = ExecOutcome(ok: false, error: "read_only_display", via: "none")
             out.localNote = tr("请指定操作屏。参考屏只能读取。", "Choose the input display. Reference screens are read-only.")
             finish(cmd, out)
@@ -2414,6 +2842,28 @@ public final class ClientSession {
             return
         }
         if command.verb != "answer" && command.verb != "done" { readingAnswerID = nil }
+        let frameCapturedTs = cmd.frame_seq.flatMap { history.effectiveTs(for: $0) }
+        let waitRequestedMs: Int? = {
+            if case .wait(let ms) = command { return ms }
+            return nil
+        }()
+        let gateVerdict = finalReviewGate.evaluateAction(ActionReviewContext(
+            frameTs: cmd.frame_ts,
+            capturedTs: frameCapturedTs,
+            epoch: cmd.epoch,
+            readonlyMode: cmd.readonly_mode == true,
+            // Match READONLY_BLOCKED_VERBS. Local emergency release does
+            // not use the wire command queue and remains unconditional.
+            isMutating: command.isMutating || command.verb == "move" || command.verb == "release",
+            targetValid: true,
+            surfaceMutated: false,
+            waitMs: waitRequestedMs,
+            elapsedCreditMs: cmd.elapsed_credit_ms
+        ))
+        if case .veto(_, let error, _) = gateVerdict {
+            finish(cmd, ExecOutcome(ok: false, error: error, via: "none"))
+            return
+        }
         let frameDeadline: Double?
         let surface = surfaceEpoch
         let windowCheck: ((ProcessIdentity) -> Executor.WindowCheck)?
@@ -2421,6 +2871,8 @@ public final class ClientSession {
             guard required, supportsSingleWindow, backend.mode == .background, cmd.mode == "background",
                   cmd.target == nil, cmd.element == nil, cmd.ax_only == nil, cmd.open_folder == nil,
                   cmd.after_click == nil, cmd.image == nil,
+                  cmd.frame_ts == nil, cmd.epoch == nil, cmd.elapsed_credit_ms == nil, cmd.readonly_mode == nil,
+                  cmd.sensitive_intent == nil,
                   ["press left", "press right", "press up", "press down"].contains(cmd.line),
                   let seq = cmd.frame_seq, let original, original == latest, framesHeld == nil,
                   let frame = history.entries.first(where: { $0.seq == seq }), invalidThrough.map({ seq > $0 }) ?? true,
@@ -2428,7 +2880,7 @@ public final class ClientSession {
                 finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
                 return
             }
-            let deadline = frame.ts + history.staleMs / 1000
+            let deadline = frame.effectiveTs + history.staleMs / 1000
             windowCheck = { [weak self] target in
                 guard let self, target == proof.target,
                       SingleWindow.waitForPlainKey(allowed: {
@@ -2456,7 +2908,8 @@ public final class ClientSession {
         // Only full-screen Background can bind a live open. Private folder
         // gestures must retain their normal directory and selection checks.
         let liveBackground = backend.mode == .background && backend.targetApp == nil
-        let liveID = seedActions || (skydive && (liveBackground || command.verb == "click" || command.verb == "open"))
+        let directReview = needsDirectReview(cmd)
+        let liveID = seedActions || (directReview && (liveBackground || command.verb == "click" || command.verb == "open"))
             ? cmd.cmd_id : nil
         let directPixels = (seedActions || linkedSelection != nil) && command.point != nil && !command.isGuideSafe
         // A bound directory gesture requires both a table entry and a
@@ -2489,15 +2942,15 @@ public final class ClientSession {
             folder = entry
         } else { folder = nil; scoped = nil }
         if let prior = cmd.after_click {
-            guard case .type = command, seedActions || skydive, backend.mode == .background,
-                  prior == reports.command, framesHeld == nil, let original, original == latest,
+            guard case .type = command, seedActions || directReview, backend.mode == .background,
+                  prior == reports.command, framesHeld == nil, let original, original.display == latest?.display,
                   let seq = cmd.frame_seq, invalidThrough.map({ seq > $0 }) ?? true,
                   let base = history.entries.first(where: { $0.seq == seq }),
-                  clock.ms(since: base.ts) <= history.staleMs else {
+                  clock.ms(since: base.effectiveTs) <= history.staleMs else {
                 finish(cmd, ExecOutcome(ok: false, error: "focus_unverified", via: "none"))
                 return
             }
-            frameDeadline = base.ts + history.staleMs / 1000
+            frameDeadline = base.effectiveTs + history.staleMs / 1000
         } else if directPixels, let point = command.point {
             guard let seq = cmd.frame_seq, let original, original == latest,
                   framesHeld == nil, invalidThrough.map({ seq > $0 }) ?? true,
@@ -2531,7 +2984,17 @@ public final class ClientSession {
         }
         // Never block the serial input queue (and therefore Stop) on a wait.
         if case .wait(let ms) = command {
-            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(ms)) { [weak self] in
+            let remainingMs: Int
+            if case .allow(let rem) = gateVerdict, let rem {
+                remainingMs = rem
+            } else {
+                remainingMs = FinalReviewGate.deductWaitCredit(waitMs: ms, elapsedCreditMs: cmd.elapsed_credit_ms)
+            }
+            if remainingMs == 0 {
+                finish(cmd, ExecOutcome(ok: true, via: "noop", postedAt: clock.now()))
+                return
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(remainingMs)) { [weak self] in
                 guard let self, self.generation == ticket else { return }
                 self.finish(cmd, ExecOutcome(ok: true, via: "noop", postedAt: self.clock.now()))
             }
@@ -2548,70 +3011,261 @@ public final class ClientSession {
             finish(cmd, out)
             return
         }
-        let reviewClick = skydive && (backend.mode == .drive || backend.mode == .background)
-            && (command.verb == "click" || command.verb == "double")
+        let acting = directReview && (backend.mode == .drive || backend.mode == .background)
+        let reviewAct = acting && config.confirmations
+        let checkPatch = acting && ["click", "double", "drag"].contains(command.verb)
+        let reviewClick = reviewAct && (command.verb == "click" || command.verb == "double")
+        let keyChordRisk: String? = {
+            guard reviewAct else { return nil }
+            let held = Set(backend.held.keys)
+            switch command {
+            case .press(let keys): return LocalAXGuard.matchRiskKeyChord(keys: keys, held: held)
+            case .hold(let key): return LocalAXGuard.matchRiskKeyChord(keys: [key], held: held)
+            default: return nil
+            }
+        }()
+        let reviewFocusKey = reviewAct && keyChordRisk == nil
+            && LocalAXGuard.needsFocusReview(command, held: Set(backend.held.keys))
+        let isReturnSubmit = reviewFocusKey
+            && LocalAXGuard.isReturnSubmit(command, held: Set(backend.held.keys))
         let point = reviewClick ? command.point.flatMap { p in
             mapping.map { m in
                 let g = m.toGlobal(Double(p.x), Double(p.y))
                 return CGPoint(x: g.x, y: g.y)
             }
         } : nil
-        if reviewClick {
-            guard let seq = cmd.frame_seq, original != nil, original == latest, framesHeld == nil,
-                  invalidThrough.map({ seq > $0 }) ?? true, point != nil else {
+        let focusPID = linkedFocusPID
+        let focusReadAt = lastFocusReadAt
+        let knownHighRiskDialog: Bool = {
+            guard (reviewClick || reviewFocusKey), let f = lastFocus,
+                  lastFocusAfter == reports.command, let focusReadAt,
+                  clock.now() - focusReadAt <= Self.focusHintLifetime else { return false }
+            let snap = AXTargetSnapshot(role: f.role, title: f.title, dialog: f.context)
+            return LocalAXGuard.matchRiskKeyword(in: snap, forReturnSubmit: isReturnSubmit) != nil
+        }()
+        if checkPatch {
+            guard let seq = cmd.frame_seq, let original, original.display == latest?.display, framesHeld == nil,
+                  invalidThrough.map({ seq > $0 }) ?? true, command.point != nil else {
+                finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+                return
+            }
+        } else if reviewFocusKey || keyChordRisk != nil {
+            if let seq = cmd.frame_seq {
+                guard let original, original.display == latest?.display, framesHeld == nil,
+                      invalidThrough.map({ seq > $0 }) ?? true else {
+                    finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+                    return
+                }
+            } else if framesHeld != nil {
                 finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
                 return
             }
         }
+        // Keep the process lifetime even if AX timed out and there is no
+        // element to compare. A reused PID cannot inherit a prior approval.
+        @Sendable func reviewRecipient() -> ProcessIdentity? {
+            if let point { return backend.clickProcess(at: point) }
+            if let bound = backend.boundTarget() { return bound }
+            let pid = backend.mode == .background
+                ? backend.targetPID(at: nil, waitForLaunch: false) : backend.frontmostPID()
+            return pid.flatMap(backend.processIdentity)
+        }
+        enum LocalReviewState { case unchecked, approved(AXTargetSnapshot?) }
         // Keep the original ticket and frame across the prompt. No command
         // has entered Executor yet, and neither queue waits for the user.
-        @Sendable func dispatch(_ approved: AXTargetSnapshot?, process: ProcessIdentity? = nil) {
+        @Sendable func dispatch(_ reviewState: LocalReviewState, process: ProcessIdentity? = nil) {
             guard self.generation == ticket else { return }
+            let approvedSnapshot: AXTargetSnapshot?
+            let wasApproved: Bool
+            switch reviewState {
+            case .unchecked:
+                wasApproved = false
+                approvedSnapshot = nil
+            case .approved(let snap):
+                wasApproved = true
+                approvedSnapshot = snap
+            }
             let scopedClick = backend.mode == .background || self.config.isPrivate
-            let owner = scopedClick ? point.flatMap(backend.clickProcess) : nil
-            let target: AXTargetSnapshot?
-            if let point, scopedClick {
+            let recipient = reviewClick || reviewFocusKey || keyChordRisk != nil ? reviewRecipient() : nil
+            let owner = scopedClick && reviewClick ? recipient : nil
+            let axOutcome: AXReadOutcome
+            // Skip re-reading AX after manual approval of a timeout or key chord (no snapshot to re-compare),
+            // avoiding a redundant 50 ms stall on an already-approved unresponsive dialog.
+            if wasApproved && approvedSnapshot == nil {
+                axOutcome = .empty
+            } else if let point, scopedClick {
                 if let owner, process == nil || owner == process {
-                    target = self.readAppClickTarget(owner.pid, point)
+                    axOutcome = self.readAppClickOutcome(owner.pid, point)
                 } else {
-                    target = nil
+                    axOutcome = .empty
+                }
+            } else if let point {
+                axOutcome = self.readClickOutcome(point)
+            } else if reviewFocusKey {
+                if self.config.isPrivate, let bound = backend.boundTarget() {
+                    axOutcome = self.readAppFocusedOutcome(bound.pid)
+                } else if backend.mode == .background, let pid = backend.targetPID(at: nil, waitForLaunch: false) {
+                    axOutcome = self.readAppFocusedOutcome(pid)
+                } else {
+                    axOutcome = self.readFocusedOutcome()
                 }
             } else {
-                target = point.flatMap(self.readClickTarget)
+                axOutcome = .empty
             }
+            let target = axOutcome.snapshot
             guard self.generation == ticket else { return }
+            let failClosedOnAXFailure = LocalAXGuard.shouldFailClosedOnAXFailure(
+                sensitiveIntent: cmd.sensitive_intent == true,
+                hasHighRiskDialog: knownHighRiskDialog && (focusPID == nil || recipient?.pid == focusPID)
+                    && focusReadAt.map { self.clock.now() - $0 <= Self.focusHintLifetime } == true
+            )
+            let validatePatch = checkPatch || (frameDeadline != nil && directPixels)
+            var checkedSeq: UInt32?
+            func patchIsCurrent() -> Bool {
+                guard validatePatch else { return true }
+                guard let seq = cmd.frame_seq, let mapping else { return false }
+                let snapshot = self.history
+                guard let last = snapshot.latest?.seq else { return false }
+                if checkedSeq == last { return true }
+                guard Self.liveTargetsUnchanged(command, since: seq, mapping: mapping, history: snapshot) else {
+                    return false
+                }
+                checkedSeq = last
+                return true
+            }
             let out: ExecOutcome
-            if reviewClick && ((scopedClick && owner == nil) || self.surfaceEpoch != surface ||
-                (approved != nil && target != approved) ||
-                cmd.frame_seq.map({ self.seedTargetsUnchanged(command, since: $0) }) != true) {
+            if wasApproved && (process == nil || process != recipient) {
+                self.finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
+                out = ExecOutcome(ok: false, error: "stale_target", via: "none")
+            } else if reviewClick && ((scopedClick && owner == nil) || self.surfaceEpoch != surface ||
+                (wasApproved && approvedSnapshot != nil && target != approvedSnapshot)) {
+                self.finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
+                out = ExecOutcome(ok: false, error: "stale_target", via: "none")
+            } else if !patchIsCurrent() {
+                self.finalReviewGate.recordVeto(.gate3SurfaceMutation)
+                out = ExecOutcome(ok: false, error: "stale_target", via: "none")
+            } else if (reviewFocusKey || keyChordRisk != nil) && (self.surfaceEpoch != surface ||
+                (wasApproved && reviewFocusKey && approvedSnapshot != nil && target != approvedSnapshot)) {
+                self.finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
                 out = ExecOutcome(ok: false, error: "stale_target", via: "none")
             } else if let selected = self.config.linkedDisplays, command.verb != "release",
                self.inventory() != selected.layout || self.surfaceEpoch != surface {
+                self.finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
                 out = ExecOutcome(ok: false, error: "stale_target", via: "none")
-            } else if let frameDeadline, let mapping, let seq = cmd.frame_seq,
+            } else if let frameDeadline, let mapping, cmd.frame_seq != nil,
                (backend.mode != .dryRun && !self.displayStillShared(mapping.display)) ||
-                self.surfaceEpoch != surface || self.clock.now() > frameDeadline ||
-                (directPixels && !self.seedTargetsUnchanged(command, since: seq)) {
+                self.surfaceEpoch != surface || self.clock.now() > frameDeadline {
+                self.finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
                 out = ExecOutcome(ok: false, error: "stale_target", via: "none")
-            } else if approved == nil, let target, let keyword = LocalAXGuard.matchRiskKeyword(in: target) {
+            } else if !wasApproved, (reviewClick || reviewFocusKey), axOutcome.isFailure, failClosedOnAXFailure {
+                // Fail-closed on 50 ms AX IPC timeout or unavailable AX only when
+                // the intent is sensitive or a high-risk confirmation dialog is active.
+                let isTimeout = axOutcome == .timedOut
+                let summary: String
+                if isTimeout {
+                    summary = reviewClick
+                        ? tr("敏感操作下辅助功能检测超时（50ms），无法确认点击目标，仍要点击吗？",
+                             "Accessibility check timed out (50 ms) during a sensitive or high-risk action. Click anyway?")
+                        : tr("敏感操作下辅助功能检测超时（50ms），无法确认当前焦点，仍要执行按键吗？",
+                             "Accessibility check timed out (50 ms) during a sensitive or high-risk action. Continue?")
+                } else {
+                    summary = reviewClick
+                        ? tr("敏感操作下辅助功能暂不可用，无法确认点击目标，仍要点击吗？",
+                             "Accessibility is unavailable during a sensitive or high-risk action and could not verify the click target. Click anyway?")
+                        : tr("敏感操作下辅助功能暂不可用，无法确认当前焦点，仍要执行按键吗？",
+                             "Accessibility is unavailable during a sensitive or high-risk action and could not verify the focused control. Continue?")
+                }
+                let failureCode = isTimeout ? "local_ax_guard_timeout" : "local_ax_guard_cancelled"
                 self.onMainIfCurrent(ticket) { session in
-                    session.askForClick(cmd, keyword: keyword, ticket: ticket) {
-                        session.work.async { dispatch(target, process: owner) }
+                    session.askForLocalReview(cmd, summary: summary, surface: surface, ticket: ticket,
+                                              refusalError: failureCode) {
+                        session.work.async { dispatch(.approved(nil), process: recipient) }
                     }
                 }
                 return
+            } else if !wasApproved, let chord = keyChordRisk {
+                let summary = tr("要执行删除快捷键（\(chord)）吗？", "Run delete shortcut (\(chord))?")
+                self.onMainIfCurrent(ticket) { session in
+                    session.askForLocalReview(cmd, summary: summary, surface: surface, ticket: ticket) {
+                        session.work.async { dispatch(.approved(nil), process: recipient) }
+                    }
+                }
+                return
+            } else if !wasApproved, (reviewClick || reviewFocusKey),
+                      let target, let keyword = LocalAXGuard.matchRiskKeyword(in: target, forReturnSubmit: isReturnSubmit) {
+                let summary = reviewClick
+                    ? tr("要点击含「\(keyword)」的控件吗？", "Click the control containing “\(keyword)”?")
+                    : tr("当前焦点含「\(keyword)」，确认执行按键操作吗？",
+                         "The focused control involves “\(keyword)”. Continue with this key press?")
+                self.onMainIfCurrent(ticket) { session in
+                    session.askForLocalReview(cmd, summary: summary, surface: surface, ticket: ticket) {
+                        session.work.async { dispatch(.approved(target), process: recipient) }
+                    }
+                }
+                return
+            } else if !wasApproved, (reviewClick || reviewFocusKey),
+                      failClosedOnAXFailure, LocalAXGuard.isGenericOrEmpty(target, forReturnSubmit: isReturnSubmit) {
+                let defaultName = isReturnSubmit ? target?.defaultButton ?? "" : ""
+                let label = (defaultName.isEmpty ? target?.nameText ?? "" : defaultName)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let summary: String
+                if !label.isEmpty {
+                    summary = reviewClick
+                        ? tr("当前指令涉及敏感操作，确认点击「\(label)」吗？",
+                             "This request is sensitive. Confirm clicking “\(label)”?")
+                        : tr("当前指令涉及敏感操作，确认对「\(label)」执行按键操作吗？",
+                             "This request is sensitive. Confirm key press on “\(label)”?")
+                } else {
+                    summary = reviewClick
+                        ? tr("当前指令涉及敏感操作且目标缺少明确文字，确认点击吗？",
+                             "This request is sensitive and the target has no clear label. Click anyway?")
+                        : tr("当前指令涉及敏感操作且无法识别当前焦点，确认执行按键操作吗？",
+                             "This request is sensitive and the focused control has no clear label. Continue?")
+                }
+                self.onMainIfCurrent(ticket) { session in
+                    session.askForLocalReview(cmd, summary: summary, surface: surface, ticket: ticket) {
+                        session.work.async { dispatch(.approved(target), process: recipient) }
+                    }
+                }
+                return
+            } else if let staleErr = self.finalReviewGate.checkTemporalAndEpoch(
+                frameTs: cmd.frame_ts, capturedTs: frameCapturedTs, epoch: cmd.epoch, recordEpoch: false
+            ).errorCode {
+                out = ExecOutcome(ok: false, error: staleErr, via: "none")
             } else {
                 guard self.generation == ticket else { return }
+                let postedBefore = backend.postedCount
+                let preDispatchCheck: () -> String? = { [weak self] in
+                    guard let self else { return "stale_context" }
+                    if self.generation != ticket { return "stale_context" }
+                    if self.surfaceEpoch != surface && needsView { return "stale_target" }
+                    // A hover can open a popup between move and down. Check
+                    // again until the button is held, and before a second
+                    // down. A drag's own motion must not invalidate its up.
+                    if backend.postedCount == postedBefore || (validatePatch && backend.held.button == nil) {
+                        // Discovery itself can outlive the original receiver.
+                        if recipient != nil && reviewRecipient() != recipient { return "stale_target" }
+                        if !patchIsCurrent() {
+                            self.finalReviewGate.recordVeto(.gate3SurfaceMutation)
+                            return "stale_target"
+                        }
+                    }
+                    return self.finalReviewGate.checkTemporalAndEpoch(
+                        frameTs: cmd.frame_ts, capturedTs: frameCapturedTs, epoch: cmd.epoch, recordEpoch: false
+                    ).errorCode
+                }
                 if let scoped {
-                    if self.surfaceEpoch == surface, self.displayStillShared(scoped.mapping.display) {
-                        out = scoped.perform(command)
+                    if self.surfaceEpoch == surface, self.displayStillShared(scoped.mapping.display),
+                       preDispatchCheck() == nil {
+                        out = scoped.perform(command, preDispatchCheck: preDispatchCheck)
                     } else {
-                        out = ExecOutcome(ok: false, error: "stale_target", via: "none")
+                        out = ExecOutcome(ok: false, error: preDispatchCheck() ?? "stale_target", via: "none")
                     }
                 } else {
                     out = backend.execute(command, mapping: mapping, directPixels: directPixels,
                                       commandID: liveID, afterClick: cmd.after_click,
-                                      folder: folder, reviewedProcess: owner, singleWindow: windowCheck)
+                                      folder: folder, reviewedProcess: owner, singleWindow: windowCheck,
+                                      preDispatchCheck: preDispatchCheck)
                 }
             }
             let show = scoped != nil && command.isShow
@@ -2620,7 +3274,7 @@ public final class ClientSession {
                 session.finish(cmd, out)
             }
         }
-        work.async { dispatch(nil) }
+        work.async { dispatch(.unchecked) }
     }
 
     // A stop can retire the command between the worker's check and the UI callback.
@@ -2631,20 +3285,29 @@ public final class ClientSession {
         }
     }
 
-    private func askForClick(_ cmd: WireCommand, keyword: String, ticket: UUID, proceed: @escaping () -> Void) {
-        let refusal = ExecOutcome(ok: false, error: "local_ax_guard_cancelled", via: "none")
-        guard let model = overlay?.model, model.confirm == nil, skydive else {
+    private func askForLocalReview(_ cmd: WireCommand, summary: String, surface: UUID, ticket: UUID,
+                                   refusalError: String = "local_ax_guard_cancelled",
+                                   proceed: @escaping () -> Void) {
+        let refusal = ExecOutcome(ok: false, error: refusalError, via: "none")
+        guard let model = overlay?.model, model.confirm == nil, needsDirectReview(cmd) else {
+            finalReviewGate.recordVeto(.gate4HighRiskSemantic)
             finish(cmd, refusal)
             return
         }
         let id = UUID().uuidString
         let seconds = max(1, Self.confirmWait(requested: LocalAXGuard.defaultCountdown, limit: confirmCountdown))
-        let summary = tr("要点击含「\(keyword)」的控件吗？", "Click the control containing “\(keyword)”?")
         localReview = (id, { [weak self] ok in
             guard let self, self.generation == ticket else { return }
-            if ok, self.skydive, let frame = cmd.frame_seq.flatMap({ self.frames[$0] }), frame == self.latest {
+            let frameMatches: Bool
+            if let seq = cmd.frame_seq {
+                frameMatches = self.frames[seq].map { $0.display == self.latest?.display } ?? false
+            } else {
+                frameMatches = self.surfaceEpoch == surface
+            }
+            if ok, self.needsDirectReview(cmd), frameMatches {
                 proceed()
             } else {
+                self.finalReviewGate.recordVeto(.gate4HighRiskSemantic)
                 self.finish(cmd, refusal)
             }
         })
@@ -2666,6 +3329,13 @@ public final class ClientSession {
     /// `press #N` and friends: resolve N in the table the brain named, then
     /// re-read and act on the executor's queue (never on the main thread).
     func runElement(_ cmd: WireCommand, _ command: Command, backend: Executor, ticket: UUID) {
+        let frameCapturedTs = cmd.frame_seq.flatMap { history.effectiveTs(for: $0) }
+        let checkElementGate: () -> String? = { [weak self] in
+            guard let self else { return "stale_context" }
+            return self.finalReviewGate.checkTemporalAndEpoch(
+                frameTs: cmd.frame_ts, capturedTs: frameCapturedTs, epoch: cmd.epoch, recordEpoch: false
+            ).errorCode
+        }
         if let ref = cmd.element, ref.table.hasPrefix("ui_") {
             defer { controlToken = nil }
             guard ref.n == command.element, controlToken == ref.table, userDirectoryTask, activeTaskID != nil,
@@ -2679,8 +3349,13 @@ public final class ClientSession {
             let surface = surfaceEpoch
             work.async { [weak self] in
                 guard let self, self.generation == ticket else { return }
-                let outcome = backend.executeElement(command, node: row.ref, expected: row.snapshot, mapping: mapping,
-                    axOnly: true, visibleOnly: true, isCurrent: { self.generation == ticket && self.surfaceEpoch == surface })
+                let outcome: ExecOutcome
+                if let err = checkElementGate() {
+                    outcome = ExecOutcome(ok: false, error: err, via: "none")
+                } else {
+                    outcome = backend.executeElement(command, node: row.ref, expected: row.snapshot, mapping: mapping,
+                        axOnly: true, visibleOnly: true, isCurrent: { self.generation == ticket && self.surfaceEpoch == surface && checkElementGate() == nil })
+                }
                 DispatchQueue.main.async {
                     guard self.generation == ticket else { return }
                     if outcome.ok, command.isShow { self.show(command, mapping: mapping, outcome: outcome) }
@@ -2698,8 +3373,13 @@ public final class ClientSession {
         work.async { [weak self] in
             // Stopped while this waited on the queue: post nothing.
             guard let self, self.generation == ticket else { return }
-            let out = backend.executeElement(command, node: entry.ref, expected: entry.snapshot, mapping: mapping,
-                                             axOnly: cmd.ax_only == true, isCurrent: { self.generation == ticket })
+            let out: ExecOutcome
+            if let err = checkElementGate() {
+                out = ExecOutcome(ok: false, error: err, via: "none")
+            } else {
+                out = backend.executeElement(command, node: entry.ref, expected: entry.snapshot, mapping: mapping,
+                                             axOnly: cmd.ax_only == true, isCurrent: { self.generation == ticket && checkElementGate() == nil })
+            }
             DispatchQueue.main.async {
                 guard self.generation == ticket else { return }
                 if out.ok, case .draw(let d) = command, let area = out.area {
@@ -2725,7 +3405,7 @@ public final class ClientSession {
         guard inFlight?.cmd_id == cmd.cmd_id else { return }  // NACKed meanwhile
         inFlight = nil
         // A queued keystroke may depend on focus from this click.
-        if skydive, !out.ok, !queue.isEmpty {
+        if needsDirectReview(cmd), !out.ok, !queue.isEmpty {
             let skipped = queue
             queue.removeAll()
             let stale = ExecOutcome(ok: false, error: "stale_target", via: "none")
@@ -2734,6 +3414,11 @@ public final class ClientSession {
         busy = !queue.isEmpty
         reports.finished(cmd.cmd_id, at: clock.now())
         send(EventType.commandResults, CommandResults(results: [commandResult(cmd, out)]))
+        if skydiveSamplingActive {
+            let realAction = out.ok && out.via != "noop" && out.via != "overlay" && out.via != "none"
+            capturer?.noteSkydiveBoundary(after: realAction ? (out.postedAt ?? clock.now()) : nil,
+                                          allowUnchanged: realAction)
+        }
         // The local note may name another app: log and show it, never send it.
         // While the model may see StarDive the pill can land in a frame, so
         // it then shows the error without the name.
@@ -2760,6 +3445,37 @@ public final class ClientSession {
         model.showStoppedHint(announce: announce)
     }
 
+    /// Global shortcuts exempted from drive-mode takeover interruption so
+    /// toggling mic mute or invoking task controls never causes an accidental NACK.
+    public var exemptShortcuts: [Shortcut] = []
+    /// Grace window while holding modifiers that are a prefix of an exempt shortcut.
+    var muteModifierGrace: TimeInterval = 0.35
+    /// Upper bound on holding `pump()` while waiting for an exempt shortcut's modifier key-up.
+    var exemptReleaseCap: TimeInterval = 0.8
+    /// Tests replace this to simulate whether a screen coordinate hits StarDive's own island window.
+    var ownWindowCheck: ((Double, Double) -> Bool)?
+    /// Window number of StarDive's floating Agent Island panel, so Drive-mode
+    /// exemption allows clicking the island without exempting Settings/History windows.
+    public var islandWindowNumber: (() -> Int?)?
+    private var pendingMuteModifierWork: DispatchWorkItem?
+    private var exemptReleaseCapWork: DispatchWorkItem?
+    private var exemptShortcutAwaitingModifierRelease = false
+    private var muteModifierSuppressedUntil: Double = 0
+    private var muteModifierHoldActive = false
+
+    var isExemptModifierHoldActive: Bool { muteModifierHoldActive }
+
+    private func isOwnIslandWindowPoint(x: Double, y: Double) -> Bool {
+        if overlay?.model.pillRect?.contains(CGPoint(x: x, y: y)) == true { return true }
+        if let ownWindowCheck { return ownWindowCheck(x, y) }
+        let location = CGPoint(x: x, y: CGDisplayBounds(CGMainDisplayID()).height - y)
+        let number = NSWindow.windowNumber(at: location, belowWindowWithWindowNumber: 0)
+        guard number > 0 else { return false }
+        if let islandNum = islandWindowNumber?(), islandNum > 0, number == islandNum { return true }
+        if overlay?.windowNumbers.contains(number) == true { return true }
+        return false
+    }
+
     // The listen-only tap runs before AppKit delivers the approval click.
     // While waiting, allow pointing at the card and clicking our own UI.
     // Outside clicks, drags, scrolling, typing and Escape still interrupt.
@@ -2768,18 +3484,178 @@ public final class ClientSession {
               overlay?.model.confirm?.id == review.id else { return false }
         if input.kind == .mouseMove { return true }
         guard input.kind == .mouseDown, let x = input.x, let y = input.y else { return false }
-        if overlay?.model.pillRect?.contains(CGPoint(x: x, y: y)) == true { return true }
-        let location = CGPoint(x: x, y: CGDisplayBounds(CGMainDisplayID()).height - y)
-        let number = NSWindow.windowNumber(at: location, belowWindowWithWindowNumber: 0)
-        return number > 0 && NSApp?.window(withWindowNumber: number) != nil
+        return isOwnIslandWindowPoint(x: x, y: y)
     }
 
-    func userInput(_ d: InputArbiter.Decision) {
+    /// Clicking (or nudging the pointer inside) StarDive's own island controls
+    /// such as Mute/Unmute must not count as taking over the target app.
+    /// Moving or clicking outside the island (including Settings/History) still interrupts immediately.
+    func isOwnIslandInteraction(_ decision: InputArbiter.Decision, _ input: ObservedInput) -> Bool {
+        guard decision == .interrupt,
+              (input.kind == .mouseDown || input.kind == .mouseMove),
+              let x = input.x, let y = input.y else { return false }
+        return isOwnIslandWindowPoint(x: x, y: y)
+    }
+
+    private func releaseExemptModifierHold() {
+        exemptReleaseCapWork?.cancel()
+        exemptReleaseCapWork = nil
+        if muteModifierHoldActive {
+            muteModifierHoldActive = false
+            DispatchQueue.main.async { [weak self] in self?.pump() }
+        }
+    }
+
+    private func armExemptModifierGrace() {
+        muteModifierHoldActive = true
+        pendingMuteModifierWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.pendingMuteModifierWork != nil else { return }
+            self.pendingMuteModifierWork = nil
+            self.muteModifierHoldActive = false
+            guard !self.closed else { return }
+            guard self.acceptsTakeover else {
+                self.pump()
+                return
+            }
+            let now = self.clock.now()
+            self.finalReviewGate.recordInterrupt(at: now, advanceEpoch: false)
+            self.executor.cancel()
+            self.userInput(.interrupt, at: now, alreadyRecorded: true)
+        }
+        pendingMuteModifierWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + muteModifierGrace, execute: work)
+    }
+
+    /// Called synchronously by `GlobalShortcutTap` when Left Shift enters lazy
+    /// deferral during Drive mode so `muteModifierGrace` (0.35s) arms and holds
+    /// `pump()` even when `GlobalShortcutTap` sits ahead of `UserInputTap`.
+    /// No-op in non-takeover modes (e.g. Background) or when idle.
+    public func noteExemptModifierPrefixDown() {
+        guard !closed, acceptsTakeover, !exemptShortcuts.isEmpty else { return }
+        guard !exemptShortcutAwaitingModifierRelease, pendingMuteModifierWork == nil else { return }
+        armExemptModifierGrace()
+    }
+
+    /// Called synchronously when `GlobalShortcutTap` swallows a shortcut chord's
+    /// modifier key-up (or resets) so `pump()` resumes immediately even if the
+    /// listen-only `UserInputTap` sits downstream and never sees that key-up.
+    public func noteExemptModifierReleased() {
+        pendingMuteModifierWork?.cancel()
+        pendingMuteModifierWork = nil
+        exemptShortcutAwaitingModifierRelease = false
+        muteModifierSuppressedUntil = 0
+        releaseExemptModifierHold()
+    }
+
+    /// Called synchronously by global shortcut handlers right as an exempted
+    /// shortcut fires so the preceding modifier prefix never interrupts a
+    /// running foreground task, and `pump()` stays held until the modifier key
+    /// releases (preventing Shift+Click) with a bounded safety cap.
+    public func noteExemptShortcutTriggered(modifiersStillHeld: Bool = true) {
+        pendingMuteModifierWork?.cancel()
+        pendingMuteModifierWork = nil
+        muteModifierSuppressedUntil = clock.now() + 2.0
+        if modifiersStillHeld {
+            exemptShortcutAwaitingModifierRelease = true
+            muteModifierHoldActive = true
+            exemptReleaseCapWork?.cancel()
+            let cap = DispatchWorkItem { [weak self] in
+                guard let self, self.exemptReleaseCapWork != nil else { return }
+                self.exemptReleaseCapWork = nil
+                self.exemptShortcutAwaitingModifierRelease = false
+                self.releaseExemptModifierHold()
+            }
+            exemptReleaseCapWork = cap
+            DispatchQueue.main.asyncAfter(deadline: .now() + exemptReleaseCap, execute: cap)
+        } else {
+            exemptShortcutAwaitingModifierRelease = false
+            releaseExemptModifierHold()
+        }
+    }
+
+    func handleTakeoverDecision(_ decision: InputArbiter.Decision, _ input: ObservedInput, dispatchAsync: Bool = false) {
+        if isReviewInteraction(decision, input) || isOwnIslandInteraction(decision, input) {
+            return
+        }
+        if decision == .interrupt, !exemptShortcuts.isEmpty {
+            if input.kind == .keyDown, let code = input.keyCode {
+                let matched = exemptShortcuts.first { s in
+                    if let raw = input.rawFlags {
+                        return s.matchesEventTap(keyCode: code, rawFlags: raw)
+                    }
+                    let mask = s.cgModifierFlags
+                    let effective = (input.flags ?? 0) & Shortcut.significantModifierMask
+                    return code == s.keyCode && (mask == 0 || pendingMuteModifierWork != nil || effective == mask)
+                }
+                if let matched {
+                    noteExemptShortcutTriggered(modifiersStillHeld: matched.cgModifierFlags != 0)
+                    return
+                }
+            }
+            if input.kind == .flagsChanged, let flags = input.flags {
+                let effective = flags & Shortcut.significantModifierMask
+                let now = clock.now()
+                let inReleaseWindow = exemptShortcutAwaitingModifierRelease || now <= muteModifierSuppressedUntil
+                if inReleaseWindow {
+                    if effective == 0 {
+                        exemptShortcutAwaitingModifierRelease = false
+                        muteModifierSuppressedUntil = 0
+                        releaseExemptModifierHold()
+                        return
+                    }
+                    if exemptShortcuts.contains(where: { $0.matchesModifierPrefix(flags: effective, rawFlags: input.rawFlags) }) {
+                        return
+                    }
+                }
+                if exemptShortcuts.contains(where: { $0.matchesModifierPrefix(flags: effective, rawFlags: input.rawFlags) }) {
+                    armExemptModifierGrace()
+                    return
+                }
+            }
+        }
+        pendingMuteModifierWork?.cancel()
+        pendingMuteModifierWork = nil
+        exemptReleaseCapWork?.cancel()
+        exemptReleaseCapWork = nil
+        exemptShortcutAwaitingModifierRelease = false
+        muteModifierHoldActive = false
+        muteModifierSuppressedUntil = 0
+        // Synchronous pure-memory fence and executor cancellation before hopping
+        // to main so in-flight worker actions observe the takeover immediately.
+        var preReleased: [String] = []
+        let recorded = decision == .interrupt || decision == .killAll
+        if recorded {
+            finalReviewGate.recordInterrupt(at: input.time, advanceEpoch: false)
+            executor.cancel()
+            if decision == .killAll {
+                preReleased = executor.releaseAll()
+            }
+        }
+        if dispatchAsync {
+            DispatchQueue.main.async { [weak self] in
+                self?.userInput(decision, at: input.time, alreadyRecorded: recorded, preReleased: preReleased)
+            }
+        } else {
+            userInput(decision, at: input.time, alreadyRecorded: recorded, preReleased: preReleased)
+        }
+    }
+
+    /// Direct handler wired to `UserInputTap.onDecision` in `start()`.
+    /// Delegates through `handleTakeoverDecision` so own-island and exempt
+    /// shortcut filtering runs before recording a hardware takeover interrupt.
+    func handleTapDecision(_ d: InputArbiter.Decision, _ input: ObservedInput) {
+        handleTakeoverDecision(d, input, dispatchAsync: true)
+    }
+
+    func userInput(_ d: InputArbiter.Decision, at eventTime: Double? = nil,
+                   alreadyRecorded: Bool = false, preReleased: [String] = []) {
         switch d {
         case .ignore: return
-        case .interrupt: halt(nack: .userInput)
+        case .interrupt:
+            halt(nack: .userInput, at: eventTime, alreadyRecorded: alreadyRecorded, preReleased: preReleased)
         case .killAll:
-            halt(nack: .escape)
+            halt(nack: .escape, at: eventTime, alreadyRecorded: alreadyRecorded, preReleased: preReleased)
             stopped = true
             showStoppedHint()
         }
@@ -2801,8 +3677,24 @@ public final class ClientSession {
     /// Cancel pending work, release held input, tell the brain.
     /// Never blocks the main thread indefinitely if `work` is stuck in a slow AX IPC call:
     /// waits briefly for in-flight execution to drain, then falls back to thread-safe direct release.
-    func halt(nack scope: NackScope?, forceNack: Bool = false) {
-        if scope != nil { initialRequest = nil }
+    func halt(nack scope: NackScope?, forceNack: Bool = false, at interruptTs: Double? = nil,
+              alreadyRecorded: Bool = false, preReleased: [String] = []) {
+        let fenceTs = interruptTs ?? clock.now()
+        pendingMuteModifierWork?.cancel()
+        pendingMuteModifierWork = nil
+        exemptReleaseCapWork?.cancel()
+        exemptReleaseCapWork = nil
+        exemptShortcutAwaitingModifierRelease = false
+        muteModifierHoldActive = false
+        muteModifierSuppressedUntil = 0
+        if scope != nil {
+            // Preserve exact hardware event timestamp once without speculatively advancing epoch
+            // until we confirm an input.nack is actually emitted to the server.
+            if !alreadyRecorded {
+                finalReviewGate.recordInterrupt(at: fenceTs, advanceEpoch: false)
+            }
+            initialRequest = nil
+        }
         decisionAudio.removeAll()
         let interruptPlan = scope == .userInput && config.interruptsOnInput && (planning || seedResponding) && !takeoverPending
         planning = false
@@ -2846,18 +3738,27 @@ public final class ClientSession {
             releaseBox.set(exec.releaseAll())
             sem.signal()
         }
-        let released: [String]
+        let laterReleased: [String]
         if sem.wait(timeout: .now() + .milliseconds(150)) == .success {
-            released = releaseBox.get()
+            laterReleased = releaseBox.get()
         } else {
             // `work` is blocked on a slow external IPC: release held state immediately
             // without freezing the main UI thread. `Executor.releaseAll()` clears held
             // atomically so the queued release later becomes a safe no-op.
             sim.releaseAll()
-            released = exec.releaseAll()
+            laterReleased = exec.releaseAll()
         }
+        let released = preReleased + laterReleased
         guard let scope else { return }
+        if skydiveSamplingActive, !stopped {
+            // Force a fresh post-interrupt frame even on a static screen so subsequent
+            // actions after takeover carry a capture timestamp after `fenceTs`.
+            capturer?.noteSkydiveBoundary(after: fenceTs, allowUnchanged: true)
+        }
         if forceNack || interruptPlan || !ids.isEmpty || scope == .escape || !released.isEmpty {
+            if mayTalk && connection.isOpen && (skydive || finalReviewGate.hasObservedEpoch) {
+                finalReviewGate.advanceEpochFloor()
+            }
             if scope == .userInput {
                 if seedLive {
                     awaitingManualInput = false

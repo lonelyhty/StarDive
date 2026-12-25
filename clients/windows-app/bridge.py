@@ -13,11 +13,15 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from native import apps, dismissible_dialog, focus_bound_app, prepare_bound_app, screens, u
 from freefall.windows_timing import Timeline
-from freefall.config import ARK_SEED, RAIXIS_SEED, DEFAULT_BASE_URLS
+from freefall.config import ARK_SEED, DEFAULT_BASE_URLS, RAIXIS_SEED, _is_loopback, check_base_url
 from freefall.raixis_auth import _windows_session_bytes, is_official_build
 from freefall.windows_pipe import lines
 
@@ -29,13 +33,58 @@ CLIENT = ROOT / "bin/stardive-windows.exe"
 RECIPIENT = "hosted services the brain sends screen, text or audio to: Raixis (planner)"
 ARK_RECIPIENT = "hosted services the brain sends screen, text or audio to: Volcengine Ark (Doubao) (planner)"
 DEEPSEEK_RECIPIENT = "hosted services the brain sends screen, text or audio to: DeepSeek (planner)"
+OPENAI_RECIPIENT = "hosted services the brain sends screen, text or audio to: OpenAI (planner)"
+ANTHROPIC_RECIPIENT = "hosted services the brain sends screen, text or audio to: Anthropic (planner)"
+GEMINI_RECIPIENT = "hosted services the brain sends screen, text or audio to: Google (planner)"
+OPENROUTER_RECIPIENT = "hosted services the brain sends screen, text or audio to: OpenRouter (planner)"
+BAILIAN_RECIPIENT = "hosted services the brain sends screen, text or audio to: Alibaba Cloud (planner)"
 LOCAL_RECIPIENT = "hosted services: none, the brain's planner, safety check and speech-to-text stay on this computer"
 DEEPSEEK_FLASH = "deepseek:deepseek-flash"
+BAILIAN_DEFAULT_BASE_URL = "https://maas.qianwenaiapi.com/compatible-mode/v1"
 DIRECT = {
     "ark": ("火山方舟北京区", ARK_SEED, "ARK_API_KEY"),
     "deepseek": ("DeepSeek", DEEPSEEK_FLASH, "DEEPSEEK_API_KEY"),
+    "bailian": ("千问", "bailian:qwen3-vl-plus", "DASHSCOPE_API_KEY"),
+    "openai": ("OpenAI", "openai:gpt-6-luna", "OPENAI_API_KEY"),
+    "anthropic": ("Anthropic", "anthropic:claude-haiku-5-5", "ANTHROPIC_API_KEY"),
+    "gemini": ("Gemini", "gemini:gemini-3.1-flash-lite", "GEMINI_API_KEY"),
+    "openrouter": ("OpenRouter", "openrouter:anthropic/claude-haiku-5.5", "OPENROUTER_API_KEY"),
+    "openai-compatible": ("自定义（OpenAI 兼容）", "openai-compatible:", "OPENAI_COMPATIBLE_API_KEY"),
 }
-RECIPIENTS = {"ark": ARK_RECIPIENT, "raixis": RECIPIENT, "deepseek": DEEPSEEK_RECIPIENT, "ollama": LOCAL_RECIPIENT}
+KEY_OPTIONAL_PROVIDERS = frozenset({"openai-compatible"})
+KEY_OPS = frozenset({f"{p}_{act}" for p in DIRECT for act in ("status", "save", "remove", "verify")}) | frozenset(
+    {"seed_status", "seed_save", "seed_remove"}
+)
+WATCH_KEY_OPS = frozenset({f"{p}_{act}" for p in DIRECT for act in ("remove", "verify")}) | frozenset({"seed_remove"})
+RECIPIENTS = {
+    "ark": ARK_RECIPIENT,
+    "raixis": RECIPIENT,
+    "deepseek": DEEPSEEK_RECIPIENT,
+    "openai": OPENAI_RECIPIENT,
+    "anthropic": ANTHROPIC_RECIPIENT,
+    "gemini": GEMINI_RECIPIENT,
+    "openrouter": OPENROUTER_RECIPIENT,
+    "bailian": BAILIAN_RECIPIENT,
+    "ollama": LOCAL_RECIPIENT,
+}
+_ROUTED_COMPANIES = {
+    "google": "Google",
+    "openai": "OpenAI",
+    "anthropic": "Anthropic",
+    "meta-llama": "Meta",
+    "meta": "Meta",
+    "mistralai": "Mistral",
+    "mistral": "Mistral",
+    "qwen": "Alibaba Cloud",
+    "x-ai": "xAI",
+    "xai": "xAI",
+    "deepseek": "DeepSeek",
+    "moonshotai": "Moonshot AI",
+    "z-ai": "Zhipu AI",
+    "amazon": "Amazon",
+    "microsoft": "Microsoft",
+    "cohere": "Cohere",
+}
 MODES = {"dry-run": "预演", "guide": "指导", "background": "后台操作", "drive": "前台控制"}
 send_lock = threading.Lock()
 
@@ -233,12 +282,38 @@ def allowed_account():
     return a
 
 
+RAIXIS_QWEN_LIVE = "raixis-realtime:qwen3.8-omni-flash-realtime"
+HOSTED_QWEN_LIVE_MESSAGES = frozenset(
+    {
+        "锐识实时语音请求无效，请更新客户端或稍后重试。",
+        "锐识登录已过期，请重新登录。",
+        "锐识积分不足，请充值后恢复监听。",
+        "请确认锐识账号已开通千问实时语音。",
+        "锐识实时请求过于频繁，请稍后重试。",
+        "锐识实时连接过多，请关闭其他监听后重试。",
+        "锐识实时语音连接超时，请稍后重试。",
+        "锐识实时服务暂不可用，请稍后重试。",
+        "锐识实时服务拒绝了请求，请检查模型权限。",
+        "锐识实时连接失败，请检查网络和登录状态。",
+        "请先登录锐识账号。",
+        "当前锐识账号未开通千问实时语音。",
+    }
+)
+
+
 def live_route(speech, profile):
     # Mirror AppState.hostedVoice. Only the authenticated account can select
     # hosted A/V, never a model name or a capability supplied by the webview.
     if speech == "raixis-live" and profile.get("signed") and profile.get("realtime") is True:
         return "Raixis-Qwen" if profile.get("qwenRealtime") is True else "Raixis-Realtime"
     return "Raixis-Live"
+
+
+def text_live_provider(provider, mode, profile):
+    """Route drive/guide typed commands through hosted Qwen Live when the verified account supports it."""
+    if provider == "raixis" and mode in ("drive", "guide") and profile and profile.get("qwenRealtime") is True:
+        return RAIXIS_QWEN_LIVE
+    return None
 
 
 def key_path(provider):
@@ -289,33 +364,134 @@ def check_key_format(value):
     return key
 
 
-def check_catalog(provider, key):
+def check_model_id(provider, raw_model):
+    if provider == "ollama":
+        model = raw_model.strip() if isinstance(raw_model, str) else ""
+        if (
+            not isinstance(raw_model, str)
+            or not 1 <= len(model) <= 128
+            or not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)*(?::[\w.-]+)?", model, re.ASCII)
+            or model.lower().endswith(("-cloud", ":cloud"))
+        ):
+            raise Failure("请填写本机 Ollama 的视觉模型名称，例如 qwen3-vl:4b-instruct。")
+        return model
+    if provider not in DIRECT:
+        raise Failure("请重新选择模型服务。")
+    default_model = DIRECT[provider][1].split(":", 1)[1]
+    if raw_model is None or (isinstance(raw_model, str) and not raw_model.strip()):
+        if not default_model:
+            raise Failure(f"请填写{DIRECT[provider][0]}的模型 ID，例如 gpt-4o-mini。")
+        return default_model
+    if not isinstance(raw_model, str):
+        raise Failure("模型 ID 格式无效。")
+    model = raw_model.strip()
+    if not 1 <= len(model) <= 128 or not re.fullmatch(r"[A-Za-z0-9._:@/+-]{1,128}", model):
+        raise Failure("模型 ID 仅支持字母、数字及 . _ : @ / + -，且不能包含空格或换行。")
+    return model
+
+
+def check_custom_base_url(provider, raw_url):
+    if raw_url is None or (isinstance(raw_url, str) and not raw_url.strip()):
+        if provider == "openai-compatible":
+            raise Failure("请填写自定义（OpenAI 兼容）服务的接口地址（Base URL）。")
+        return None
+    if not isinstance(raw_url, str):
+        raise Failure("接口地址格式无效。")
+    url = raw_url.strip()
+    if len(url) > 2048 or any(ord(c) <= 32 or ord(c) == 127 for c in url):
+        raise Failure("接口地址包含无效字符或长度超限。")
+    try:
+        check_base_url(provider, url)
+    except ValueError:
+        raise Failure("接口地址无效：请使用 https://（本机地址可用 http://），且不要包含用户名或密码。") from None
+    if provider in ("openai-compatible", "ollama") and "?" in url:
+        return url
+    return url.rstrip("/")
+
+
+def _catalog_base_url(provider, custom_base_url=None):
+    base = custom_base_url
+    if not base:
+        if provider == "bailian":
+            base = BAILIAN_DEFAULT_BASE_URL
+        else:
+            base = DEFAULT_BASE_URLS.get(provider, "")
+    base = base.strip().rstrip("/")
+    if base.lower().endswith("/chat/completions"):
+        base = base[: -len("/chat/completions")].rstrip("/")
+    return base
+
+
+def _catalog_headers(provider, key):
+    if not key:
+        return {"Accept": "application/json"}
+    if provider == "anthropic":
+        return {"x-api-key": key, "anthropic-version": "2023-06-01", "Accept": "application/json"}
+    if provider == "gemini":
+        return {"x-goog-api-key": key, "Accept": "application/json"}
+    return {"Authorization": "Bearer " + key, "Accept": "application/json"}
+
+
+def _parse_catalog_ids(provider, payload):
+    if not isinstance(payload, dict):
+        raise ValueError
+    if provider == "gemini" and isinstance(payload.get("models"), list):
+        ids = set()
+        for item in payload["models"]:
+            if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+                raise ValueError
+            ids.add(item["name"].removeprefix("models/").strip())
+        return ids
+    rows = payload.get("data")
+    if rows is None and isinstance(payload.get("Result"), dict):
+        rows = payload["Result"].get("Items")
+    if not isinstance(rows, list):
+        raise ValueError
+    ids = set()
+    for item in rows:
+        if not isinstance(item, dict):
+            raise ValueError
+        raw_id = item.get("id") if isinstance(item.get("id"), str) else item.get("Id")
+        if not isinstance(raw_id, str):
+            raise ValueError
+        ids.add(raw_id.strip())
+    return ids
+
+
+def check_catalog(provider, key, *, model=None, base_url=None):
     """One explicit metadata request. Never expose raw headers, body or errors."""
     import httpx
 
-    label, spec, _ = DIRECT[provider]
-    key = check_key_format(key)
+    label, default_spec, _ = DIRECT[provider]
+    if key is not None and key != "":
+        key = check_key_format(key)
+    elif provider not in KEY_OPTIONAL_PROVIDERS:
+        raise Failure(f"请先保存 {label} API Key。")
+    else:
+        key = None
+    custom_url = check_custom_base_url(provider, base_url)
+    target_base = _catalog_base_url(provider, custom_url)
+    if not target_base:
+        raise Failure(f"请先填写 {label} 的接口地址。")
+    target_model = (model or "").strip() or default_spec.split(":", 1)[1]
+    is_loopback = _is_loopback(urlsplit(target_base).hostname)
     try:
-        with httpx.Client(trust_env=False, follow_redirects=False, timeout=12) as client:
-            resp = client.get(DEFAULT_BASE_URLS[provider] + "/models", headers={"Authorization": "Bearer " + key})
+        with httpx.Client(trust_env=not is_loopback, follow_redirects=False, timeout=12) as client:
+            resp = client.get(target_base + "/models", headers=_catalog_headers(provider, key))
         status = resp.status_code
         if status != 200:
             code = ""
             try:
-                if resp.json()["error"]["code"] == "AuthenticationError":
-                    code = "AuthenticationError"
-            except (ValueError, KeyError, TypeError):
+                err = resp.json().get("error")
+                if isinstance(err, dict) and isinstance(err.get("code"), str):
+                    code = err["code"]
+            except (ValueError, KeyError, TypeError, AttributeError):
                 pass
             return dict(status=status, code=code)
-        models = resp.json()["data"]
-        if not isinstance(models, list) or not all(
-            isinstance(m, dict) and isinstance(m.get("id"), str) for m in models
-        ):
-            raise ValueError
-        ids = {m["id"] for m in models}
-        return dict(status=200, visible=spec.split(":", 1)[1] in ids)
+        ids = _parse_catalog_ids(provider, resp.json())
+        return dict(status=200, visible=(target_model in ids) if target_model else bool(ids), count=len(ids))
     except httpx.HTTPError:
-        raise Failure(f"{label} 模型列表请求未完成，请检查网络连接。") from None
+        raise Failure(f"{label} 模型列表请求未完成，请检查网络连接和接口地址。") from None
     except (ValueError, KeyError, TypeError):
         raise Failure(f"{label} 模型列表格式异常，暂时无法确认模型权限。") from None
 
@@ -326,13 +502,18 @@ def key_settings(req):
     if op == "status":
         return dict(saved=bool(saved_key(provider)))
     if op == "verify":
+        custom_url = check_custom_base_url(provider, req.get("baseUrl"))
         key = saved_key(provider)
-        if not key:
+        if not key and provider not in KEY_OPTIONAL_PROVIDERS:
             raise Failure(f"请先保存 {label} API Key。")
-        check_key_format(key)
-        if not confirm("验证密钥", f"使用已保存的密钥向 {label} 查询一次模型列表？不发画面或指令，不调用推理。"):
+        if key:
+            check_key_format(key)
+        host = urlsplit(custom_url).hostname if custom_url else ""
+        dest = f"{label}（{host}）" if host else label
+        auth_note = "使用已保存的密钥" if key else "不携带密钥"
+        if not confirm("验证连接", f"{auth_note}向 {dest} 查询一次模型列表？不发画面或指令，不调用推理。"):
             raise Failure("已取消验证。")
-        return dict(saved=True, **check_catalog(provider, key))
+        return dict(saved=bool(key), **check_catalog(provider, key, model=req.get("model"), base_url=custom_url))
     path = key_path(provider)
     try:
         if op == "remove":
@@ -355,34 +536,51 @@ def key_settings(req):
         raise Failure("无法更新本机加密密钥，请检查 Windows 用户权限。") from None
 
 
+def task_base_url(provider, req):
+    if provider == "raixis" or is_official_build():
+        return None
+    return check_custom_base_url(provider, req.get("baseUrl"))
+
+
 def task_service(provider, req):
-    """Select the disclosed task destination. No key or endpoint comes from the task request."""
+    """Select the disclosed task destination. No key comes from the task request."""
     if provider == "raixis":
-        return RAIXIS_SEED, "星图锐识", "可能消耗锐识积分", {}
+        return RAIXIS_SEED, "星图锐识", "由星图锐识处理", {}
     if is_official_build():
         raise Failure("官方版仅支持锐识账号接入，请先登录锐识账号。")
     if provider == "ollama":
-        model = req.get("ollamaModel")
-        if (
-            not isinstance(model, str)
-            or not 1 <= len(model) <= 128
-            or not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)*(?::[\w.-]+)?", model, re.ASCII)
-            or model.lower().endswith(("-cloud", ":cloud"))
-        ):
-            raise Failure("请填写本机 Ollama 的视觉模型名称，例如 qwen3-vl:4b-instruct。")
+        raw_model = req.get("model") if req.get("model") not in (None, "") else req.get("ollamaModel")
+        model = check_model_id("ollama", raw_model)
+        base_url = check_custom_base_url("ollama", req.get("baseUrl"))
+        host = urlsplit(base_url).hostname if base_url else None
+        if host and not _is_loopback(host):
+            return f"ollama:{model}", f"Ollama（{host}）", f"由 {host} 上的 Ollama 服务处理", {}
         return f"ollama:{model}", "本机 Ollama", "由本机 Ollama 服务处理", {}
     if isinstance(provider, str) and provider in DIRECT:
-        label, spec, key_env = DIRECT[provider]
+        label, _, key_env = DIRECT[provider]
+        model = check_model_id(provider, req.get("model"))
+        base_url = check_custom_base_url(provider, req.get("baseUrl"))
         key = saved_key(provider)
-        if not key:
+        if not key and provider not in KEY_OPTIONAL_PROVIDERS:
             raise Failure(f"请先在「模型与语音」保存 {label} API Key。")
-        return spec, label, f"由{label}账号计费", {key_env: check_key_format(key)}
+        keys_env = {key_env: check_key_format(key)} if key else {}
+        host = urlsplit(base_url).hostname if base_url else None
+        display_label = f"{label}（{host}）" if host else label
+        cost = (
+            f"由 {host} 上的自定义兼容服务处理"
+            if provider == "openai-compatible" and host
+            else f"由{display_label}计费"
+        )
+        return f"{provider}:{model}", display_label, cost, keys_env
     raise Failure("请重新选择模型服务。")
 
 
 def problem(message, provider="raixis"):
     if provider == "ollama":
-        return "请检查本机 Ollama 服务是否已启动，所选模型是否已安装并支持看图。"
+        return "请检查 Ollama 服务是否已启动、接口地址是否正确，以及所选模型是否支持看图。"
+    stripped = message.strip()
+    if provider == "raixis" and stripped in HOSTED_QWEN_LIVE_MESSAGES:
+        return stripped
     for notice in (
         "锐识实时语音请求无效",
         "锐识登录已过期，请重新登录",
@@ -396,20 +594,32 @@ def problem(message, provider="raixis"):
         if notice in message:
             return notice
     if provider == "deepseek":
-        match = re.search(r"\bHTTP (\d{3}) from api\.deepseek\.com\b", message)
+        match = re.search(r"\bHTTP (\d{3})\b", message)
         status = match[1] if match else ""
         return {
-            "401": "DeepSeek 鉴权失败（401），请在「账号与语音」验证密钥。",
+            "401": "DeepSeek 鉴权失败（401），请在「模型与语音」验证密钥。",
             "402": "DeepSeek 余额不足（402），请检查账号余额。",
             "403": "DeepSeek 拒绝访问（403），请检查账号权限。",
+            "404": "DeepSeek 模型或接口不存在（404），请检查模型 ID 和接口地址。",
             "429": "DeepSeek 请求受限（429），请稍后重试。",
-        }.get(status, "DeepSeek 请求未完成，请检查网络和模型权限。")
+        }.get(status, "DeepSeek 请求未完成，请检查网络、接口地址和模型权限。")
     if provider == "ark":
         if re.search(r"\bArk HTTP 401\b", message):
             return "方舟鉴权失败（401）。请在「模型与语音」验证密钥。"
         if re.search(r"\bArk HTTP (403|404)\b", message):
-            return "请检查方舟北京区模型是否可用，以及账号的模型权限。"
-        return "方舟请求未完成，请检查网络和模型服务。"
+            return "请检查方舟模型或推理接入点是否可用，以及账号的模型权限。"
+        return "方舟请求未完成，请检查网络、接口地址和模型服务。"
+    if provider in DIRECT:
+        label = DIRECT[provider][0]
+        match = re.search(r"\bHTTP (\d{3})\b", message)
+        status = match[1] if match else ""
+        return {
+            "401": f"{label} 鉴权失败（401），请在「模型与语音」核对 API Key。",
+            "402": f"{label} 余额不足（402），请检查账号额度。",
+            "403": f"{label} 拒绝访问（403），请检查账号或模型权限。",
+            "404": f"{label} 模型或接口不存在（404），请检查模型 ID 和接口地址。",
+            "429": f"{label} 请求受限（429），请稍后重试。",
+        }.get(status, f"{label} 请求未完成，请检查网络、接口地址、模型 ID 和权限。")
     if "upstream HTTP 401" in message:
         trace = re.search(r"Raixis HTTP 502 \(upstream HTTP 401\) trace=([0-9a-fA-F]{32})\Z", message)
         detail = f"请向服务方提供追踪号 {trace[1]}" if trace else "请联系服务方检查上游授权。"
@@ -551,10 +761,96 @@ def scope(req):
     raise Failure("请重新选择共享范围。")
 
 
-def verified(probe, provider="raixis"):
-    expected = RECIPIENTS.get(provider)
+_COMPANY_NAMES = {
+    "ark": "Volcengine Ark (Doubao)",
+    "raixis": "Raixis",
+    "deepseek": "DeepSeek",
+    "openai": "OpenAI",
+    "anthropic": "Anthropic",
+    "gemini": "Google",
+    "openrouter": "OpenRouter",
+    "bailian": "Alibaba Cloud",
+}
+_DEFAULT_HOSTS = {
+    "ark": "ark.cn-beijing.volces.com",
+    "deepseek": "api.deepseek.com",
+    "openai": "api.openai.com",
+    "anthropic": "api.anthropic.com",
+    "gemini": "generativelanguage.googleapis.com",
+    "openrouter": "openrouter.ai",
+    "bailian": "maas.qianwenaiapi.com",
+}
+
+
+def _url_host(url):
+    if not isinstance(url, str) or not url.strip():
+        return None
+    rest = url.strip().split("://", 1)[-1]
+    authority = re.split(r"[/?#]", rest, maxsplit=1)[0]
+    authority = authority.rsplit("@", 1)[-1]
+    if authority.startswith("["):
+        return authority[1:].split("]", 1)[0] or None
+    return authority.split(":", 1)[0] or None
+
+
+def _custom_gateway_host(provider, base_url):
+    default = _DEFAULT_HOSTS.get(provider)
+    if not default or not base_url:
+        return None
+    host = _url_host(base_url)
+    if not host:
+        return None
+    lower = host.lower()
+    if provider == "bailian" and (
+        lower == "maas.qianwenaiapi.com"
+        or lower == "dashscope.aliyuncs.com"
+        or lower.endswith(".dashscope.aliyuncs.com")
+    ):
+        return None
+    if lower == default:
+        return None
+    return host
+
+
+def expected_recipient(provider="raixis", *, spec=None, base_url=None):
+    if provider == "ollama":
+        host = _url_host(base_url)
+        if host and not _is_loopback(host):
+            return f"hosted services the brain sends screen, text or audio to: the Ollama server at {host} (planner)"
+        return LOCAL_RECIPIENT
+    if provider == "openai-compatible":
+        host = _url_host(base_url)
+        if not host:
+            return None
+        if _is_loopback(host):
+            return LOCAL_RECIPIENT
+        return f"hosted services the brain sends screen, text or audio to: the OpenAI-compatible server at {host} (planner)"
+    company = _COMPANY_NAMES.get(provider)
+    if not company:
+        return None
+    model = spec.split(":", 1)[1].strip() if isinstance(spec, str) and ":" in spec else ""
+    routed = None
+    if "/" in model:
+        candidate = _ROUTED_COMPANIES.get(model.split("/", 1)[0].lower())
+        if candidate and candidate != company:
+            routed = candidate
+    gateway = _custom_gateway_host(provider, base_url)
+    if routed and gateway:
+        return (
+            f"hosted services the brain sends screen, text or audio to: {company} ({routed} model, {gateway}) (planner)"
+        )
+    if routed:
+        return f"hosted services the brain sends screen, text or audio to: {company} ({routed} model) (planner)"
+    if gateway:
+        return f"hosted services the brain sends screen, text or audio to: {company} ({gateway}) (planner)"
+    return f"hosted services the brain sends screen, text or audio to: {company} (planner)"
+
+
+def verified(probe, provider="raixis", *, spec=None, base_url=None):
+    expected = expected_recipient(provider, spec=spec, base_url=base_url)
     return (
-        "brain verified: it is the brain this launch started" in probe.splitlines()
+        expected is not None
+        and "brain verified: it is the brain this launch started" in probe.splitlines()
         and "connected, no screen sent" in probe
         and [line for line in probe.splitlines() if line.startswith("hosted services")] == [expected]
     )
@@ -617,6 +913,27 @@ def terminal(output, code):
     return "refused" if results and results[-1] == "SD refused" else "done"
 
 
+def _clean_options(raw):
+    if not isinstance(raw, list):
+        return []
+    out = []
+    seen = set()
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        cleaned = " ".join(item.split()).strip()
+        if not cleaned or len(cleaned) > 64:
+            continue
+        key = cleaned.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(cleaned)
+        if len(out) >= 4:
+            break
+    return out
+
+
 class Task:
     def __init__(self, extra=b""):
         self.extra = extra
@@ -635,12 +952,14 @@ class Task:
         self.prompt_lock = threading.Lock()
         self.pending_prompt = None
         self.needs_input = False
+        self.question_options = []
         self.trace_lock = threading.Lock()
         self.timeline = None
         self.first_pcm = True
         self.partial_received = False
         self.live_id = None
         self.live_ready = False
+        self.live_ended_cleanly = False
         self.live_error = None
         self.event_error = None
         self.live_audio = False
@@ -688,14 +1007,20 @@ class Task:
         if self.live_id and "SD live_limit" in output.splitlines() and state == "done":
             self.record("live_limit")
             return dict(text="本次通话已满 5 分钟，已停止共享。请核对最后一步。", limit=True)
+        if self.live_id and self.live_ended_cleanly and state in ("pipe", "done"):
+            self.record("live_muted_done")
+            return dict(text="\n".join(self.answers) or "已暂停聆听，停止语音和画面共享。", muted=True)
         if state == "task_stopped":
             if self.approval_error:
                 state = self.approval_error
             elif self.problem_code in ("timeout", "unverified", "stuck", "max_turns"):
                 state = self.problem_code
-            elif self.failure and self.problem_code in ("error", "provider", "model"):
+            elif self.failure and self.problem_code in ("error", "provider", "model", "task"):
                 self.record("model_error")
                 raise Failure(self.failure)
+        elif state == "connection" and self.failure and self.problem_code == "task":
+            self.record("model_error")
+            raise Failure(self.failure)
         if state != "done":
             self.record("stopped_after_approval" if state == "approval_stale" else state)
             if state == "max_turns" and self.failure:
@@ -704,7 +1029,10 @@ class Task:
                 raise Failure(REFUSAL_DETAILS[self.refusal])
             raise Failure(REASONS[state])
         self.record("needs_input" if self.needs_input else "done")
-        return dict(text="\n".join(self.answers) or "任务已结束，请核对结果。", needs_input=self.needs_input)
+        result = dict(text="\n".join(self.answers) or "任务已结束，请核对结果。", needs_input=self.needs_input)
+        if self.question_options:
+            result["options"] = list(self.question_options)
+        return result
 
     def reply(self, ident, ok, **extra):
         with self.pipe:
@@ -720,12 +1048,49 @@ class Task:
                 if data.get("stop"):
                     reason = "manual"
                     break
+                if data.get("action") == "clear":
+                    self.reply(None, True, action="clear")
+                    continue
                 if "ink" in data:
                     if self.timeline is not None:
                         self.timeline.ink(data)
                     continue
                 if data.get("played") is True and self.reply_voice and data.get("stream") == self.live_id:
                     self.record("voice_played")
+                    continue
+                if "live_audio" in data:
+                    active = data["live_audio"]
+                    if (
+                        self.live_id
+                        and self.live_ready
+                        and data.get("stream") == self.live_id
+                        and isinstance(active, bool)
+                    ):
+                        with self.pipe:
+                            if self.service and self.service.poll() is None:
+                                try:
+                                    self.service.stdin.write((json.dumps({"live_audio": active}) + "\n").encode())
+                                    self.service.stdin.flush()
+                                except (OSError, ValueError):
+                                    pass
+                    continue
+                if "text" in data:
+                    text = data["text"]
+                    if (
+                        self.live_id
+                        and self.live_ready
+                        and data.get("stream") == self.live_id
+                        and isinstance(text, str)
+                    ):
+                        cleaned = text.strip()
+                        if cleaned and len(cleaned) <= 200:
+                            with self.pipe:
+                                if self.service and self.service.poll() is None:
+                                    try:
+                                        self.service.stdin.write((json.dumps({"live_text": cleaned}) + "\n").encode())
+                                        self.service.stdin.flush()
+                                    except (OSError, ValueError):
+                                        pass
                     continue
                 if "pcm" in data:
                     pcm = data["pcm"]
@@ -883,6 +1248,18 @@ class Task:
                 kind = msg.get("kind")
                 if kind == "reply_only":
                     emit("live", stream=self.live_id, kind="reply_only")
+                if kind == "audio_paused":
+                    paused = msg.get("paused") is True
+                    self.record("live_audio_paused" if paused else "live_audio_resumed")
+                    extra = {"error": str(msg["error"])[:200]} if msg.get("error") else {}
+                    emit("live", stream=self.live_id, kind="audio_paused", paused=paused, **extra)
+                if kind == "ended":
+                    self.live_ended_cleanly = True
+                    self.live_ready = False
+                    self.record("live_ended_muted")
+                    emit("live", stream=self.live_id, kind="state", on=False)
+                    if self.client and not self.client.stdin.closed:
+                        self.client.stdin.close()
                 if kind == "view" and msg.get("status") in ("stale", "ready"):
                     self.record("live_view_" + msg["status"])
                     emit("live", stream=self.live_id, kind="view", status=msg["status"])
@@ -893,6 +1270,10 @@ class Task:
                     if self.reply_voice and self.live_ready and answer:
                         self.queue_reply(answer)
                 if kind == "state":
+                    if msg.get("on") is False and msg.get("task_active") is True:
+                        self.record("live_audio_paused")
+                        emit("live", stream=self.live_id, kind="audio_paused", paused=True)
+                        continue
                     with self.startup_lock:
                         if not self.awaiting_live and self.live_error:
                             continue
@@ -920,6 +1301,8 @@ class Task:
                     emit("live", stream=self.live_id, kind=kind, pcm=msg["pcm"])
                 elif kind == "transcript" and msg.get("role") in ("agent", "user"):
                     final = msg.get("final") is True
+                    after_reply = msg.get("after_reply") is True
+                    acting = msg.get("acting") is True
                     if final:
                         conversation(msg["role"], text)
                     if not final and not self.partial_received:
@@ -928,10 +1311,10 @@ class Task:
                             self.timeline.add("partial_" + msg["role"])
                     if final:
                         self.partial_received = False
-                        if msg["role"] == "user":
+                        if msg["role"] == "user" and not after_reply:
                             self.live_audio = False
                         self.record("live_" + msg["role"])
-                        if msg["role"] == "user":
+                        if msg["role"] == "user" and not after_reply:
                             if self.provider == "raixis":
                                 self.reply_generation += 1
                                 self.synthesizing = None
@@ -941,7 +1324,26 @@ class Task:
                             self.refusal = None
                             self.failure = ""
                             self.problem_code = None
-                    emit("live", stream=self.live_id, kind=kind, role=msg["role"], final=final, text=text[:400])
+                    question = msg.get("question") is True and msg["role"] == "agent"
+                    options = _clean_options(msg.get("options")) if question else []
+                    extra = {}
+                    if question:
+                        extra["question"] = True
+                        if options:
+                            extra["options"] = options
+                    if after_reply:
+                        extra["after_reply"] = True
+                    if acting:
+                        extra["acting"] = True
+                    emit(
+                        "live",
+                        stream=self.live_id,
+                        kind=kind,
+                        role=msg["role"],
+                        final=final,
+                        text=text[:400],
+                        **extra,
+                    )
                 elif kind == "activity" and msg.get("interrupted"):
                     self.voice_answer = ""
                     self.refusal = None
@@ -954,6 +1356,10 @@ class Task:
                     else:
                         self.reply_generation += 1
                         emit("live", stream=self.live_id, kind="interrupted")
+            elif event == "status" and self.live_id:
+                label = msg.get("label")
+                if label in ("Listening", "Working"):
+                    emit("live", stream=self.live_id, kind="status", label=label)
             elif event == "approve":
                 self.begin_prompt(ident, msg)
             elif event == "dismiss" and ident:
@@ -1067,6 +1473,8 @@ class Task:
                     conversation("error", self.failure)
             elif event == "task":
                 self.needs_input = msg.get("needs_input") is True
+                if msg.get("state") == "active":
+                    self.question_options = []
                 if msg.get("state") in ("active", "done", "stopped"):
                     self.record("planner_" + msg["state"])
                     if self.live_id:
@@ -1077,7 +1485,9 @@ class Task:
                     self.answers.append(text)
                     self.record("summary_received")
             elif event == "say":
-                self.answer(text)
+                question = msg.get("question") is True
+                options = _clean_options(msg.get("options")) if question else []
+                self.answer(text, question=question, options=options)
             elif event == "step":
                 verb = msg.get("verb")
                 known = ("open", "click", "type", "press", "scroll", "move", "inspect", "drag", "wait", "do", "done")
@@ -1140,16 +1550,24 @@ class Task:
                     text=str(exc) if isinstance(exc, Failure) else "豆包语音播报失败，请检查语音密钥和实时音视频权限。",
                 )
 
-    def answer(self, text, *, drawing=False):
+    def answer(self, text, *, drawing=False, question=False, options=None):
         conversation("agent", text)
+        cleaned = _clean_options(options) if question else []
+        if question:
+            self.needs_input = True
+        if cleaned:
+            self.question_options = cleaned
+        elif not drawing:
+            self.question_options = []
+        extra = {"question": True, **({"options": cleaned} if cleaned else {})} if question else {}
         if self.live_id and self.provider == "raixis":
             self.voice_answer = text.strip()[:400]
             self.record("live_agent")
-            emit("live", stream=self.live_id, kind="transcript", role="agent", final=True, text=text[:400])
+            emit("live", stream=self.live_id, kind="transcript", role="agent", final=True, text=text[:400], **extra)
         else:
             self.answers.append(text)
             if not drawing:
-                emit("answer", text=text)
+                emit("answer", text=text, **extra)
 
     def run(self, req):
         self.pointer = req.get("pointer") is True
@@ -1227,6 +1645,7 @@ class Task:
         if mode == "drive" and req.get("drive") is not True:
             raise Failure("请先在安全设置中开启前台控制。")
         spec, label, cost, service_keys = service
+        profile = None
         if self.provider == "raixis":
             emit("status", text="正在验证锐识账号")
             self.record("account_start")
@@ -1241,6 +1660,9 @@ class Task:
                 hosted = text in ("Raixis-Qwen", "Raixis-Realtime")
                 emit("live", stream=self.live_id, kind="route", hosted=hosted)
                 self.record("realtime_gateway" if hosted else "voice_disabled")
+        text_live = None if self.live_id else text_live_provider(self.provider, mode, profile)
+        if text_live:
+            self.record("text_qwen_live")
         self.scope_note = f"{description}\n本次指令：{text[:150]}{'…' if len(text) > 150 else ''}"
         args = task_args(mode, app, text, island=island)
         self.record(self.provider)
@@ -1294,8 +1716,21 @@ class Task:
             STARDIVE_PACE=str([0, 1, 2][int(req["pace"])]),
             STARDIVE_POINTER_TOLERANCE=req["tolerance"],
         )
+        env.pop("FREEFALL_APP_BASE_URLS", None)
+        env.pop("STARDIVE_TEXT_LIVE_PROVIDER", None)
+        if text_live:
+            env["STARDIVE_TEXT_LIVE_PROVIDER"] = text_live
+        base_url = task_base_url(self.provider, req)
         if self.provider == "ollama":
-            env["FREEFALL_OLLAMA_BASE_URL"] = DEFAULT_BASE_URLS["ollama"]
+            env["FREEFALL_OLLAMA_BASE_URL"] = base_url or DEFAULT_BASE_URLS["ollama"]
+            if base_url:
+                env["FREEFALL_APP_BASE_URLS"] = "ollama"
+        elif not is_official_build() and self.provider != "raixis":
+            if self.provider == "bailian" and not base_url:
+                env["FREEFALL_BAILIAN_PLATFORM"] = "qianwen"
+            if base_url:
+                env[f"FREEFALL_{self.provider.upper().replace('-', '_')}_BASE_URL"] = base_url
+                env["FREEFALL_APP_BASE_URLS"] = self.provider
         if self.live_id and self.provider == "raixis":
             speaker = req.get("speaker", "session")
             if speaker not in ("off", "session", "saved"):
@@ -1359,7 +1794,9 @@ class Task:
                 except OSError:
                     time.sleep(0.12)
             probe = sp.run([CLIENT, "--brain", url], timeout=12, env=env, **options)
-            if probe.returncode or not verified(probe.stdout.decode("utf8", "replace"), self.provider):
+            if probe.returncode or not verified(
+                probe.stdout.decode("utf8", "replace"), self.provider, spec=spec, base_url=base_url
+            ):
                 raise Failure("本机服务身份或接收方不符，已取消共享。")
             if not island:
                 # Legacy non-island callers have no visible destination indicator.
@@ -1497,9 +1934,10 @@ def run(req, extra=b""):
             action = req.get("action")
             if action == "enroll":
                 audio = req.get("pcm")
-                if not isinstance(audio, str) or len(audio) > 512000:
+                if not isinstance(audio, str) or len(audio) > 960000:
                     raise ValueError
-                enroll(base64.b64decode(audio, validate=True))
+                pcm_bytes = base64.b64decode(audio, validate=True)
+                enroll(pcm_bytes)
             elif action == "remove":
                 profile_path().unlink(missing_ok=True)
             elif action != "read":
@@ -1509,29 +1947,41 @@ def run(req, extra=b""):
             raise Failure("声纹操作失败。录入时请单独连续说话至少 3 秒，并检查本机模型。") from None
     if op == "voice_profile":
         from freefall.audio.windows_frontend import AudioError, profile
+        from freefall.audio.windows_speaker import enroll as speaker_enroll
+        from freefall.audio.windows_speaker import profile_path as speaker_profile_path
 
         try:
+            action = req.get("action")
             raw = req.get("pcm", "")
             if not isinstance(raw, str) or len(raw) > 960000:
                 raise AudioError("声纹录音长度无效。")
-            return profile(req.get("action"), base64.b64decode(raw, validate=True), req.get("enabled"))
+            pcm_bytes = base64.b64decode(raw, validate=True) if raw else b""
+            if action == "enroll":
+                # Unify 10-second enrollment across single-shot and continuous speech:
+                # always prepare local models on demand if needed, then write both templates.
+                try:
+                    profile("prepare")
+                except Exception:
+                    pass
+                result = profile("enroll", pcm_bytes, req.get("enabled"))
+                try:
+                    speaker_enroll(pcm_bytes)
+                except Exception:
+                    pass
+                if req.get("enabled") is True and result.get("enrolled"):
+                    result = profile("toggle", b"", True)
+                result["speakerSaved"] = speaker_profile_path().is_file()
+                return result
+            if action == "delete":
+                speaker_profile_path().unlink(missing_ok=True)
+            result = profile(action, pcm_bytes, req.get("enabled"))
+            result["speakerSaved"] = speaker_profile_path().is_file()
+            return result
         except AudioError as exc:
             raise Failure(str(exc)) from None
         except Exception:
             raise Failure("无法准备本地声纹，请检查网络、模型及本机存储权限。") from None
-    if op in (
-        "seed_status",
-        "seed_save",
-        "seed_remove",
-        "ark_status",
-        "ark_save",
-        "ark_remove",
-        "ark_verify",
-        "deepseek_status",
-        "deepseek_save",
-        "deepseek_remove",
-        "deepseek_verify",
-    ):
+    if op in KEY_OPS:
         if is_official_build() or op.startswith("seed_"):
             raise Failure("当前版本不支持此 API 密钥。")
         return key_settings(req)
@@ -1629,11 +2079,38 @@ def run(req, extra=b""):
             current=current,
             files=out.get("files", 0),
         )
+    if op == "update_download":
+        return download_windows_installer(req)
+    if op == "history":
+        return handle_history(req)
+    if op == "diagnostic_report":
+        return build_diagnostic_report(req)
+    if op == "feedback_qr":
+        return fetch_feedback_qr(req)
     if op == "screens":
         return screens()
     if op == "apps":
         return apps()
-    if op in ("task", "live"):
+    if op == "task":
+        started = time.time()
+        try:
+            res = Task(extra).run(req)
+        except Failure as exc:
+            record_history_entry(
+                req,
+                status="stopped" if str(exc).startswith(("已停止", "已取消", "已连续")) else "error",
+                result=str(exc),
+                started=started,
+            )
+            raise
+        record_history_entry(
+            req,
+            status="needs_input" if res.get("needs_input") else "done",
+            result=str(res.get("text") or ""),
+            started=started,
+        )
+        return res
+    if op == "live":
         return Task(extra).run(req)
     if op == "voice":
         timeline = Timeline("voice")
@@ -1648,6 +2125,463 @@ def run(req, extra=b""):
         finally:
             timeline.close()
     return account(op, extra)
+
+
+WINDOWS_INSTALLER_NAME = "StarDive-windows-x64.exe"
+WINDOWS_PUBLISHER = "Beijing Starixs Technology Co., Ltd"
+HISTORY_LIMIT = 60
+
+
+def _history_path():
+    return Path.home() / ".stardive" / "task-history.json"
+
+
+def _acquire_history_lock(fh):
+    deadline = time.monotonic() + 2.0
+    if sys.platform == "win32":
+        import msvcrt
+
+        while True:
+            try:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                return
+            except OSError:
+                if time.monotonic() >= deadline:
+                    return
+                time.sleep(0.02)
+    else:
+        import fcntl
+
+        while True:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except OSError:
+                if time.monotonic() >= deadline:
+                    return
+                time.sleep(0.02)
+
+
+def _release_history_lock(fh):
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
+class _HistoryLock:
+    def __init__(self):
+        self.fh = None
+
+    def __enter__(self):
+        lock_path = _history_path().with_suffix(".lock")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            self.fh = lock_path.open("a+b")
+            _acquire_history_lock(self.fh)
+        except OSError:
+            self.fh = None
+        return self
+
+    def __exit__(self, *_):
+        if self.fh is not None:
+            _release_history_lock(self.fh)
+            try:
+                self.fh.close()
+            except OSError:
+                pass
+            self.fh = None
+
+
+def _load_history():
+    path = _history_path()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def _save_history(entries):
+    path = _history_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, prefix=".task-history-", suffix=".tmp", delete=False
+        ) as fh:
+            tmp = Path(fh.name)
+            fh.write(json.dumps(entries[:HISTORY_LIMIT], ensure_ascii=False, indent=2))
+        os.replace(tmp, path)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+
+
+def record_history_entry(req, *, status, result, started):
+    try:
+        from freefall.redact import redact
+
+        title = redact(str(req.get("text") or "").strip())[:200]
+        if not title:
+            return
+        entry = dict(
+            id=f"{int(started * 1000)}-{os.getpid()}",
+            title=title,
+            status=status,
+            mode=str(req.get("mode") or "dry-run"),
+            provider=str(req.get("provider") or "raixis"),
+            scope=str(req.get("label") or req.get("scope") or ""),
+            result=redact(str(result or "").strip())[:600],
+            startedAt=int(started * 1000),
+            durationMs=max(0, int((time.time() - started) * 1000)),
+        )
+        with _HistoryLock():
+            items = _load_history()
+            items.insert(0, entry)
+            _save_history(items)
+    except Exception:
+        pass
+
+
+def handle_history(req):
+    action = req.get("action") or "list"
+    if action == "clear":
+        try:
+            with _HistoryLock():
+                _save_history([])
+        except OSError:
+            raise Failure("无法清空任务记录，请检查本机存储权限。") from None
+        return dict(items=[])
+    if action == "list":
+        with _HistoryLock():
+            return dict(items=_load_history())
+    raise Failure("不支持的任务记录操作。")
+
+
+def _verify_windows_installer(file_path, expected_version):
+    script = (
+        "$ErrorActionPreference='Stop';"
+        "$s=Get-AuthenticodeSignature -LiteralPath $env:STARDIVE_INSTALLER;"
+        "if($s.Status -ne 'Valid' -or !$s.TimeStamperCertificate -or "
+        "$s.SignerCertificate.GetNameInfo('SimpleName',$false) -cne 'Beijing Starixs Technology Co., Ltd'){exit 1};"
+        "if((Get-Item -LiteralPath $env:STARDIVE_INSTALLER).VersionInfo.FileVersion -ne ($env:STARDIVE_VERSION + '.0')){exit 2};"
+        "exit 0"
+    )
+    ps_exe = (
+        Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    )
+    env = {
+        **os.environ,
+        "STARDIVE_INSTALLER": str(file_path),
+        "STARDIVE_VERSION": expected_version,
+    }
+    proc = sp.run(
+        [str(ps_exe), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+        env=env,
+        capture_output=True,
+        timeout=60,
+        creationflags=getattr(sp, "CREATE_NO_WINDOW", 0),
+    )
+    if proc.returncode != 0:
+        raise Failure("安装包数字签名或版本号校验未通过，已自动删除。")
+
+
+def download_windows_installer(req):
+    from freefall import __version__, hotfix, update
+
+    st = hotfix.runtime_status(brain_dir=ROOT / "brain")
+    current = st["effective_version"] or __version__
+    cur4 = hotfix.parse_version4(current)
+    base_current_3 = f"{cur4[0]}.{cur4[1]}.{cur4[2]}"
+    expected = str(req.get("version") or "").strip()
+    if expected and not re.fullmatch(r"\d+\.\d+\.\d+", expected):
+        raise Failure("无效的目标版本号。")
+
+    desktop_feeds = [
+        update.Feed.starixs_mirror(update.OFFICIAL_OSS_BASE + "/windows"),
+        update.Feed.starixs_mirror(update.OFFICIAL_MIRROR_BASE + "/windows"),
+    ]
+    checked = None
+    active_feed = None
+    last_err = None
+    for idx, feed in enumerate(desktop_feeds):
+        try:
+            checked = update.check(base_current_3, "windows-x64", feed=feed)
+            active_feed = feed
+            break
+        except update.UpdateError as exc:
+            if not exc.recoverable or idx == len(desktop_feeds) - 1:
+                raise Failure(f"检查安装包失败：{exc}") from None
+            last_err = exc
+    if checked is None or active_feed is None:
+        raise Failure(f"检查安装包失败：{last_err or '无法连接更新服务'}")
+    if checked.get("status") != "available":
+        raise Failure("当前已是最新版本，无需下载安装包。")
+    asset = checked.get("asset") or {}
+    version = str(checked.get("version") or "")
+    if asset.get("name") != WINDOWS_INSTALLER_NAME or asset.get("publisher") != WINDOWS_PUBLISHER:
+        raise Failure("更新清单中的安装包名称或发布者不受信任，已取消下载。")
+    if expected and version != expected:
+        raise Failure(f"线上最新版本已更新为 {version}，请重新检查更新后再下载。")
+
+    out_dir = Path.home() / ".stardive" / "updates" / version
+    out_dir.mkdir(parents=True, exist_ok=True)
+    last_pct = [-1]
+
+    def on_progress(got, total):
+        pct = int(got * 100 // max(total, 1))
+        if pct != last_pct[0]:
+            last_pct[0] = pct
+            emit("update_progress", got=int(got), total=int(total), percent=pct, version=version)
+
+    try:
+        saved = update.download(base_current_3, out_dir, "windows-x64", feed=active_feed, progress=on_progress)
+    except update.UpdateError as exc:
+        raise Failure(f"下载安装包失败：{exc}") from None
+    saved_asset = saved.get("asset") or {}
+    final_path = Path(saved.get("path") or "")
+    if (
+        saved.get("version") != version
+        or saved_asset.get("name") != WINDOWS_INSTALLER_NAME
+        or saved_asset.get("publisher") != WINDOWS_PUBLISHER
+        or final_path.resolve() != (out_dir / WINDOWS_INSTALLER_NAME).resolve()
+    ):
+        final_path.unlink(missing_ok=True)
+        raise Failure("下载完成后文件校验不匹配，已删除。")
+    try:
+        _verify_windows_installer(final_path, version)
+    except Exception:
+        final_path.unlink(missing_ok=True)
+        raise
+    receipt = dict(
+        version=version,
+        name=WINDOWS_INSTALLER_NAME,
+        sha256=saved_asset.get("sha256"),
+        size=saved_asset.get("size"),
+        publisher=WINDOWS_PUBLISHER,
+    )
+    (out_dir / "verified.json").write_text(json.dumps(receipt, ensure_ascii=False, indent=2), encoding="utf-8")
+    return dict(
+        status="downloaded",
+        version=version,
+        sha256=saved_asset.get("sha256"),
+        size=saved_asset.get("size"),
+        path=str(final_path),
+    )
+
+
+def _saved_secrets_for_redaction():
+    secrets = []
+    for provider in (*DIRECT, "seed"):
+        try:
+            key = saved_key(provider)
+            if key:
+                secrets.append(key)
+        except Exception:
+            pass
+    return secrets
+
+
+def _service_logs_for_report(max_bytes=128 * 1024):
+    log_dir = Path.home() / ".stardive" / "logs"
+    out = []
+    for name in ("desktop-service.log", "desktop-service.1.log"):
+        path = log_dir / name
+        try:
+            if not path.is_file() or path.is_symlink():
+                continue
+            data = path.read_bytes()
+            if len(data) > max_bytes:
+                data = data[-max_bytes:]
+            out.append((name, data.decode("utf-8", "replace")))
+        except OSError:
+            continue
+    return out
+
+
+def build_diagnostic_report(req):
+    import platform as _plat
+    from freefall import __version__, hotfix
+    from freefall.agent_trace import filter_diagnostic_log_lines
+
+    st = hotfix.runtime_status(brain_dir=ROOT / "brain")
+    lines = [
+        "StarDive Diagnostic Report (Windows)",
+        f"edition: {'official' if is_official_build() else 'open-source'}",
+        f"effective_version: {st.get('effective_version') or __version__}",
+        f"bundled_version: {st.get('bundled_version') or __version__}",
+        f"patch_version: {st.get('patch_version') or 'none'}",
+        f"patch_healthy: {bool(st.get('patch_healthy'))}",
+        f"os: {_plat.system()} {_plat.release()} ({_plat.machine()})",
+        f"python: {sys.version.split()[0]}",
+        f"mode: {req.get('mode') or 'unknown'}",
+        f"provider: {req.get('provider') or 'unknown'}",
+        f"scope: {req.get('scope') or 'unknown'}",
+        f"speech: {req.get('speech') or 'unknown'}",
+        f"confirm_risky: {bool(req.get('confirmRisky', True))}",
+        "excluded: API keys, prompt text, screenshots, personal notes",
+    ]
+    secrets = _saved_secrets_for_redaction()
+    home_str = str(Path.home())
+    for name, text in _service_logs_for_report():
+        kept, left = filter_diagnostic_log_lines(text, secrets=secrets, home=home_str)
+        lines.append("")
+        lines.append(f"--- {name}: {len(kept)} lines kept, {left} left out ---")
+        lines.extend(kept)
+    return dict(report="\n".join(lines))
+
+
+FEEDBACK_QR_DEFAULT_URL = "https://api.raixis.com/api/feedback/stardive-wechat-qr.png"
+FEEDBACK_QR_MAX_BYTES = 2 * 1024 * 1024
+FEEDBACK_QR_CACHE_NAME = "wechat-feedback-qr.png"
+_FEEDBACK_QR_ALLOWED_HOSTS = ("raixis.com", "starixs.com")
+
+
+def validate_feedback_qr_url(raw):
+    """Only allow https:// URLs on raixis.com, starixs.com, or subdomains on port 443."""
+    if not isinstance(raw, str):
+        return None
+    trimmed = raw.strip()
+    if not trimmed:
+        return None
+    parsed = urllib.parse.urlsplit(trimmed)
+    if parsed.scheme.lower() != "https":
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port not in (None, 443):
+        return None
+    host_raw = parsed.hostname
+    netloc_host = (parsed.netloc.split(":", 1)[0] if parsed.netloc else "")
+    if not host_raw or "%" in netloc_host:
+        return None
+    stripped = host_raw[:-1] if host_raw.endswith(".") else host_raw
+    if not stripped or stripped.startswith(".") or ".." in stripped:
+        return None
+    host = stripped.lower()
+    labels = host.split(".")
+    if not labels or any(
+        not lb or lb.startswith("-") or lb.endswith("-") or not all("a" <= c <= "z" or "0" <= c <= "9" or c == "-" for c in lb)
+        for lb in labels
+    ):
+        return None
+    if not any(host == dom or host.endswith("." + dom) for dom in _FEEDBACK_QR_ALLOWED_HOSTS):
+        return None
+    return trimmed
+
+
+def detect_feedback_qr_mime(data):
+    """Validate image bytes (PNG/JPEG/WebP, <= 2 MiB) so HTML error pages never overwrite cache."""
+    if not isinstance(data, (bytes, bytearray)):
+        return None
+    if len(data) < 12 or len(data) > FEEDBACK_QR_MAX_BYTES:
+        return None
+    head = bytes(data[:12])
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def _feedback_qr_cache_path():
+    return Path.home() / ".stardive" / "cache" / FEEDBACK_QR_CACHE_NAME
+
+
+def _read_cached_feedback_qr(cache_path):
+    try:
+        data = cache_path.read_bytes()
+    except OSError:
+        return None, None
+    mime = detect_feedback_qr_mime(data)
+    if not mime:
+        return None, None
+    return data, mime
+
+
+def _write_cached_feedback_qr(cache_path, data):
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache_path.with_suffix(".tmp")
+        tmp.write_bytes(data)
+        os.replace(tmp, cache_path)
+    except OSError:
+        pass
+
+
+class _SafeQRRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        if not validate_feedback_qr_url(resolved):
+            raise urllib.error.URLError("blocked unsafe QR redirect")
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+def _download_feedback_qr(url, timeout=8.0):
+    safe_url = validate_feedback_qr_url(url)
+    if not safe_url:
+        return None, None
+    req = urllib.request.Request(
+        safe_url,
+        headers={
+            "Accept": "image/png,image/jpeg,image/webp;q=0.9",
+            "Cache-Control": "no-cache",
+            "User-Agent": "StarDive-Windows",
+        },
+        method="GET",
+    )
+    opener = urllib.request.build_opener(_SafeQRRedirectHandler())
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            if getattr(resp, "status", None) != 200:
+                return None, None
+            final_url = getattr(resp, "geturl", lambda: safe_url)()
+            if not validate_feedback_qr_url(final_url):
+                return None, None
+            data = resp.read(FEEDBACK_QR_MAX_BYTES + 1)
+    except Exception:
+        return None, None
+    mime = detect_feedback_qr_mime(data)
+    if not mime:
+        return None, None
+    return data, mime
+
+
+def fetch_feedback_qr(req, *, cache_path=None, fetcher=None):
+    """Fetch/cache official WeChat feedback group QR with strict host & image-header checks."""
+    if not is_official_build():
+        return dict(ok=True, source="disabled", dataUrl="")
+    target_cache = Path(cache_path) if cache_path is not None else _feedback_qr_cache_path()
+    allow_remote = bool(req.get("remote", True))
+    remote_url = validate_feedback_qr_url(FEEDBACK_QR_DEFAULT_URL)
+    if allow_remote and remote_url:
+        fetch_fn = fetcher if fetcher is not None else _download_feedback_qr
+        data, mime = fetch_fn(remote_url)
+        if data and mime:
+            _write_cached_feedback_qr(target_cache, data)
+            b64 = base64.b64encode(data).decode("ascii")
+            return dict(ok=True, source="remote", dataUrl=f"data:{mime};base64,{b64}")
+    cached_data, cached_mime = _read_cached_feedback_qr(target_cache)
+    if cached_data and cached_mime:
+        b64 = base64.b64encode(cached_data).decode("ascii")
+        return dict(ok=True, source="cache", dataUrl=f"data:{cached_mime};base64,{b64}")
+    return dict(ok=True, source="bundled", dataUrl="")
 
 
 def speech_language(req):
@@ -1680,8 +2614,6 @@ def transcribe_voice(req, timeline):
         # The desktop switch names one specific local service. Ignore CLI overrides.
         os.environ.pop("FREEFALL_WHISPER_LOCAL_BASE_URL", None)
     if req.get("speech") == "raixis":
-        if not confirm("语音转写", "仅将本次录音发送给星图锐识转为文字？可能消耗积分。"):
-            raise Failure("已取消转写")
         allowed_account()
         model = RAIXIS_SEED
     timeline.add("asr_request" if model == RAIXIS_SEED else "local_asr_request")
@@ -1709,18 +2641,9 @@ if __name__ == "__main__":
     try:
         request, extra = read_request()
         if request.get("op") == "voice":
-            # Cloud speech can spend another minute waiting for consent.
-            limit = 110 if request.get("speech") == "raixis" else 45
+            limit = 60 if request.get("speech") == "raixis" else 45
             threading.Thread(target=watch_voice, args=(limit, extra), daemon=True).start()
-        elif request.get("op") in (
-            "asr_model",
-            "logout",
-            "seed_remove",
-            "ark_remove",
-            "ark_verify",
-            "deepseek_remove",
-            "deepseek_verify",
-        ):
+        elif request.get("op") in ({"asr_model", "logout"} | WATCH_KEY_OPS):
             threading.Thread(target=watch_shutdown, daemon=True).start()
         if request.get("op") in ("task", "voice", "live"):
             route = request.get("speech")

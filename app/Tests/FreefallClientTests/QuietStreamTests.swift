@@ -166,4 +166,77 @@ import Testing
         drain(f)
         #expect(fbox.asked == 1 && fbox.frames.isEmpty && !f.snapshotPending)
     }
+
+    @Test func inspectSnapshotCapturesHigherMaxEdgeWithoutChangingCruiseStream() throws {
+        let box = Box()
+        var opts = CaptureOptions()
+        opts.maxEdge = 1280
+        let c = ScreenCapturer(options: opts, clock: SessionClock()) { box.frames.append($0) }
+        let retina = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1440, heightPt: 900, scale: 2)
+        c.display = retina
+        c.fullDisplay = retina
+        c.secureFields = { _ in .mask([]) }
+        var seenSizes: [(Int, Int)] = []
+        c.snapshot = { cfg, done in
+            box.asked += 1
+            seenSizes.append((cfg.width, cfg.height))
+            var pb: CVPixelBuffer?
+            let status = CVPixelBufferCreate(
+                kCFAllocatorDefault, cfg.width, cfg.height, kCVPixelFormatType_32BGRA, nil, &pb
+            )
+            #expect(status == kCVReturnSuccess)
+            done(pb)
+        }
+        c.requestInspectSnapshot(maxEdge: 2048)
+        drain(c)
+        drain(c)
+        #expect(box.asked == 1)
+        #expect(seenSizes.count == 1 && seenSizes[0] == (2048, 1280))
+        let frame = try #require(box.frames.first)
+        #expect(frame.width == 2048 && frame.height == 1280)
+        // Cruise configuration remains at 1280.
+        let cruiseCfg = c.configuration(for: retina)
+        #expect(cruiseCfg.width == 1280 && cruiseCfg.height == 800)
+    }
+
+    @Test func inspectSnapshotUsesHigherJPEGQualityThanCruise() throws {
+        let box = Box()
+        var opts = CaptureOptions()
+        opts.maxEdge = 1280
+        opts.jpegQuality = 0.7
+        opts.inspectJPEGQuality = 0.9
+        let c = ScreenCapturer(options: opts, clock: SessionClock()) { box.frames.append($0) }
+        let area = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 640, heightPt: 400, scale: 2)
+        c.display = area
+        c.fullDisplay = area
+        c.secureFields = { _ in .mask([]) }
+
+        var pb: CVPixelBuffer?
+        try #require(CVPixelBufferCreate(kCFAllocatorDefault, 1280, 800, kCVPixelFormatType_32BGRA, nil, &pb) == kCVReturnSuccess)
+        let buffer = try #require(pb)
+        CVPixelBufferLockBaseAddress(buffer, [])
+        if let base = CVPixelBufferGetBaseAddress(buffer)?.assumingMemoryBound(to: UInt8.self) {
+            let bpr = CVPixelBufferGetBytesPerRow(buffer)
+            for y in 0..<800 {
+                for x in 0..<1280 {
+                    let offset = y * bpr + x * 4
+                    base[offset] = UInt8((x * 13 + y * 7) & 0xFF)
+                    base[offset + 1] = UInt8((x * 5 ^ y * 11) & 0xFF)
+                    base[offset + 2] = UInt8((x * 17 + y * 3) & 0xFF)
+                    base[offset + 3] = 255
+                }
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(buffer, [])
+
+        c.emit(buffer, width: 1280, height: 800, changed: [], area: area)
+        let cruiseBytes = try #require(box.frames.last?.jpeg.count)
+        c.snapshot = { _, done in done(buffer) }
+        c.requestInspectSnapshot(maxEdge: 1280)
+        drain(c)
+        drain(c)
+        let inspectBytes = try #require(box.frames.last?.jpeg.count)
+        #expect(box.frames.count == 2)
+        #expect(inspectBytes > cruiseBytes)
+    }
 }

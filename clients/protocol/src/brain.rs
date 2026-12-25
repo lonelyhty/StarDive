@@ -118,11 +118,17 @@ pub struct InputTextAppend {
     /// not transcribe: handled as speech.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spoken: Option<bool>,
+    /// Optional realtime engine spec for typed commands routed through Qwen Live.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_provider: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 #[serde(deny_unknown_fields)]
-pub struct Empty {}
+pub struct LiveStop {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_task: Option<bool>,
+}
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -237,6 +243,12 @@ pub struct FrameMeta {
     pub captured: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mapping_floor: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile_grid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile_diff_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile_rgb_diff_ratio: Option<f64>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -424,7 +436,7 @@ pub enum ClientEvent {
     ClientState(ClientState),
     FrameMeta(FrameMeta),
     LiveStart(LiveStart),
-    LiveStop,
+    LiveStop(LiveStop),
     AxResult(AxResult),
     AxElements(AxElements),
     MemorySet(MemorySet),
@@ -466,7 +478,7 @@ impl ClientEvent {
             ev::CLIENT_STATE => ClientEvent::ClientState(d(kind, data)?),
             ev::FRAME_META => ClientEvent::FrameMeta(d(kind, data)?),
             ev::LIVE_START => ClientEvent::LiveStart(d(kind, data)?),
-            ev::LIVE_STOP => d::<Empty>(kind, data).map(|_| ClientEvent::LiveStop)?,
+            ev::LIVE_STOP => ClientEvent::LiveStop(d(kind, data)?),
             ev::AX_RESULT => ClientEvent::AxResult(d(kind, data)?),
             ev::AX_ELEMENTS => ClientEvent::AxElements(d(kind, data)?),
             ev::MEMORY_SET => ClientEvent::MemorySet(d(kind, data)?),
@@ -493,7 +505,7 @@ impl ClientEvent {
             ClientEvent::ClientState(_) => ev::CLIENT_STATE,
             ClientEvent::FrameMeta(_) => ev::FRAME_META,
             ClientEvent::LiveStart(_) => ev::LIVE_START,
-            ClientEvent::LiveStop => ev::LIVE_STOP,
+            ClientEvent::LiveStop(_) => ev::LIVE_STOP,
             ClientEvent::AxResult(_) => ev::AX_RESULT,
             ClientEvent::AxElements(_) => ev::AX_ELEMENTS,
             ClientEvent::MemorySet(_) => ev::MEMORY_SET,
@@ -595,6 +607,14 @@ pub enum InkShape {
     Clear,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InkCoordSpace {
+    #[serde(rename = "pixels")]
+    Pixels,
+    #[serde(rename = "norm_1000")]
+    Norm1000,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct InkDraw {
@@ -602,6 +622,12 @@ pub struct InkDraw {
     pub params: Map<String, Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_seq: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coord_space: Option<InkCoordSpace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_ts: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -612,6 +638,10 @@ pub struct InkDraw {
 #[serde(deny_unknown_fields)]
 pub struct LiveState {
     pub on: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_on: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_active: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -643,6 +673,14 @@ pub struct LiveTranscript {
     pub confirm_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_seq: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_reply: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acting: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

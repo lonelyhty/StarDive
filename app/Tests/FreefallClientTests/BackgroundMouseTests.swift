@@ -43,6 +43,9 @@ import FreefallCore
         ex.targetAlive = { $0 == owner }
         ex.preferAX = false
         session.readAppClickTarget = { _, _ in nil }
+        // This process exists only in the fixture. Its Return key has no
+        // focused AX control. Never query a host app or depend on TCC.
+        session.readAppFocusedTarget = { _ in nil }
         session.startLive(provider: provider)
         session.handle(Envelope(type: EventType.liveState, ts: 0, data: ["on": true, "provider": .string(provider)]))
 
@@ -151,6 +154,73 @@ import FreefallCore
         }
     }
 
+    @Test func boundAXWriteProvesTheActualEditWithoutReturningDraftContents() throws {
+        let ex = Executor(mode: .background, poster: RecordingPoster())
+        ex.axTypeSettleTimeout = 0
+        let long = String(repeating: "草稿", count: 120)
+        for (before, range, after, text, verified) in [
+            (long, nil, long + "新增", "新增", true),
+            ("A😀B", NSRange(location: 1, length: 2), "A中B", "中", true),
+            ("中间", NSRange(location: 1, length: 0), "中7间", "7", true),
+            ("\n", nil, "a\u{00a0}b\r\n", "a b", true),
+            ("7", nil, "77", "7", true),
+            ("7", nil, "7", "7", false),
+            ("7", nil, "7!", "7", false),
+            ("a7b", NSRange(location: 3, length: 0), "a7b!", "7", false),
+            ("draft", NSRange(location: 0, length: 1), "draft7", "7", false),
+            ("draft", nil, "7", "7", false),
+        ] as [(String, NSRange?, String, String, Bool)] {
+            var writes = 0
+            var field = Executor.AXTextField(
+                readValue: { writes == 0 ? before : after }, isSettable: { $0 == kAXSelectedTextAttribute },
+                set: { _, value in writes += 1; return value == text },
+                summary: { Issue.record("A bound receipt needs no field summary"); return [:] }
+            )
+            field.readRange = { range }
+            let out = try #require(ex.axType(text, field: field, planned: [], bound: true))
+            #expect(writes == 1)
+            #expect(out.ok == verified)
+            if verified {
+                #expect(out.observedJSON == .object(["via": .string("ax-insert"), "ax_result": .string("insertion_verified")]))
+            } else {
+                #expect(out.error == "insertion_unverified" && out.observed.isEmpty)
+            }
+        }
+    }
+
+    @Test func boundAXInvalidSelectionOrUnreadableDraftDoesNotWrite() {
+        let ex = Executor(mode: .background, poster: RecordingPoster())
+        for range in [NSRange(location: 1, length: 0), NSRange(location: 0, length: 1), NSRange(location: 0, length: Int.max),
+                      NSRange(location: NSNotFound, length: 0), nil] {
+            var field = Executor.AXTextField(
+                readValue: { range == nil ? nil : "😀" }, isSettable: { _ in true },
+                set: { _, _ in Issue.record("Unexpected write"); return false }
+            )
+            field.readRange = { range }
+            #expect(ex.axType("x", field: field, planned: [], bound: true) == nil)
+        }
+    }
+
+    @Test func boundAXAppendRequiresAnExactReadbackAndNeverReadsSecureText() {
+        let ex = Executor(mode: .background, poster: RecordingPoster())
+        ex.axTypeSettleTimeout = 0
+        for secure in [false, true] {
+            var draft = "hello "
+            var field = Executor.AXTextField(
+                isSecure: secure, readValue: { #expect(!secure); return draft },
+                isSettable: { $0 == kAXValueAttribute }, set: { _, value in draft = value; return true }
+            )
+            field.readRange = { #expect(!secure); return NSRange(location: draft.utf16.count, length: 0) }
+            let out = ex.axType("abc", field: field, planned: [], bound: true)
+            if secure {
+                #expect(out == nil && draft == "hello ")
+            } else {
+                #expect(draft == "hello abc")
+                #expect(out?.observedJSON == .object(["via": .string("ax-value"), "ax_result": .string("insertion_verified")]))
+            }
+        }
+    }
+
     @Test func liveSingleClickUsesOnlyTheExactButtonAndNeverReplaysAnUncertainPress() {
         let poster = RecordingPoster()
         let ex = Executor(mode: .background, targetApp: "Canvas", poster: poster)
@@ -197,6 +267,49 @@ import FreefallCore
         ex.pixelHit = { _, _ in alive = false; return nil }
         #expect(ex.execute(click, mapping: map, directPixels: true).error == "stale_target")
         #expect(poster.log.isEmpty)
+    }
+
+    @Test func pixelHitClimbsPassiveLeafToEnclosingButtonOnly() {
+        let pid: pid_t = 4242
+        let pt = CGPoint(x: 30, y: 45)
+        let btnRect = CGRect(x: 20, y: 40, width: 60, height: 24)
+        var presses = 0
+        func cand(_ role: String, pid p: pid_t = pid, rect: CGRect? = btnRect, enabled: Bool = true, canPress: Bool = false) -> Executor.AXClickCandidate {
+            Executor.AXClickCandidate(
+                pid: p, role: role, frame: { rect }, enabled: { enabled },
+                canPress: { canPress }, summary: { [:] },
+                press: { presses += 1; return .success }
+            )
+        }
+        // Clicking text or icon inside a pressable button resolves to the button.
+        for leaf in ["AXStaticText", "AXImage"] {
+            let hit = Executor.resolvePixelHitChain(pid: pid, point: pt, chain: [
+                cand(leaf),
+                cand("AXButton", canPress: true),
+            ])
+            #expect(hit != nil && hit?.enabled == true)
+            #expect(hit?.press?() == .success)
+        }
+        #expect(presses == 2)
+        // Plain text inside a container never climbs past the container to an ancestor button.
+        let containerBlocked = Executor.resolvePixelHitChain(pid: pid, point: pt, chain: [
+            cand("AXStaticText"),
+            cand("AXGroup"),
+            cand("AXButton", canPress: true),
+        ])
+        #expect(containerBlocked == nil)
+        // Parent button whose bounds do not contain the click point is ignored.
+        let outsideParent = Executor.resolvePixelHitChain(pid: pid, point: pt, chain: [
+            cand("AXStaticText"),
+            cand("AXButton", rect: CGRect(x: 200, y: 200, width: 40, height: 20), canPress: true),
+        ])
+        #expect(outsideParent == nil)
+        // Disabled parent button is surfaced (not silently downgraded to coordinate click).
+        let disabledParent = Executor.resolvePixelHitChain(pid: pid, point: pt, chain: [
+            cand("AXStaticText"),
+            cand("AXButton", enabled: false, canPress: true),
+        ])
+        #expect(disabledParent != nil && disabledParent?.enabled == false)
     }
 
     @Test func gesturesKeepTheirWindowEventsEvenOverAButton() {

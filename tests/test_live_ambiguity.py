@@ -118,6 +118,24 @@ def test_a_saved_ref_cannot_bypass_a_new_tie(line):
     asyncio.run(run())
 
 
+def test_local_chooser_scores_numbered_controls_against_the_target():
+    async def run():
+        from freefall.decide.local import LocalDecider
+        from freefall.live.resolve import Resolver
+
+        controls = [button("Save"), button("Cancel", y=80)]
+        resolver = Resolver(AsyncMock(return_value=controls), None, lambda: None, chooser=LocalDecider())
+        found = await resolver.lookup("blue cancel file", wait_s=0)
+        assert found is not None and found.label == "AXButton 'Cancel'" and found.via == "ax+choice"
+        assert await resolver.lookup("blue publish file", wait_s=0) is None
+        single = Resolver(AsyncMock(return_value=[controls[0]]), None, lambda: None, chooser=LocalDecider())
+        assert await single.lookup("Publish", wait_s=0) is None
+        picked = await single.lookup("blue save file", wait_s=0)
+        assert picked is not None and picked.label == "AXButton 'Save'"
+
+    asyncio.run(run())
+
+
 def test_an_ordinary_miss_can_still_retry_then_use_choice_or_vision(monkeypatch):
     monkeypatch.setattr("freefall.live.resolve.AX_POLL_S", 0)
 
@@ -597,6 +615,59 @@ def test_one_conflicting_button_name_stops_find_and_act_without_a_fallback(query
 )
 def test_valid_button_names_and_ordinary_descriptions_still_resolve(query, candidate):
     assert match_ax(query, [candidate])[0] is candidate
+
+
+@pytest.mark.parametrize(
+    ("query", "title"),
+    [
+        ("请点击保存按钮", "保存"),
+        ("请点击蓝色的保存按钮", "保存"),
+        ("请点击蓝色的保存", "保存"),
+        ("帮我点一下那个保存按钮", "保存"),
+        ("麻烦你点击红色保存按钮", "保存"),
+        ("点击一下保存按钮", "保存"),
+        ("点击左上角的保存按钮", "保存"),
+        ("点击最左边的保存按钮", "保存"),
+        ("点一下右侧的保存按钮", "保存"),
+        ("点击“保存”按钮", "保存"),
+        ("请点击蓝色的保存按钮。", "保存"),
+        ("please click the blue Save button", "Save"),
+    ],
+)
+def test_polite_and_presentation_words_qualifying_a_button_name_still_resolve(query, title):
+    wanted = button(title)
+    assert match_ax(query, [wanted])[0] is wanted
+
+
+@pytest.mark.parametrize(
+    ("query", "visible"),
+    [
+        ("请点击确认按钮", "确认并发送"),
+        ("点击删除账号按钮", "账号"),
+        ("点击蓝色的删除账号按钮", "账号"),
+        ("点击红色的取消删除按钮", "删除"),
+        ("确认删除按钮", "删除"),
+        ("点击发送邮件按钮", "邮件"),
+        ("请点击发送按钮", "发送草稿"),
+        ("点击红色保存按钮", "另存为"),
+        ("请点击删除按钮", "删除并关闭"),
+    ],
+)
+def test_action_words_before_a_chinese_button_name_still_name_a_different_button(query, visible):
+    assert match_ax(query, [button(visible)]) is None
+
+
+def test_a_chinese_qualified_button_request_resolves_through_ax_without_asking():
+    async def run():
+        agent = make_agent([button("保存")])
+        found = await agent.tool_find("请点击蓝色的保存按钮")
+        assert found["found"] and found["via"] == "ax"
+        action = await agent.tool_act(['click @"请点击蓝色的保存按钮"'])
+        assert action["ok"] and agent.s.live_act.await_count == 1
+        assert not agent.decider.calls
+        agent.resolver.grounder.locate.assert_not_awaited()
+
+    asyncio.run(run())
 
 
 def test_a_real_miss_retries_and_uses_the_button_that_appears(monkeypatch):

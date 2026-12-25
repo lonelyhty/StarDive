@@ -122,7 +122,12 @@ struct OnboardingView: View {
     }
 
     var modelReady: Bool {
-        keyCheck != .checking && !keyDraft.canSave && hasKey
+        let compatibleReady = state.provider != OpenAICompatible.name
+            || (state.configuredCustomBaseURL(forVendor: OpenAICompatible.vendor) != nil
+                && !state.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        return keyCheck != .checking && !keyDraft.canSave && hasKey
+            && compatibleReady
+            && state.customBaseURLIssue(for: state.provider) == nil
             && (!state.edition.supportsChatGPTPlan || !state.useChatGPTPlan || state.chatgptSignIn.usable)
     }
 
@@ -278,8 +283,8 @@ struct OnboardingView: View {
         if !primaryEnabled { return tr("请先选择共享应用", "Choose an app to share") }
         if showPointingExample { return nil }
         if (state.usesDoubaoLive || state.hostedSkydive) && state.automaticIslandVoice && grantedCount == 3 {
-            if let key = state.workingOpenShortcut {
-                return tr("按 \(key.display) 唤起小岛，直接说话。", "Press \(key.display) to start talking.")
+            if let key = state.workingPrimaryVoiceShortcut {
+                return tr("按 \(key.display) 唤醒并开麦，直接说话。", "Press \(key.display) to wake and start talking.")
             }
             return tr("点菜单栏的 StarDive 即可开始说话。", "Click StarDive in the menu bar to start talking.")
         }
@@ -382,20 +387,21 @@ struct OnboardingView: View {
         let icon, name, why, pane: String
     }
 
-    static var permissionInfo: [PermissionInfo] {
+    static func permissionInfo(pushToTalk: Bool) -> [PermissionInfo] {
         [
             PermissionInfo(icon: "hand.tap.fill", name: ControlPermission.displayName(),
                            why: tr("点击控件与输入文字", "Click controls and type"), pane: "Privacy_Accessibility"),
             PermissionInfo(icon: "rectangle.dashed.badge.record", name: tr("屏幕录制", "Screen Recording"),
                            why: tr("查看共享画面", "See the shared screen"), pane: "Privacy_ScreenCapture"),
             PermissionInfo(icon: "mic.fill", name: tr("麦克风", "Microphone"),
-                           why: tr("按住说话与连续语音", "Hold to talk and live voice"), pane: "Privacy_Microphone"),
+                           why: pushToTalk ? tr("按住说话与连续语音", "Hold to talk and live voice")
+                                           : tr("实时语音聆听", "Hands-free live voice"), pane: "Privacy_Microphone"),
         ]
     }
 
     @ViewBuilder var permissionsStep: some View {
         let focus = PermissionFocus.rows(grants)
-        let info = Self.permissionInfo
+        let info = Self.permissionInfo(pushToTalk: state.usesPushToTalkShortcut)
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Text(tr("系统权限", "System permissions"))
@@ -425,6 +431,8 @@ struct OnboardingView: View {
                 .padding(.vertical, 10)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(P.positive, in: RoundedRectangle(cornerRadius: Theme.Radius.tray, style: .continuous))
+            } else if let staleKind = resumedStalePermissionKind {
+                PermissionRelaunchStaleBanner(state: state, kind: staleKind)
             }
 
             SeedCard(padding: 0) {
@@ -441,14 +449,29 @@ struct OnboardingView: View {
             }
 
             if !axGranted || !screenGranted {
-                let missing = PermissionRecovery.missingResettablePermissions(from: reportedPermissions).filter {
-                    openedPanes.contains($0.settingsPane) || state.permissionRepairs[$0] != nil
+                let resumedKind = state.resumedPermissionFlow?.pendingKind
+                let missing = PermissionRecovery.missingResettablePermissions(
+                    from: reportedPermissions,
+                    screenCaptureRefused: previewGrants == nil && state.screenCaptureRefused
+                ).filter {
+                    openedPanes.contains($0.settingsPane)
+                        || state.permissionRepairs[$0] != nil
+                        || resumedKind == $0
                 }
                 PermissionRepairControls(state: state, missing: missing)
                     .padding(.top, 4)
                     .padding(.horizontal, 4)
             }
         }
+    }
+
+    var resumedStalePermissionKind: PermissionKind? {
+        guard let resumed = state.resumedPermissionFlow else { return nil }
+        let refused = previewGrants == nil && state.screenCaptureRefused
+        guard resumed.stillMissingAfterRelaunch(in: reportedPermissions, screenCaptureRefused: refused) else {
+            return nil
+        }
+        return resumed.pendingKind
     }
 
     var permissionResumeBanner: String? {

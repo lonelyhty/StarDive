@@ -98,41 +98,102 @@ import Testing
 
     // #12: BrainProcess.listening supports real IPv6 loopback (::1) sockets
     @Test func brainProcessListeningProbesIPv6Loopback() throws {
-        let fd = socket(AF_INET6, SOCK_STREAM, 0)
-        #expect(fd >= 0)
-        defer { close(fd) }
+        // An ephemeral v6 port can already be in use by a separate v4
+        // listener. Reserve both families, but only listen on IPv6.
+        for _ in 0..<8 {
+            let fd = socket(AF_INET6, SOCK_STREAM, 0)
+            try #require(fd >= 0)
+            defer { close(fd) }
+            var one: Int32 = 1
+            let onlyV6 = setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, socklen_t(MemoryLayout<Int32>.size))
+            try #require(onlyV6 == 0)
+            var addr = sockaddr_in6()
+            addr.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+            addr.sin6_family = sa_family_t(AF_INET6)
+            addr.sin6_addr = in6addr_loopback
+            let bound = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
+                }
+            }
+            try #require(bound == 0)
+            var len = socklen_t(MemoryLayout<sockaddr_in6>.size)
+            let assigned = withUnsafeMutablePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &len) }
+            }
+            try #require(assigned == 0)
+            let port = Int(UInt16(bigEndian: addr.sin6_port))
+            try #require(port > 0)
+            let v4 = socket(AF_INET, SOCK_STREAM, 0)
+            try #require(v4 >= 0)
+            defer { close(v4) }
+            var reserved = sockaddr_in()
+            reserved.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            reserved.sin_family = sa_family_t(AF_INET)
+            reserved.sin_port = addr.sin6_port
+            reserved.sin_addr.s_addr = INADDR_LOOPBACK.bigEndian
+            let result = withUnsafePointer(to: &reserved) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    bind(v4, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            if result != 0 && errno == EADDRINUSE { continue }
+            try #require(result == 0)
+            try #require(listen(fd, 4) == 0)
+            #expect(BrainProcess.listening(host: "::1", port: port))
+            #expect(BrainProcess.listening(host: "[::1]", port: port))
+            #expect(!BrainProcess.listening(host: "127.0.0.1", port: port))
+            return
+        }
+        Issue.record("Could not reserve the same ephemeral port on both loopback families")
+    }
 
-        var one: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
-        setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, socklen_t(MemoryLayout<Int32>.size))
+    // #13: Executor.waitRunning aborts immediately on cancel() instead of blocking `work` for launchWait
+    @Test func waitRunningAbortsImmediatelyWhenCancelled() {
+        let ex = Executor(mode: .background, poster: RecordingPoster())
+        ex.launchWait = 2.0
+        ex.runningPID = { _ in nil }
+        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(40)) {
+            ex.cancel()
+        }
+        let t0 = Date()
+        let pid = ex.waitRunning("/Applications/NeverLaunches.app")
+        let elapsed = Date().timeIntervalSince(t0)
+        #expect(pid == nil)
+        #expect(elapsed < 0.4, "waitRunning must exit promptly when cancelled (took \(elapsed)s)")
+    }
 
-        var addr = sockaddr_in6()
-        addr.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
-        addr.sin6_family = sa_family_t(AF_INET6)
-        addr.sin6_port = 0 // ephemeral free port
-        addr.sin6_addr = in6addr_loopback
-
-        let bound = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
+    // #14: Executor.selectedAll stays thread-safe under concurrent releaseAll()
+    @Test func selectedAllRemainsThreadSafeUnderConcurrentRelease() {
+        let ex = Executor(mode: .background, poster: RecordingPoster())
+        let field = Executor.AXTextField(
+            readValue: { "hello" },
+            isSettable: { _ in true },
+            set: { _, _ in true }
+        )
+        var fieldWithRange = field
+        fieldWithRange.readRange = { NSRange(location: 0, length: 5) }
+        fieldWithRange.setRange = { _ in true }
+        let group = DispatchGroup()
+        for _ in 0..<2 {
+            group.enter()
+            DispatchQueue.global().async {
+                for _ in 0..<400 {
+                    _ = ex.selectAll(field: fieldWithRange, pid: 1, planned: [], matchesFocus: { _ in true })
+                    _ = ex.selectedAll
+                }
+                group.leave()
+            }
+            group.enter()
+            DispatchQueue.global().async {
+                for _ in 0..<400 {
+                    ex.releaseAll()
+                }
+                group.leave()
             }
         }
-        #expect(bound == 0)
-        #expect(listen(fd, 4) == 0)
-
-        var assigned = sockaddr_in6()
-        var len = socklen_t(MemoryLayout<sockaddr_in6>.size)
-        _ = withUnsafeMutablePointer(to: &assigned) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                getsockname(fd, $0, &len)
-            }
-        }
-        let port = Int(UInt16(bigEndian: assigned.sin6_port))
-        #expect(port > 0)
-        #expect(BrainProcess.listening(host: "::1", port: port))
-        #expect(BrainProcess.listening(host: "[::1]", port: port))
-        // Because IPV6_V6ONLY is set, IPv4 127.0.0.1 is NOT listening on this port —
-        // proving `listening(host: "::1", ...)` genuinely probed IPv6 rather than falling back to 127.0.0.1.
-        #expect(!BrainProcess.listening(host: "127.0.0.1", port: port))
+        group.wait()
+        ex.releaseAll()
+        #expect(ex.selectedAll == nil)
     }
 }

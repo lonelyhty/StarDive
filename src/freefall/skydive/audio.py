@@ -112,6 +112,7 @@ class SpectralSileroVAD:
         preroll_chunks: int = 5,
         onset_chunks: int = 3,
         silence_ms: int = 650,
+        max_speech_ms: int = 20_000,
         onnx_path: str | Path | None = None,
     ) -> None:
         self.sample_rate = sample_rate
@@ -120,6 +121,7 @@ class SpectralSileroVAD:
         self.preroll: deque[bytes] = deque(maxlen=preroll_chunks)
         self.onset_chunks = onset_chunks
         self.silence_chunks = max(1, round(silence_ms / chunk_ms))
+        self.max_speech_bytes = sample_rate * 2 * max_speech_ms // 1000 if max_speech_ms > 0 else 0
         self.backend = "spectral"
         self._ort_session = None
         self._silero_state = None
@@ -195,6 +197,8 @@ class SpectralSileroVAD:
             return None
 
         self._buf.extend(chunk)
+        if self.max_speech_bytes and len(self._buf) >= self.max_speech_bytes:
+            return self.flush()
         if voiced:
             self._silence_run = 0
             return None
@@ -246,6 +250,7 @@ class EnergyVAD:
         preroll_chunks: int = 5,
         onset_chunks: int = 3,
         silence_ms: int = 650,
+        max_speech_ms: int = 20_000,
     ) -> None:
         self.sample_rate = sample_rate
         self.chunk_ms = chunk_ms
@@ -253,6 +258,7 @@ class EnergyVAD:
         self.preroll: deque[bytes] = deque(maxlen=preroll_chunks)
         self.onset_chunks = onset_chunks
         self.silence_chunks = max(1, round(silence_ms / chunk_ms))
+        self.max_speech_bytes = sample_rate * 2 * max_speech_ms // 1000 if max_speech_ms > 0 else 0
 
         self._active = False
         self._voiced_run = 0
@@ -280,6 +286,8 @@ class EnergyVAD:
             return None
 
         self._buf.extend(chunk)
+        if self.max_speech_bytes and len(self._buf) >= self.max_speech_bytes:
+            return self.flush()
         if voiced:
             self._silence_run = 0
             return None
@@ -509,7 +517,9 @@ class _Receiver(Protocol):
     async def recv(self) -> str | bytes: ...
 
 
-async def wait_for_qwen_session(ws: _Receiver, expected: str, timeout_s: float = 8) -> None:
+async def wait_for_qwen_session(
+    ws: _Receiver, expected: str, timeout_s: float = 8, *, on_error: Callable[[object], None] | None = None
+) -> None:
     """Only the expected acknowledgement opens the next stage of the uplink."""
     async with asyncio.timeout(timeout_s):
         while True:
@@ -517,6 +527,8 @@ async def wait_for_qwen_session(ws: _Receiver, expected: str, timeout_s: float =
             if event.get("type") == expected:
                 return
             if event.get("type") == "error":
+                if on_error:
+                    on_error(event.get("error"))
                 raise RuntimeError(f"QwenRealtime handshake failed waiting for {expected}")
 
 

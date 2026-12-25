@@ -297,9 +297,8 @@ public struct ReconnectPolicy: Equatable, Sendable {
     }
 }
 
-/// Shared copy for pausing and resuming continuous listening so the island,
-/// tooltips, settings, and menu bar consistently explain pausing while silent
-/// to save credits and tokens.
+/// Shared copy for pausing and resuming continuous listening without repetitive
+/// credit/token nagging in everyday use.
 public enum ListeningGuidance {
     public static var pauseAccessibility: String {
         tr("暂停聆听", "Pause listening")
@@ -310,8 +309,8 @@ public enum ListeningGuidance {
     }
 
     public static var pauseHelp: String {
-        tr("暂停聆听并关麦；不说话时建议暂停，避免持续消耗积分与 Token（点麦克风即可恢复）",
-           "Pause listening and mute while silent to avoid ongoing credit and token usage (click the mic to resume)")
+        tr("暂停聆听并关麦（连按两次 Esc 也可暂停，点麦克风恢复）",
+           "Pause listening and mute (press Esc twice to pause, click the mic to resume)")
     }
 
     public static var resumeHelp: String {
@@ -320,8 +319,8 @@ public enum ListeningGuidance {
     }
 
     public static var listeningCaption: String {
-        tr("不说话时点暂停，避免持续耗 Token",
-           "Click pause when silent to save tokens")
+        tr("直接说出指令即可",
+           "Just speak your request")
     }
 
     public static var pausedHeadline: String {
@@ -330,23 +329,23 @@ public enum ListeningGuidance {
     }
 
     public static var pausedCaption: String {
-        tr("不消耗 Token · 点麦克风恢复",
-           "Muted · Click mic to resume")
+        tr("点麦克风恢复聆听",
+           "Click mic to resume")
     }
 
     public static var settingsHint: String {
-        tr("点击小岛右侧暂停按钮即可暂停聆听并关麦。不说话时建议暂停，避免持续消耗积分与 Token；点麦克风可随时恢复，连按两次 Esc 也可立即暂停并关麦。",
-           "Click Pause on the island to pause listening and mute. Pause when silent to avoid ongoing credit and token usage; click the mic to resume, or press Esc twice to stop and mute.")
+        tr("点击小岛右侧麦克风按钮、按收音快捷键（默认 左⇧Z）或连按两次 Esc 即可暂停聆听并关麦，片刻后小岛自动收起；随时可再次按下恢复。",
+           "Click the mic button on the island, press the voice shortcut (default L⇧Z), or press Esc twice to pause listening and mute; the island hides automatically after a moment.")
     }
 
     public static var menuBarLiveHint: String {
-        tr("实时聆听已开启。不说话时点小岛暂停避免持续消耗积分与 Token，或连按两次 Esc 关麦。",
-           "Live listening is on. Click Pause on the island when silent to avoid ongoing credit and token usage, or press Esc twice to mute.")
+        tr("实时聆听已开启。点小岛麦克风按钮（默认 左⇧Z）可只关麦，连按两次 Esc 结束本轮。",
+           "Live listening is on. Click the island mic button (default L⇧Z) to mute without stopping tasks, or press Esc twice to end the turn.")
     }
 
     public static var menuBarPausedHint: String {
-        tr("已暂停聆听。点小岛麦克风可随时恢复。",
-           "Listening is paused. Click the microphone on the island to resume.")
+        tr("已暂停聆听。按唤起快捷键或点小岛麦克风可随时恢复。",
+           "Listening is paused. Press the summon shortcut or click the island mic to resume.")
     }
 }
 
