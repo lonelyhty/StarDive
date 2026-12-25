@@ -952,14 +952,64 @@ class QwenDirectLiveAgent:
 
     async def close(self) -> None:
         try:
-            await self.stop_stream()
+            await self.stop_stream(emit_draft=False)
         finally:
             if self._write_worker is not None:
                 await asyncio.shield(self._write_worker)
 
-    async def stop_stream(self, pending_writes: set[asyncio.Task[None]] | None = None) -> None:
+    def discard_audio(self) -> None:
+        """Drop buffered microphone audio and release barge-in hold without cancelling a running task."""
+        self._discard_pending_audio(cancel_in_flight=not (self.is_running_task() or self._busy))
+        self._pcm16_buf.clear()
+        self._speech_authority = None
+        self.vad.reset()
+        self.onset_gate.reset()
+        tasks, self._speech_checks = self._speech_checks, []
+        check_ids, self._speech_check_ids = self._speech_check_ids, {}
+        for task in tasks:
+            self._skip_speech(check_ids.get(task), "cancelled")
+            task.cancel()
+        self._barge_recording = False
+        self._speech_ready.set()
+
+    def _take_idle_draft_pcm(self) -> bytes | None:
+        """Synchronously claim unfinished idle speech PCM before shutdown cancels tools."""
+        if self.is_running_task() or not self.vad.is_speaking:
+            return None
+        utt = self.vad.flush()
+        self._pcm16_buf.clear()
+        self._speech_authority = None
+        self.onset_gate.reset()
+        self._discard_pending_audio()
+        if utt is None or not utt.pcm:
+            return None
+        return utt.pcm
+
+    async def _transcribe_idle_draft(self, pcm: bytes) -> str | None:
+        """Transcribe claimed idle speech locally as an unsubmitted draft (zero cloud tokens)."""
+        try:
+            if not local_speech.is_bundled(local_speech.BUNDLED_DEFAULT):
+                return None
+            recognizer = local_speech.LocalTranscription(local_speech.BUNDLED_DEFAULT)
+            async with asyncio.timeout(1.5):
+                text = await recognizer.transcribe(pcm, SAMPLE_RATE)
+        except Exception:
+            return None
+        cleaned = (text or "").strip()
+        if not cleaned or is_filler_transcript(cleaned):
+            return None
+        return cleaned
+
+    async def stop_stream(
+        self,
+        pending_writes: set[asyncio.Task[None]] | None = None,
+        *,
+        emit_draft: bool = True,
+    ) -> None:
         """Release input and the model socket independently of SQLite contention."""
         self._cancel_idle_timer()
+        draft_pcm = self._take_idle_draft_pcm() if (emit_draft and not self._closed) else None
+        starts = getattr(self.s, "live_starts", None)
         writer = self._write_worker
         if pending_writes is not None and writer is not None and not writer.done():
             pending_writes.add(writer)
@@ -977,6 +1027,22 @@ class QwenDirectLiveAgent:
         try:
             if stopping:
                 await asyncio.gather(*stopping, return_exceptions=True)
+            if (
+                draft_pcm
+                and not self.s._closed
+                and self.s.live is None
+                and getattr(self.s, "live_starts", None) == starts
+            ):
+                draft = await self._transcribe_idle_draft(draft_pcm)
+                if (
+                    draft
+                    and not self.s._closed
+                    and self.s.live is None
+                    and getattr(self.s, "live_starts", None) == starts
+                ):
+                    with suppress(Exception):
+                        async with asyncio.timeout(0.5):
+                            await self.s.emit("live.transcript", role="user", text=draft, final=False)
         finally:
             # The last turn can still queue a history item in its cancellation
             # handler. Retire the writer after it, even if live.stop was cancelled.

@@ -608,7 +608,9 @@ final class AppState: ObservableObject {
         didSet {
             if companion.microphoneUID != oldValue.microphoneUID { endDoubaoLive() }
             companion.save(to: defaults)
-            if companion.talk != oldValue.talk || companion.stop != oldValue.stop || companion.open != oldValue.open {
+            if companion.talk != oldValue.talk || companion.stop != oldValue.stop
+                || companion.open != oldValue.open || companion.voiceToggle != oldValue.voiceToggle
+                || companion.taskToggle != oldValue.taskToggle {
                 shortcutsChanged?()
             }
             if companion.memoryEnabled != oldValue.memoryEnabled { sendMemory() }
@@ -623,6 +625,43 @@ final class AppState: ObservableObject {
     @Published var openShortcutNote: String?
     /// The open shortcut, only when it works on this Mac.
     var workingOpenShortcut: Shortcut? { openShortcutNote == nil ? companion.open : nil }
+    /// Why the voice toggle shortcut (default Left Shift + Z) does not work on this Mac; nil when active.
+    @Published var voiceShortcutNote: String? {
+        didSet { session?.exemptShortcuts = workingExemptShortcuts }
+    }
+    /// The voice toggle shortcut (default Left Shift + Z), only when active on this Mac.
+    var workingVoiceToggleShortcut: Shortcut? { voiceShortcutNote == nil ? companion.voiceToggle : nil }
+    /// Why the task toggle shortcut (default Left Shift + X) does not work on this Mac; nil when active.
+    @Published var taskShortcutNote: String? {
+        didSet { session?.exemptShortcuts = workingExemptShortcuts }
+    }
+    /// The task toggle shortcut (default Left Shift + X), only when active on this Mac.
+    var workingTaskToggleShortcut: Shortcut? { taskShortcutNote == nil ? companion.taskToggle : nil }
+    /// Primary wake / voice shortcut shown in UI hints (Left Shift + Z in unified mode, else ⇧⌘Space).
+    var workingPrimaryVoiceShortcut: Shortcut? {
+        usesPushToTalkShortcut ? workingOpenShortcut : workingVoiceToggleShortcut
+    }
+    /// All active global shortcuts exempted from foreground (`drive`) takeover.
+    var workingExemptShortcuts: [Shortcut] {
+        [workingVoiceToggleShortcut, workingTaskToggleShortcut].compactMap { $0 }
+    }
+    /// Set by `AppDelegate` so Drive-mode own-window exemption matches only the
+    /// floating Agent Island (never Settings, History, or Feedback windows).
+    var islandWindowNumber: () -> Int? = { nil }
+    /// True while awaiting an optional unsubmitted voice draft emitted right before
+    /// `live.state(on: false)` after the user manually muted mid-sentence while idle.
+    private var capturingVoiceDraft = false
+    /// Called by `AppState` when a manual idle mute captures a voice draft so the
+    /// island shows it in the inline input box without submitting.
+    var onVoiceDraftCaptured: (String) -> Void = { _ in }
+
+    func receiveMutedVoiceDraft(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let existing = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        draft = existing.isEmpty ? trimmed : "\(existing) \(trimmed)"
+        onVoiceDraftCaptured(draft)
+    }
     /// Set on the launch where a saved ⌃Space was changed to ⌃⇧Space.
     @Published var talkMovedNote: String?
     /// The latest answer StarDive gave in words (Copy / Insert).
@@ -944,7 +983,7 @@ final class AppState: ObservableObject {
         refreshIdleSilenceTimer(forceReset: true)
     }
 
-    func pauseListening(byIdleSilence: Bool = false, keepTask: Bool = true) {
+    func pauseListening(byIdleSilence: Bool = false, keepTask: Bool = true, preserveDraft: Bool = false) {
         testRun?.wantsFirstStream = false
         cancelIdleSilenceTimer()
         let stopDraining = !keepTask && session?.hasDrainingLive == true
@@ -952,11 +991,16 @@ final class AppState: ObservableObject {
             pausedByIdleSilence = false
             return
         }
+        let shouldPreserveDraft = preserveDraft && live && usesSkydive && !hasActiveTask && keepTask && !byIdleSilence
         cancelLiveStart()
         wantsLive = false
         listeningPaused = true
         pausedByIdleSilence = byIdleSilence
-        if live || stopDraining { endLive(notify: true, keepTask: keepTask) }
+        if live || stopDraining {
+            capturingVoiceDraft = shouldPreserveDraft
+            let discardBeforeStop = !shouldPreserveDraft && live && (!hasActiveTask || !keepTask)
+            endLive(notify: true, keepTask: keepTask, discardAudioFirst: discardBeforeStop)
+        }
     }
 
     /// Mac is entering sleep, display sleep, screen lock, or fast-user-switch:
@@ -1279,7 +1323,9 @@ final class AppState: ObservableObject {
         pendingText.removeAll()
         reviewingReplay = false
         wantsLive = false
-        if (live || session?.hasDrainingLive == true) && !keepingLive { endLive(notify: usesSeedRealtime || usesSkydive) }
+        if (live || session?.hasDrainingLive == true) && !keepingLive {
+            endLive(notify: usesSeedRealtime || usesSkydive, discardAudioFirst: true)
+        }
         if listening {
             listening = false
             mic.stop()
@@ -1293,6 +1339,7 @@ final class AppState: ObservableObject {
     /// listening paused so the island stays on the unified paused pill instead
     /// of falling back to any legacy resting view.
     func handleEscapePause() {
+        capturingVoiceDraft = false
         let wasVoiceActive = live || awaitingLiveStart || wantsLive
         cancelCaptureInput()
         if label == .thinking || label == .working { label = .paused }
@@ -2393,6 +2440,7 @@ final class AppState: ObservableObject {
         s.events.disconnected = { [weak self, weak s] why in
             // A session we closed on purpose (reconnect, demo) reports late; ignore it.
             guard let self, let s, self.session === s else { return }
+            self.capturingVoiceDraft = false
             // Only a connection that was up, or a retry, recovers by itself:
             // a session refused before it opened (Drive without Input
             // Monitoring) would only fail again.
@@ -2481,6 +2529,12 @@ final class AppState: ObservableObject {
             guard let self, let s, self.session === s else { return }
             self.stop()
         }
+        s.exemptShortcuts = workingExemptShortcuts
+        s.islandWindowNumber = islandWindowNumber
+        s.events.audioPauseSettled = { [weak self, weak s] in
+            guard let self, let s, self.session === s else { return }
+            self.capturingVoiceDraft = false
+        }
         s.events.stoppedInput = { [weak self, weak s] in
             guard let self, let s, self.session === s else { return }
             self.handleEscapePause()
@@ -2555,6 +2609,9 @@ final class AppState: ObservableObject {
             } else {
                 self.liveDetail = l.error ?? l.provider.map { "\($0.split(separator: ":").last ?? "")，\(Int((l.fps ?? 1).rounded())) fps" }
             }
+            if !l.on {
+                self.capturingVoiceDraft = false
+            }
             if !l.on && self.live {
                 if self.retryLiveStream(l, client: s, wasReady: wasReady) { return }
                 let startup = !wasReady && !self.usesDoubaoLive && !self.hostedSkydive && l.provider == self.selectedLiveProvider
@@ -2610,6 +2667,14 @@ final class AppState: ObservableObject {
         var partialReply: String?
         s.events.liveTranscript = { [weak self, weak s] line in
             guard let self, let s, self.session === s else { return }
+            if self.capturingVoiceDraft, line.role == "user", line.final != true {
+                let text = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty {
+                    self.capturingVoiceDraft = false
+                    self.receiveMutedVoiceDraft(text)
+                    return
+                }
+            }
             let listeningReady = self.live && self.liveReady
             if listeningReady { self.noteIdleVoiceActivity(force: true) }
             guard (self.usesSeedRealtime || self.usesSkydive), !self.answerIsProblem else { return }
@@ -2790,6 +2855,7 @@ final class AppState: ObservableObject {
     /// by the model or the Live model, so the brain starts it as a model task
     /// (origin "model") and it never becomes a remembered task or preference.
     func ask(_ text: String, replay: Bool = false, references: GuidePoints? = nil) {
+        capturingVoiceDraft = false
         cancelLiveStart()
         userInitiatedStop = false
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2990,6 +3056,7 @@ final class AppState: ObservableObject {
     }
 
     func stop() {
+        capturingVoiceDraft = false
         userInitiatedStop = true
         clearAwaitingTarget()
         lastFailedRequest = nil
@@ -3443,6 +3510,7 @@ final class AppState: ObservableObject {
             return .failed
         }
         listeningPaused = false
+        capturingVoiceDraft = false
         live = true
         liveDetail = tr("正在启动…", "Starting")
         replay = .idle
@@ -3535,7 +3603,8 @@ final class AppState: ObservableObject {
         return true
     }
 
-    func endLive(notify: Bool, startupError: String? = nil, keepTask: Bool = false) {
+    func endLive(notify: Bool, startupError: String? = nil, keepTask: Bool = false, discardAudioFirst: Bool = false) {
+        if !notify { capturingVoiceDraft = false }
         let draining = !keepTask && session?.hasDrainingLive == true
         guard live || draining else { return }
         if !live && draining {
@@ -3557,7 +3626,10 @@ final class AppState: ObservableObject {
         liveConfirmation = nil
         mic.stop()
         endAudioCapture()
-        if notify { session?.stopLive(keepTask: keepTask) }
+        if notify {
+            if discardAudioFirst { session?.discardLiveAudio() }
+            session?.stopLive(keepTask: keepTask)
+        }
         overlay.model.setMicLevel(0)
         // ClientSession already showed the short error. Keep it while closing the
         // mic and offer the full reason without replacing a previous answer.
