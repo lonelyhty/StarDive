@@ -3450,6 +3450,8 @@ public final class ClientSession {
     public var exemptShortcuts: [Shortcut] = []
     /// Grace window while holding modifiers that are a prefix of an exempt shortcut.
     var muteModifierGrace: TimeInterval = 0.35
+    /// Upper bound on holding `pump()` while waiting for an exempt shortcut's modifier key-up.
+    var exemptReleaseCap: TimeInterval = 0.8
     /// Tests replace this to simulate whether a screen coordinate hits StarDive's own island window.
     var ownWindowCheck: ((Double, Double) -> Bool)?
     /// Window number of StarDive's floating Agent Island panel, so Drive-mode
@@ -3504,6 +3506,48 @@ public final class ClientSession {
         }
     }
 
+    private func armExemptModifierGrace() {
+        muteModifierHoldActive = true
+        pendingMuteModifierWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.pendingMuteModifierWork != nil else { return }
+            self.pendingMuteModifierWork = nil
+            self.muteModifierHoldActive = false
+            guard !self.closed else { return }
+            guard self.acceptsTakeover else {
+                self.pump()
+                return
+            }
+            let now = self.clock.now()
+            self.finalReviewGate.recordInterrupt(at: now, advanceEpoch: false)
+            self.executor.cancel()
+            self.userInput(.interrupt, at: now, alreadyRecorded: true)
+        }
+        pendingMuteModifierWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + muteModifierGrace, execute: work)
+    }
+
+    /// Called synchronously by `GlobalShortcutTap` when Left Shift enters lazy
+    /// deferral during Drive mode so `muteModifierGrace` (0.35s) arms and holds
+    /// `pump()` even when `GlobalShortcutTap` sits ahead of `UserInputTap`.
+    /// No-op in non-takeover modes (e.g. Background) or when idle.
+    public func noteExemptModifierPrefixDown() {
+        guard !closed, acceptsTakeover, !exemptShortcuts.isEmpty else { return }
+        guard !exemptShortcutAwaitingModifierRelease, pendingMuteModifierWork == nil else { return }
+        armExemptModifierGrace()
+    }
+
+    /// Called synchronously when `GlobalShortcutTap` swallows a shortcut chord's
+    /// modifier key-up (or resets) so `pump()` resumes immediately even if the
+    /// listen-only `UserInputTap` sits downstream and never sees that key-up.
+    public func noteExemptModifierReleased() {
+        pendingMuteModifierWork?.cancel()
+        pendingMuteModifierWork = nil
+        exemptShortcutAwaitingModifierRelease = false
+        muteModifierSuppressedUntil = 0
+        releaseExemptModifierHold()
+    }
+
     /// Called synchronously by global shortcut handlers right as an exempted
     /// shortcut fires so the preceding modifier prefix never interrupts a
     /// running foreground task, and `pump()` stays held until the modifier key
@@ -3523,7 +3567,7 @@ public final class ClientSession {
                 self.releaseExemptModifierHold()
             }
             exemptReleaseCapWork = cap
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: cap)
+            DispatchQueue.main.asyncAfter(deadline: .now() + exemptReleaseCap, execute: cap)
         } else {
             exemptShortcutAwaitingModifierRelease = false
             releaseExemptModifierHold()
@@ -3565,20 +3609,7 @@ public final class ClientSession {
                     }
                 }
                 if exemptShortcuts.contains(where: { $0.matchesModifierPrefix(flags: effective, rawFlags: input.rawFlags) }) {
-                    muteModifierHoldActive = true
-                    pendingMuteModifierWork?.cancel()
-                    let work = DispatchWorkItem { [weak self] in
-                        guard let self, self.pendingMuteModifierWork != nil else { return }
-                        self.pendingMuteModifierWork = nil
-                        self.muteModifierHoldActive = false
-                        guard !self.closed, self.acceptsTakeover else { return }
-                        let now = self.clock.now()
-                        self.finalReviewGate.recordInterrupt(at: now, advanceEpoch: false)
-                        self.executor.cancel()
-                        self.userInput(.interrupt, at: now, alreadyRecorded: true)
-                    }
-                    pendingMuteModifierWork = work
-                    DispatchQueue.main.asyncAfter(deadline: .now() + muteModifierGrace, execute: work)
+                    armExemptModifierGrace()
                     return
                 }
             }
