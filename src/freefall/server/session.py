@@ -390,6 +390,31 @@ class _DetachedVoiceTask:
     provider: str
 
 
+def _default_mac_speaker_store():
+    from ..audio.speaker_profile import MacSpeakerProfileStore
+
+    return MacSpeakerProfileStore() if sys.platform == "darwin" else None
+
+
+def _mac_speaker_encoder(store):
+    from ..audio import speaker_embedding as speaker
+
+    local = store is None
+    if local:
+        store = _default_mac_speaker_store()
+    if store is None:
+        return None
+    profile = store.load(expected_model_sha256=speaker.MODEL_SHA256)
+    if profile is None or not profile.enabled:
+        return None
+    root = speaker.default_speaker_models_root()
+    if local:
+        speaker._sherpa()
+        if not speaker.models_ready(root):
+            raise speaker.SpeakerModelUnavailableError("Missing speaker models")
+    return profile, speaker.SpeakerEncoder(root)
+
+
 class Session:
     private_click_negotiated = False
     private_table_span = None
@@ -400,6 +425,8 @@ class Session:
         self.cfg = cfg
         self.id = "s_" + uuid.uuid4().hex
         self.voice_session_id = self.id
+        # Optional gateway-owned store. No Keychain access for unconfigured sessions.
+        self.mac_speaker_store = None
         self.voice_context = VoiceContext()
         self._conversation_tasks = {}
         self.clock = SessionClock()
@@ -3449,12 +3476,50 @@ class Session:
                     if self._closed or self.guard_tripped():
                         await self.live_stop()
                         return
+                    audio_options = {}
+                    speaker_lock = None
+                    if self.owner and resolve_platform(self.platform) == "macos":
+                        from ..live.speaker_lock import SpeakerExecutionLock
+
+                        try:
+                            loaded = await asyncio.to_thread(_mac_speaker_encoder, self.mac_speaker_store)
+                        except Exception:
+                            raise LiveStartError("请前往「设置 → 语音」修复或关闭个人声纹。") from None
+                        if self._skydive_start != opening:
+                            return
+                        if loaded:
+                            profile, encoder = loaded
+                            speaker_lock = SpeakerExecutionLock(self.voice_session_id, profile, encoder=encoder)
+                        from pathlib import Path
+
+                        from ..audio.mic_calibration import AudioEvalLog, MicProfileStore
+                        from ..skydive.audio_gate import AudioGate
+
+                        root = Path(self.cfg.data_dir).expanduser()
+                        settings, mic = MicProfileStore(root).resolve_gate_profile()
+                        gate = AudioGate(profile=settings)
+                        meta = dict(
+                            mic_uid=mic.mic_uid,
+                            device_name=mic.device_name,
+                            calibrated=mic.calibrated,
+                            sensitivity_mode=mic.sensitivity_mode,
+                            vad_backend=gate.detector.backend,
+                            profile_snr_db=mic.snr_db,
+                            effective_min_rms=settings.min_rms,
+                            effective_vad_threshold=settings.vad_threshold,
+                            speaker_lock_enabled=bool(loaded),
+                        )
+                        audio_options = dict(
+                            audio_gate=gate, audio_eval=AudioEvalLog(root / "audio-eval.jsonl", meta=meta)
+                        )
                     agent = QwenDirectLiveAgent(
                         self,
                         candidate,
                         speak=False,
                         stream_audio_live=self.direct_live_client,
+                        speaker_lock=speaker_lock,
                         record_replay=record_replay,
+                        **audio_options,
                     )
                     ready = False
                     try:
@@ -3468,8 +3533,7 @@ class Session:
                             return
                         ready = True
                     finally:
-                        # start() closes failed handshakes itself. We own any
-                        # remaining resources until publication, even on cancellation.
+                        # Own resources until publication, even on cancellation.
                         if not ready and not agent._closed:
                             await agent.close()
                     break
@@ -3585,7 +3649,7 @@ class Session:
                 if backend is not None:
                     with suppress(Exception):  # keep the original startup error
                         await backend.close()
-                if not isinstance(exc, MissingLiveKey) and n + 1 < len(candidates):
+                if not isinstance(exc, (MissingLiveKey, LiveStartError)) and n + 1 < len(candidates):
                     continue
                 name = redact(spec)
                 await self.emit("live.state", on=False, provider=name, error=first_reason)

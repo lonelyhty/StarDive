@@ -11,9 +11,34 @@
 - **协议 v1 动作控制字段（向后兼容）**：`protocol/freefall-protocol.v1.json` 在 `Commands` 与 `WireCommand` 增补可选控制字段 `frame_ts`（源画面时间戳，用于本地 `frame_ts < last_interrupt_ts` 过期拦截）、`epoch`（单调递增仲裁代际，丢弃过时代际回包）、`elapsed_credit_ms`（`wait` 扣除已经过耗时）与 `readonly_mode`（只读能力锁，客户端硬拒绝可变键鼠动作）。旧客户端可忽略这些可选字段；严格守卫的 `private_click_seq`、`single_window` 与 Windows `after_click` 路径禁止混入上述字段，保留原有白名单与零降级约束。
 - **快脑链路 100% 收敛 `0..1000` 坐标系**：发往快脑模型的系统提示、每步元信息、指针坐标与历史回执严禁暴露物理像素宽高（如 `1088x704`），全程仅使用 `0..1000` 归一化网格。协议 `ink.draw` 增补可选 `coord_space`（`"pixels"` | `"norm_1000"`）、`frame_ts` 与 `epoch`，并新增能力位 `ink.norm1000`；声明该能力的客户端直接接收 `0..1000` 标注坐标并由客户端单次映射到全局显示坐标，旧客户端保留像素坐标回退。快脑向共享执行通道 `computer.commands` 下发动作时，仅在网关边界单次转换以兼容共享安全闸与跨端执行器，像素值不回流给模型。
 
+## 本机个人声纹
+
+开源版和官方版均在「设置 → 语音」提供可选声纹，不进入首次引导。仅用户点击准备时下载模型并逐文件校验 SHA-256。录入使用 ERes2NetV2 和 Silero v5，流式检测优先使用 FireRedVAD 与配套 CMVN。10 秒录音经内存管道送到本机服务，模板只存本机专用钥匙串项。单独录入和重录后均关闭，用户须单独开启。Mac 所有者的快脑会话启动时读取开关。未录入或关闭时 Session 传入 `None`，快脑内部沿用停用态，不做声纹推理。开启后若组件、权重或模板不可用，停止启动并提示修复或关闭。
+
+模型目录为 `speaker-eres2netv2-v1`。钥匙串按模型摘要隔离，旧 CAM++ 模板需重录。Apple Silicon 本机通过 sherpa-onnx 提取 1 秒语音向量平均约 22 ms。用 FireRedVAD 筛出的有效语音按 1 秒窗口、半秒步长比较，三份非本人样本最高 0.637，两份本人独立样本最低 0.728。原阈值 0.45 会接受近音样本，故新模型暂取 0.68。这组样本不能估计真实用户的误接收率。
+
+## 按麦克风校准收音
+
+「设置 → 语音」按所选输入设备的 UID 绑定本机档案，跟随系统时解析默认输入。用户可以直接用自动档，也可以保持自然环境 3 秒，再按正常距离朗读 10 秒。连续的 24 kHz 单声道 PCM16 经标准输入交给本机网关，重采样至 16 kHz 后按 20 毫秒帧估计底噪、有效人声和信噪比。校准不保存录音。仅在用户勾选且本机模型就绪时用朗读段更新声纹，保留已有开关状态，首次录入保持关闭。档案变更在下一次快脑会话读取，无需重启服务。
+
+安静独处降低起声门槛，自动档兼顾轻声和底噪，近场抗扰提高能量及语音概率要求。关门时用最近 50 个非发声帧的 RMS 中位数跟踪底噪，升高和下降的平滑系数分别为 0.08 和 0.04。开门后冻结底噪并降低维持门槛，避免切掉轻声尾音。声学门控无法可靠区分响度接近的旁人和本人。
+
+同一包的 VAD 结果同时驱动原默认门和当前门，只有当前门能派发。每 60 秒及结束时记录窗口统计，每句只记录数值与结果分类。评估日志保留设备显示名和 UID 的 12 位 SHA-256 摘要，不写录音、转写、声纹或原始 UID。超过 2 MiB 时保留最近约一半完整行。用 `stardive mic-calibrate report --days 7` 查看各设备、档位、校准状态和环境下的开门率，加 `--json` 可导出分组结果。低于 −45 dBFS 为安静，高于 −32 dBFS 为嘈杂，其间为日常。报表底噪取窗口中位数的中位数和窗口 P95 的 P95。两门独开次数用于定位可能的误开或漏听。判断真实误开率和显著性仍需跨环境实测及独立标注。
+
+[校准、影子对照与隐私回归](../../tests/test_mic_calibration.py)、[状态回读](../../app/Tests/FreefallCoreTests/MicCalibrationFlowTests.swift)和[双阶段录音、取消及设备选择](../../app/Tests/FreefallAppTests/MicCalibrationTests.swift)覆盖上述路径。
+
+## 长口语与短指令
+
+- 默认不按单句时长或累计字节截断。验主后持续流式发送，保留待验主缓冲保护、入口积压检查和无神经模型时约 750 ms 的稳态底噪逃逸。传输可单独限制未发完的字节。断句和续说仍在内存保留本句音频。
+- 有效发声不计前置静音和句中停顿。短明确指令静音 300 ms 收口，语义探测返回前不预跑。累计发声达到 3500 ms 后禁止预跑，完整或不确定句等待 1100 ms，连接词或未落地的改口等待 1600 ms。短句改口等待 900 ms。识别到急停立即收口。
+- 16 kHz 流式 FireRedVAD 每包处理两帧，保留 240 个重叠样本。以 0.5 概率阈值和 100 ms 持续门在本机回放，1 倍与 2.5 倍风扇混音均检出 14/14，纯风扇、咳嗽、静音和 20–80 ms 脉冲均未开门。缺权重、摘要不符或无 onnxruntime 时尝试 Silero v5，两者不可用时明确报告不可用。
+
 ## 验收与尚未覆盖
 
 - 跨端协议契约：`make test-protocol`（[test_protocol_spec.py](../../tests/test_protocol_spec.py)、[ProtocolSpecTests.swift](../../app/Tests/FreefallCoreTests/ProtocolSpecTests.swift)、[core spec.rs](../../clients/core/tests/spec.rs)、[protocol spec.rs](../../clients/protocol/tests/spec.rs)）、`make test-lines-parity` 与 `make test-gate-parity`。
 - 20 ms 分包与纯音频输入：[ClientTests.swift](../../app/Tests/FreefallClientTests/ClientTests.swift)、[RecordingLifecycleTests.swift](../../app/Tests/FreefallClientTests/RecordingLifecycleTests.swift)、[HeadlessLiveTests.swift](../../app/Tests/FreefallClientTests/HeadlessLiveTests.swift) 与 [ListeningAudioWatchTests.swift](../../app/Tests/FreefallAppTests/ListeningAudioWatchTests.swift)。
 - 快脑 `0..1000` 坐标收敛与控制字段透传：[test_fastbrain_f0_contract.py](../../tests/test_fastbrain_f0_contract.py)、[test_skydive_core.py](../../tests/test_skydive_core.py)、[test_qwen_direct_session.py](../../tests/test_qwen_direct_session.py) 与 [GuideTests.swift](../../app/Tests/FreefallClientTests/GuideTests.swift)。
-- 尚未覆盖：2 态零上传音频门、Silero ONNX、Mac CAM++ 与独立 `LazyTransport` 归 Phase F1；动态 EOU 与双轨 4 分支仲裁归 Phase F2；Swift 侧完整 `frame_ts < last_interrupt_ts` 终审闸与 `sharingType = .none` 共享隐身归 Phase F3；蓝牙耳机 48 kHz A2DP 长稳与会议软件共享实测归 Phase F4 离线之外的真机验收。
+- Phase F1 的离线测试覆盖[音频门控与静默零上传](../../tests/test_fastbrain_audio_gate.py)、[按需连接与空闲释放](../../tests/test_lazy_transport.py)、[托管拨号和临时拒绝](../../tests/test_hosted_dial.py)及 [Mac 声纹执行锁](../../tests/test_mac_speaker_lock.py)。
+- Phase F2 的离线测试覆盖[动态语句结束判定](../../tests/test_fastbrain_eou.py)、[停止、纠正、追加与吸收四分支仲裁](../../tests/test_fastbrain_arbiter.py)和[全双工端到端行为](../../tests/test_fastbrain_full_duplex_e2e.py)。
+- [本机命令与会话接入](../../tests/test_speaker_profile_cli.py)、[设置状态机](../../app/Tests/FreefallCoreTests/SpeakerProfileFlowTests.swift)与[模拟采麦和本机管道](../../app/Tests/FreefallAppTests/SpeakerProfileTests.swift)覆盖录入、开关、删除、取消与状态回读。
+- 尚未覆盖 DMG 权重打包、声纹真机标定、蓝牙 48 kHz A2DP 连续 30 分钟长稳测试、线上锐识网关只读探针及 10 分钟静默真实账单对账。Swift 侧完整 `frame_ts < last_interrupt_ts` 终审闸与 `sharingType = .none` 共享隐身仍归 Phase F3，会议软件共享真机实测归 Phase F4。
