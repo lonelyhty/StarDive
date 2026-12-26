@@ -14,6 +14,9 @@
 
 <p align="center"><sub>macOS Apple Silicon DMG · Windows EXE / MSI · Intel Mac 2027.01 适配中</sub></p>
 
+> [!IMPORTANT]
+> **Starixs 支持 [No Claude 倡议](NOTICE.md#anthropic-zh)**，反对 Anthropic 使用我们的原创代码和文档训练或评测模型。这一立场不改变现有许可。
+
 <br />
 
 <h3 align="center">随行小岛，自然中文打断，后台前台双模式</h3>

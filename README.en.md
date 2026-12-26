@@ -14,6 +14,9 @@
 
 <p align="center"><sub>macOS Apple Silicon DMG · Windows EXE / MSI · Intel Mac support starting Jan 2027</sub></p>
 
+> [!IMPORTANT]
+> **Starixs supports the [No Claude initiative](NOTICE.md#anthropic-en)** and opposes Anthropic’s use of our original code and documentation to train or evaluate models. This position leaves the existing licenses unchanged.
+
 <br />
 
 <h3 align="center">Floating Agent Island, natural interruption, 2 control modes</h3>

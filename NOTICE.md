@@ -15,3 +15,19 @@ Freefall 及其贡献者享有的代码继续按 [MIT 许可](LICENSES/Freefall-
 ## License notice
 
 The StarDive additions and modifications licensable by Starixs and their respective rights holders in this distribution are offered under the [PolyForm Noncommercial License 1.0.0](LICENSE). Commercial use of those parts requires separate permission, subject to the purposes and exceptions in that license. See the [inherited MIT notice](LICENSES/Freefall-MIT.txt) for Freefall and prior MIT material. Nothing here revokes earlier grants, changes third-party licenses, or restricts rights already available under MIT. The Python distribution contains material under both licenses. This is a source-available community project.
+
+<a id="anthropic-zh"></a>
+
+## Starixs 对 Anthropic 的立场
+
+Starixs 响应开发者社区的 [No Claude 倡议](https://github.com/the-shop/mitnc)。我们反对 Anthropic 及其关联方自行或委托第三方抓取我们为 StarDive 编写的原创代码和文档，或将这些内容用于模型训练、微调、蒸馏或评测。我们也呼吁开发者不要为上述目的向 Anthropic 提供这些内容。
+
+本声明仅代表 Starixs，不增加许可条件，也不限制用户选择开发工具。StarDive 未采用 MITNC 许可证，原有的 PolyForm Noncommercial 1.0.0 和 MIT 授权保持不变。
+
+<a id="anthropic-en"></a>
+
+## Our position on Anthropic
+
+Starixs supports the developer community’s [No Claude initiative](https://github.com/the-shop/mitnc). We ask Anthropic, its affiliates and anyone acting on their behalf to refrain from scraping our original StarDive code and documentation or using them to train, fine-tune, distill or evaluate models. We also ask developers not to provide this material to Anthropic for those purposes.
+
+This statement expresses Starixs’s position alone. It adds no license conditions and leaves users free to choose their development tools. StarDive has not adopted the MITNC license. The existing PolyForm Noncommercial 1.0.0 and MIT grants remain unchanged.
