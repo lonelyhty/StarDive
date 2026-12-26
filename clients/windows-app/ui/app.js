@@ -2255,6 +2255,7 @@ function island(){
   listen("input",openInput);
   listen("voice-toggle",async ()=>{
     if(live){
+      if(live.connected&&live.muted&&live.pausedByIdleSilence)return live.toggleMute();
       panel("stop");
       return;
     }

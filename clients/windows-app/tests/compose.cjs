@@ -278,12 +278,14 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
       return el;
     };
     const events={}, ids={}, tasks=[], liveTexts=[], liveAudio=[], panelCalls=[];
+    const timers=new Map();
     const pill=makeEl();
     const getElementById=id=>id==="settings"?null:(ids[id]??=(()=>{const e=makeEl();e.closest=()=>pill;return e;})());
     let nextReply=()=>Promise.resolve({text:"要操作哪个页面？",needs_input:true,options:["微信","<img src=x onerror=1>"]});
     const openedMics=[];
     vm.runInNewContext(src,{
-      crypto:require("node:crypto"),requestAnimationFrame(){},setTimeout(){},clearTimeout(){},
+      crypto:require("node:crypto"),requestAnimationFrame(){},
+      setTimeout(fn,ms){timers.set(fn,ms);return fn;},clearTimeout(fn){timers.delete(fn);},
       window:{__TAURI__:{
         core:{invoke(name,payload){
           if(name==="official_build")return {then(fn){fn(true);}};
@@ -369,14 +371,34 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     await ids.mic.onclick({isTrusted:true});
     assert.equal(openedMics.length,2,"unmuting opens fresh mic track");
     assert.equal(JSON.stringify(liveAudio),JSON.stringify([{stream:liveStream,active:false},{stream:liveStream,active:true}]));
+    // The shortcut advertised after idle silence resumes this call, without stopping or starting a task.
+    const idle=[...timers].filter(([,ms])=>ms===5*60*1000);
+    assert.equal(idle.length,1);
+    const expire=idle[0][0];
+    timers.delete(expire);
+    expire();
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(openedMics[1].track.readyState,"ended");
+    assert.match(ids.caption.lastElementChild.textContent,/左 Shift \+ Z.*恢复/);
+    events.live({payload:{stream:liveStream,kind:"audio_paused",paused:true}});
+    await events["voice-toggle"]();
+    assert.equal(panelCalls.filter(x=>x?.action==="stop").length,stopsBeforeMute);
+    assert.equal(tasks.filter(t=>t.op==="live").length,1);
+    assert.equal(openedMics.length,3);
+    assert.equal(openedMics[2].track.readyState,"live");
+    assert.deepEqual(liveAudio.slice(-2).map(({stream,active})=>[stream,active]),[[liveStream,false],[liveStream,true]]);
+    assert.equal([...timers.values()].filter(ms=>ms===5*60*1000).length,1);
     // Backend audio_paused(paused: true, error) stops hardware mic track and shows error without cancelling live.
     events.live({payload:{stream:liveStream,kind:"audio_paused",paused:true,error:"恢复收音失败，当前任务继续执行。"}});
-    assert.equal(openedMics[1].track.readyState,"ended","backend audio_paused(true) must stop hardware mic track");
+    assert.equal(openedMics[2].track.readyState,"ended","backend audio_paused(true) must stop hardware mic track");
     assert.equal(ids.voiceSignal.dataset.phase,"idle");
     // Step progress while muted displays muted status instead of barge-in hint.
     events.progress({payload:{event:"step",verb:"click"}});
     assert.equal(ids.caption.firstElementChild.textContent,"执行中");
     assert.equal(ids.caption.firstElementChild.children?.[0]?.textContent || " · 麦克风已关"," · 麦克风已关");
+    await events["voice-toggle"]();
+    assert.equal(panelCalls.filter(x=>x?.action==="stop").length,stopsBeforeMute+1,"non-idle pause keeps stop behavior");
+    assert.equal(openedMics.length,3);
   }
   // Native WASAPI path: mute calls native_mic_stop without panel("stop"), unmute re-starts native mic & gate.
   {
