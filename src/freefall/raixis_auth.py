@@ -52,7 +52,7 @@ from freefall import __version__
 from freefall.config import (
     RAIXIS_API,
     RAIXIS_SEED,
-    RAIXIS_SKYDIVE,
+    RAIXIS_STARDIVE,
     RAIXIS_TEST,
     Config,
     ConfigError,
@@ -60,13 +60,18 @@ from freefall.config import (
     split_spec,
 )
 from freefall.edition import is_official_build as is_official_build
+from freefall.raixis_callback_page import (
+    CALLBACK_CSP,
+    CallbackKind,
+    render_callback_page,
+)
 from freefall.redact import error_text, redact_provider_text
 
 _log = logging.getLogger(__name__)
 
 DEFAULT_WEB_BASE = "https://test.raixis.com" if RAIXIS_TEST else "https://www.raixis.com"
 DEFAULT_API_BASE = RAIXIS_API
-RECHARGE_URL = "https://www.raixis.com/recharge?tab=credits&from=stardive"
+RECHARGE_URL = f"{DEFAULT_WEB_BASE}/recharge?tab=credits&from=stardive"
 
 RAIXIS_ONLY_ERROR = "StarDive 官方发行版仅支持锐识账号接入（raixis:*）。请运行 `stardive login` 注册或登录锐识账号。"
 LOGIN_REQUIRED_ERROR = "尚未登录锐识账号。请先运行 `stardive login` 注册或登录锐识账号后再使用 StarDive。"
@@ -76,6 +81,7 @@ KEYCHAIN_ACCOUNT = "RAIXIS_TEST_SESSION" if RAIXIS_TEST else "RAIXIS_SESSION"
 
 REFRESH_SKEW_S = 60.0
 HTTP_TIMEOUT_S = 20.0
+RECHARGE_HANDOFF_TIMEOUT_S = 3.0
 LOGIN_TIMEOUT_S = 300.0
 
 _PLATFORM_LABELS: dict[str, tuple[str, str]] = {
@@ -149,37 +155,15 @@ _MAX_SESSION_BYTES = 64 * 1024
 _MAX_SECURITY_LINE_BYTES = 4000
 _SAFE_KEYCHAIN_TOKEN = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:@/-]{0,254}\Z")
 _SHARING_RETRY_S = (0.001, 0.004, 0.016, 0.032, 0.064)
+_WIN32_LOCK_TIMEOUT_S = 25.0
 _REFRESH_LOCK = threading.Lock()
 
-_HTML_OK = (
-    "<!doctype html><html><head><meta charset='utf-8'><title>StarDive</title></head>"
-    "<body><h1>Signed in to StarDive</h1>"
-    "<p>You can close this tab and return to StarDive.</p></body></html>"
-)
-_HTML_ALREADY = (
-    "<!doctype html><html><head><meta charset='utf-8'><title>StarDive</title></head>"
-    "<body><h1>Sign-in already completed</h1>"
-    "<p>You can close this tab and return to StarDive.</p></body></html>"
-)
-_HTML_BAD_STATE = (
-    "<!doctype html><html><head><meta charset='utf-8'><title>StarDive</title></head>"
-    "<body><h1>Invalid sign-in request</h1>"
-    "<p>State verification failed. Please start sign-in again from StarDive.</p></body></html>"
-)
-_HTML_MISSING_CODE = (
-    "<!doctype html><html><head><meta charset='utf-8'><title>StarDive</title></head>"
-    "<body><h1>Missing authorization code</h1>"
-    "<p>Please start sign-in again from StarDive.</p></body></html>"
-)
-_HTML_DENIED = (
-    "<!doctype html><html><head><meta charset='utf-8'><title>StarDive</title></head>"
-    "<body><h1>Sign-in canceled</h1>"
-    "<p>Authorization was canceled or denied. You can close this tab.</p></body></html>"
-)
-_HTML_NOT_FOUND = (
-    "<!doctype html><html><head><meta charset='utf-8'><title>StarDive</title></head>"
-    "<body><h1>Not found</h1></body></html>"
-)
+_HTML_OK = render_callback_page("ok")
+_HTML_ALREADY = render_callback_page("already")
+_HTML_BAD_STATE = render_callback_page("bad_state")
+_HTML_MISSING_CODE = render_callback_page("missing_code")
+_HTML_DENIED = render_callback_page("denied")
+_HTML_NOT_FOUND = render_callback_page("not_found")
 
 
 class RaixisAuthError(RuntimeError):
@@ -189,6 +173,10 @@ class RaixisAuthError(RuntimeError):
         super().__init__(message)
         self.status_code = status_code
         self.retry_after_s = retry_after_s
+
+
+class _RefreshLockTimeoutError(RaixisAuthError):
+    """Raised when the cross-process credential lock times out."""
 
 
 # ------------------------------------------------------------------ URL checks
@@ -462,7 +450,13 @@ def _windows_session_bytes(data: bytes, *, protect: bool) -> bytes:
 class FileCredentialStore:
     """Owner-only JSON credential store with atomic `0600` temp-file replacement."""
 
-    def __init__(self, path: str | Path | None = None, *, protected: bool = False) -> None:
+    def __init__(
+        self,
+        path: str | Path | None = None,
+        *,
+        protected: bool = False,
+        legacy_plaintext_path: str | Path | None = None,
+    ) -> None:
         self.protected = protected
         if path is None:
             raw_dir = os.environ.get("FREEFALL_DATA_DIR", "").strip()
@@ -470,6 +464,7 @@ class FileCredentialStore:
             self.path = data_dir / "raixis_session.json"
         else:
             self.path = Path(path).expanduser()
+        self.legacy_plaintext_path = Path(legacy_plaintext_path).expanduser() if legacy_plaintext_path else None
 
     def _ensure_private_parent(self) -> None:
         parent = self.path.parent
@@ -488,13 +483,13 @@ class FileCredentialStore:
         if info.st_uid != os.getuid() or (info.st_mode & 0o077):
             raise PermissionError(f"{parent} must be private (0700)")
 
-    def load(self) -> RaixisSession | None:
-        if self.path.is_symlink():
+    def _load_file(self, target: Path, *, protected: bool) -> RaixisSession | None:
+        if target.is_symlink():
             _log.warning("raixis_cred_file_refused reason=symlink")
             return None
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
         try:
-            fd = os.open(self.path, flags)
+            fd = os.open(target, flags)
         except OSError as exc:
             if exc.errno != errno.ENOENT:
                 _log.warning(
@@ -531,17 +526,32 @@ class FileCredentialStore:
             _log.warning("raixis_cred_file_refused reason=oversized")
             return None
         try:
-            if self.protected:
+            if protected:
                 raw = _windows_session_bytes(raw, protect=False)
             text = raw.decode("utf-8")
         except (UnicodeDecodeError, OSError) as exc:
             _log.warning(
                 "raixis_cred_file_decrypt_failed protected=%s exc_type=%s",
-                self.protected,
+                protected,
                 type(exc).__name__,
             )
             return None
         return _decode_session_payload(text)
+
+    def load(self) -> RaixisSession | None:
+        session = self._load_file(self.path, protected=self.protected)
+        if session is not None:
+            return session
+        if self.legacy_plaintext_path is not None and not self.path.exists() and not self.path.is_symlink():
+            legacy = self._load_file(self.legacy_plaintext_path, protected=False)
+            if legacy is not None:
+                if self.protected:
+                    with contextlib.suppress(OSError, PermissionError):
+                        self.save(legacy)
+                        if not self.legacy_plaintext_path.is_symlink():
+                            _while_shared(self.legacy_plaintext_path.unlink)
+                return legacy
+        return None
 
     def save(self, session: RaixisSession) -> None:
         self._ensure_private_parent()
@@ -592,6 +602,11 @@ class FileCredentialStore:
             _while_shared(self.path.unlink)
         except FileNotFoundError:
             pass
+        if self.legacy_plaintext_path is not None and not self.legacy_plaintext_path.is_symlink():
+            try:
+                _while_shared(self.legacy_plaintext_path.unlink)
+            except FileNotFoundError:
+                pass
 
 
 class MacOSKeychainStore:
@@ -688,10 +703,14 @@ def default_store() -> CredentialStore:
         return FileCredentialStore(custom)
     if sys.platform == "darwin":
         return MacOSKeychainStore()
-    if sys.platform == "win32" and (
-        os.environ.get("STARDIVE_DESKTOP_UI") == "1" or os.environ.get("FREEFALL_EXIT_WITH_APP") == "1"
-    ):
-        return FileCredentialStore(Path.home() / ".stardive" / "raixis_session.bin", protected=True)
+    if sys.platform == "win32":
+        raw_dir = os.environ.get("FREEFALL_DATA_DIR", "").strip()
+        data_dir = Path(raw_dir or (Path.home() / ".stardive")).expanduser()
+        return FileCredentialStore(
+            data_dir / "raixis_session.bin",
+            protected=True,
+            legacy_plaintext_path=data_dir / "raixis_session.json",
+        )
     return FileCredentialStore()
 
 
@@ -825,7 +844,9 @@ def exchange_code(
     except ValueError:
         raise RaixisAuthError("token exchange failed: reply was not valid JSON") from None
     session = RaixisSession.from_token_response(payload)
-    (store or default_store()).save(session)
+    cred_store = store or default_store()
+    with _cross_process_refresh_lock(cred_store):
+        cred_store.save(session)
     return session
 
 
@@ -836,15 +857,15 @@ def _refresh_lock_path(cred_store: CredentialStore) -> Path | None:
     if isinstance(cred_store, FileCredentialStore):
         return cred_store.path.parent / f".{cred_store.path.name}.lock"
     if isinstance(cred_store, MacOSKeychainStore):
-        raw_dir = os.environ.get("FREEFALL_DATA_DIR", "").strip()
-        data_dir = Path(raw_dir or (Path.home() / ".stardive")).expanduser()
-        return data_dir / "raixis_refresh.lock"
+        key = f"{cred_store.service}\0{cred_store.account}".encode("utf-8")
+        digest = hashlib.sha256(key).hexdigest()[:16]
+        return Path.home() / ".stardive" / f"raixis_refresh.{digest}.lock"
     return None
 
 
 @contextlib.contextmanager
 def _cross_process_refresh_lock(cred_store: CredentialStore) -> Iterator[None]:
-    """Serialize token refreshes across threads and local StarDive processes."""
+    """Serialize token refreshes and credential writes across threads and local StarDive processes."""
     with _REFRESH_LOCK:
         lock_path = _refresh_lock_path(cred_store)
         if lock_path is None:
@@ -870,7 +891,7 @@ def _cross_process_refresh_lock(cred_store: CredentialStore) -> Iterator[None]:
                 elif sys.platform == "win32":
                     import msvcrt
 
-                    deadline = time.monotonic() + 15.0
+                    deadline = time.monotonic() + _WIN32_LOCK_TIMEOUT_S
                     while True:
                         try:
                             os.lseek(fd, 0, os.SEEK_SET)
@@ -879,7 +900,12 @@ def _cross_process_refresh_lock(cred_store: CredentialStore) -> Iterator[None]:
                             break
                         except OSError:
                             if time.monotonic() >= deadline:
-                                break
+                                with contextlib.suppress(OSError):
+                                    os.close(fd)
+                                fd = None
+                                raise _RefreshLockTimeoutError(
+                                    "Raixis credential lock timed out; another process may be refreshing the session"
+                                ) from None
                             time.sleep(0.05)
                 else:
                     import fcntl
@@ -889,6 +915,8 @@ def _cross_process_refresh_lock(cred_store: CredentialStore) -> Iterator[None]:
                             os.fchmod(fd, 0o600)
                     fcntl.flock(fd, fcntl.LOCK_EX)
                     locked = True
+        except _RefreshLockTimeoutError:
+            raise
         except OSError:
             if fd is not None:
                 with contextlib.suppress(OSError):
@@ -972,6 +1000,11 @@ def _refresh_locked(
         fallback_refresh_token=session.refresh_token,
         previous=session,
     )
+    current_on_disk = cred_store.load()
+    if current_on_disk is None:
+        raise RaixisAuthError("not signed in to Raixis; run `stardive login`", status_code=401)
+    if current_on_disk.refresh_token != session.refresh_token:
+        return current_on_disk
     cred_store.save(updated)
     return updated
 
@@ -987,16 +1020,32 @@ def refresh_saved_session(
     skew_s: float = REFRESH_SKEW_S,
 ) -> RaixisSession:
     cred_store = store or default_store()
-    with _cross_process_refresh_lock(cred_store):
-        return _refresh_locked(
-            cred_store=cred_store,
-            api_base_url=api_base_url,
-            transport=transport,
-            timeout=timeout,
-            failed_access_token=failed_access_token,
-            now=now,
-            skew_s=skew_s,
-        )
+    before = cred_store.load()
+    try:
+        with _cross_process_refresh_lock(cred_store):
+            return _refresh_locked(
+                cred_store=cred_store,
+                api_base_url=api_base_url,
+                transport=transport,
+                timeout=timeout,
+                failed_access_token=failed_access_token,
+                now=now,
+                skew_s=skew_s,
+            )
+    except _RefreshLockTimeoutError:
+        reloaded = cred_store.load()
+        if (
+            reloaded is not None
+            and (
+                before is None
+                or reloaded.access_token != before.access_token
+                or reloaded.refresh_token != before.refresh_token
+            )
+            and (failed_access_token is None or reloaded.access_token != failed_access_token)
+            and not reloaded.is_expired(now=now, skew_s=skew_s)
+        ):
+            return reloaded
+        raise
 
 
 def retry_after_seconds(value: str | None) -> int | None:
@@ -1032,22 +1081,28 @@ def get_access_token(
         return None
     if not session.is_expired(now=now, skew_s=skew_s):
         return session.access_token
-    with _cross_process_refresh_lock(cred_store):
-        current = cred_store.load()
-        if current is None:
-            return None
-        if not current.is_expired(now=now, skew_s=skew_s):
-            return current.access_token
-        refreshed = _refresh_locked(
-            cred_store=cred_store,
-            current=current,
-            api_base_url=api_base_url,
-            transport=transport,
-            timeout=timeout,
-            now=now,
-            skew_s=skew_s,
-        )
-        return refreshed.access_token
+    try:
+        with _cross_process_refresh_lock(cred_store):
+            current = cred_store.load()
+            if current is None:
+                return None
+            if not current.is_expired(now=now, skew_s=skew_s):
+                return current.access_token
+            refreshed = _refresh_locked(
+                cred_store=cred_store,
+                current=current,
+                api_base_url=api_base_url,
+                transport=transport,
+                timeout=timeout,
+                now=now,
+                skew_s=skew_s,
+            )
+            return refreshed.access_token
+    except _RefreshLockTimeoutError:
+        reloaded = cred_store.load()
+        if reloaded is not None and not reloaded.is_expired(now=now, skew_s=skew_s):
+            return reloaded.access_token
+        raise
 
 
 @dataclass(frozen=True)
@@ -1187,6 +1242,114 @@ def fetch_account(
     return account
 
 
+_DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
+
+
+def _is_allowed_recharge_url(raw: object, *, api_base_url: str | None = None) -> bool:
+    """Allow HTTPS URLs on raixis.com / *.raixis.com (port 443) without credentials,
+    or loopback URLs matching an explicit loopback `api_base_url` during local tests."""
+    if not isinstance(raw, str):
+        return False
+    trimmed = raw.strip()
+    if not trimmed or any(ch.isspace() or ch in ('"', "\\") for ch in trimmed):
+        return False
+    try:
+        parts = urlsplit(trimmed)
+        port = parts.port
+    except ValueError:
+        return False
+    if parts.username is not None or parts.password is not None:
+        return False
+    netloc_host = parts.netloc.rsplit("@", 1)[-1].split(":", 1)[0]
+    if "%" in netloc_host:
+        return False
+    raw_host = (parts.hostname or "").rstrip(".").lower()
+    if not raw_host:
+        return False
+    if parts.scheme.lower() == "https" and port in (None, 443):
+        labels = raw_host.split(".")
+        if all(_DNS_LABEL_RE.fullmatch(label) for label in labels) and (
+            raw_host == "raixis.com" or raw_host.endswith(".raixis.com")
+        ):
+            return True
+    if api_base_url and _is_loopback(raw_host) and parts.scheme.lower() in ("http", "https"):
+        base_parts = urlsplit(api_base_url)
+        if _is_loopback(base_parts.hostname or "") and parts.scheme.lower() == base_parts.scheme.lower():
+            return True
+    return False
+
+
+def request_recharge_url(
+    *,
+    access_token: str | None = None,
+    store: CredentialStore | None = None,
+    api_base_url: str | None = None,
+    transport: httpx.BaseTransport | None = None,
+    timeout: float = RECHARGE_HANDOFF_TIMEOUT_S,
+    fallback_url: str | None = None,
+    use_env_token: bool = True,
+) -> str:
+    """Request a short-lived one-time web handoff URL for StarDive recharge.
+
+    Never raises and never logs the returned ticket: any auth/network/server error
+    or unexpected URL falls back silently to `fallback_url` (if valid) or `RECHARGE_URL`.
+    """
+    base = api_base(api_base_url)
+    fallback = (
+        fallback_url.strip()
+        if isinstance(fallback_url, str) and _is_allowed_recharge_url(fallback_url, api_base_url=base)
+        else RECHARGE_URL
+    )
+    try:
+        env_token = os.environ.get("RAIXIS_ACCESS_TOKEN", "").strip() if use_env_token and access_token is None else ""
+        if access_token is not None or env_token:
+            token = access_token if access_token is not None else env_token
+            can_retry = False
+            cred_store = None
+        else:
+            cred_store = store or default_store()
+            token = get_access_token(
+                store=cred_store,
+                api_base_url=base,
+                transport=transport,
+                timeout=timeout,
+                use_env_token=use_env_token,
+            )
+            if not token:
+                return fallback
+            can_retry = True
+
+        def _post(bearer: str) -> httpx.Response:
+            with _http_client(base, transport=transport, timeout=timeout) as client:
+                return client.post(
+                    f"{base}/api/auth/desktop/web-handoff",
+                    headers={"authorization": f"Bearer {bearer}"},
+                    json={"target": "stardive_recharge"},
+                )
+
+        resp = _post(token)
+        if resp.status_code == 401 and can_retry and cred_store is not None:
+            refreshed = refresh_saved_session(
+                store=cred_store,
+                api_base_url=base,
+                transport=transport,
+                timeout=timeout,
+                failed_access_token=token,
+            )
+            resp = _post(refreshed.access_token)
+        if resp.status_code != 200:
+            return fallback
+        data = resp.json()
+        if not isinstance(data, dict):
+            return fallback
+        url = data.get("url")
+        if _is_allowed_recharge_url(url, api_base_url=base):
+            return str(url).strip()
+    except (RaixisAuthError, httpx.HTTPError, OSError, ValueError):
+        return fallback
+    return fallback
+
+
 def logout(
     *,
     store: CredentialStore | None = None,
@@ -1195,26 +1358,25 @@ def logout(
     timeout: float = HTTP_TIMEOUT_S,
 ) -> dict[str, bool]:
     cred_store = store or default_store()
-    session = cred_store.load()
-    had_session = session is not None
-    remote_revoked = False
-    try:
-        if session is not None and session.refresh_token:
-            try:
-                base = api_base(api_base_url)
-                with _http_client(base, transport=transport, timeout=timeout) as client:
-                    resp = client.post(
-                        f"{base}/api/auth/logout",
-                        json={"refresh_token": session.refresh_token},
-                    )
-                remote_revoked = 200 <= resp.status_code < 300
-            except (httpx.HTTPError, RaixisAuthError, OSError):
-                remote_revoked = False
-    finally:
+    with _cross_process_refresh_lock(cred_store):
+        session = cred_store.load()
+        had_session = session is not None
         try:
             cred_store.clear()
         finally:
             _close_idle_account_client()
+    remote_revoked = False
+    if session is not None and session.refresh_token:
+        try:
+            base = api_base(api_base_url)
+            with _http_client(base, transport=transport, timeout=timeout) as client:
+                resp = client.post(
+                    f"{base}/api/auth/logout",
+                    json={"refresh_token": session.refresh_token},
+                )
+            remote_revoked = 200 <= resp.status_code < 300
+        except (httpx.HTTPError, RaixisAuthError, OSError):
+            remote_revoked = False
     return {
         "logged_out": True,
         "had_session": had_session,
@@ -1348,7 +1510,7 @@ def submit_feedback(
 
     if not clean_email:
         account = fetch_account(
-            access_token=token,
+            access_token=None if can_retry else token,
             store=cred_store,
             api_base_url=base,
             transport=transport,
@@ -1356,6 +1518,16 @@ def submit_feedback(
             use_env_token=False,
         )
         clean_email = str(account.get("email") or "").strip()
+        if can_retry:
+            latest_token = get_access_token(
+                store=cred_store,
+                api_base_url=base,
+                transport=transport,
+                timeout=timeout,
+                use_env_token=False,
+            )
+            if latest_token:
+                token = latest_token
 
     if not clean_email or len(clean_email) > 254 or not _FEEDBACK_EMAIL_RE.match(clean_email):
         raise RaixisFeedbackValidationError("请填写有效的联系邮箱")
@@ -1583,7 +1755,7 @@ def login_via_browser(
                 self.send_header("Content-Length", str(len(encoded)))
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Referrer-Policy", "no-referrer")
-                self.send_header("Content-Security-Policy", "default-src 'none'")
+                self.send_header("Content-Security-Policy", CALLBACK_CSP)
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("Connection", "close")
                 self.end_headers()
@@ -1592,15 +1764,19 @@ def login_via_browser(
             except OSError:
                 return
 
+        def _send_page(self, status: int, kind: CallbackKind) -> None:
+            accept_language = self.headers.get("Accept-Language") if self.headers else None
+            self._send_html(status, render_callback_page(kind, accept_language=accept_language))
+
         def do_GET(self) -> None:  # noqa: N802
             parts = urlsplit(self.path)
             if parts.path != "/callback":
-                self._send_html(404, _HTML_NOT_FOUND)
+                self._send_page(404, "not_found")
                 return
             params = parse_qs(parts.query, keep_blank_values=False)
             got_state = (params.get("state") or [""])[0]
             if not got_state or not hmac.compare_digest(got_state, expected_state):
-                self._send_html(400, _HTML_BAD_STATE)
+                self._send_page(400, "bad_state")
                 return
             if params.get("error"):
                 won = False
@@ -1610,14 +1786,14 @@ def login_via_browser(
                         result["denied"] = True
                         won = True
                 try:
-                    self._send_html(400, _HTML_DENIED if won else _HTML_ALREADY)
+                    self._send_page(400, "denied" if won else "already")
                 finally:
                     if won:
                         done.set()
                 return
             got_code = (params.get("code") or [""])[0].strip()
             if not got_code:
-                self._send_html(400, _HTML_MISSING_CODE)
+                self._send_page(400, "missing_code")
                 return
             won = False
             with lock:
@@ -1626,7 +1802,7 @@ def login_via_browser(
                     result["code"] = got_code
                     won = True
             try:
-                self._send_html(200, _HTML_OK if won else _HTML_ALREADY)
+                self._send_page(200, "ok" if won else "already")
             finally:
                 if won:
                     done.set()
@@ -1669,20 +1845,25 @@ def login_via_browser(
 
     session = exchange_code(code, verifier, store=cred_store, api_base_url=a_base, transport=transport)
     account = fetch_account(store=cred_store, api_base_url=a_base, transport=transport, use_env_token=False)
-    latest = cred_store.load() or session
-    if isinstance(latest, RaixisSession):
-        enriched = RaixisSession(
-            access_token=latest.access_token,
-            refresh_token=latest.refresh_token,
-            expires_at=latest.expires_at,
-            token_type=latest.token_type,
-            email=_non_empty_str(account.get("email")) or latest.email,
-            display_name=_non_empty_str(account.get("display_name")) or latest.display_name,
-            user_id=_normalize_user_id(account.get("user_id")) or latest.user_id,
-            tier=_non_empty_str(account.get("tier")) or latest.tier,
-        )
-        if enriched != latest:
-            cred_store.save(enriched)
+    with _cross_process_refresh_lock(cred_store):
+        latest = cred_store.load()
+        if isinstance(latest, RaixisSession) and (
+            latest.refresh_token == session.refresh_token
+            or latest.access_token == session.access_token
+            or latest.user_id in (None, _normalize_user_id(account.get("user_id")))
+        ):
+            enriched = RaixisSession(
+                access_token=latest.access_token,
+                refresh_token=latest.refresh_token,
+                expires_at=latest.expires_at,
+                token_type=latest.token_type,
+                email=_non_empty_str(account.get("email")) or latest.email,
+                display_name=_non_empty_str(account.get("display_name")) or latest.display_name,
+                user_id=_normalize_user_id(account.get("user_id")) or latest.user_id,
+                tier=_non_empty_str(account.get("tier")) or latest.tier,
+            )
+            if enriched != latest:
+                cred_store.save(enriched)
     return account
 
 
@@ -1690,7 +1871,7 @@ def login_via_browser(
 
 
 _LOCAL_DECIDER_VENDORS = frozenset({"local", "heuristic", "none"})
-_LOCAL_STT_VENDORS = frozenset({"off", "whisper-local", "sensevoice", "qwen3-asr"})
+_OFFICIAL_OFF_STT_VENDORS = frozenset({"off"})
 
 
 def is_raixis_provider(spec: object) -> bool:
@@ -1717,7 +1898,7 @@ def is_raixis_stt(spec: object) -> bool:
     if not isinstance(spec, str) or not spec.strip():
         return False
     vendor, rest = split_spec(spec)
-    if vendor in _LOCAL_STT_VENDORS:
+    if vendor in _OFFICIAL_OFF_STT_VENDORS:
         return True
     return vendor == "raixis" and bool(rest)
 
@@ -1725,7 +1906,7 @@ def is_raixis_stt(spec: object) -> bool:
 def is_raixis_live_provider(spec: object) -> bool:
     if not isinstance(spec, str):
         return False
-    return not spec.strip() or spec == RAIXIS_SKYDIVE or is_raixis_provider(spec)
+    return not spec.strip() or spec == RAIXIS_STARDIVE or is_raixis_provider(spec)
 
 
 def is_raixis_grounder(spec: object) -> bool:
@@ -1765,10 +1946,11 @@ def require_official_operation(provider: object = None, decider: object = None) 
 
 def enforce_raixis_config(cfg: Config, *, allow_self_test_demo: bool = False) -> Config:
     """Validate all model, voice and safety settings of an official release."""
+    cfg.app_notes = False
+    cfg.stt_language = ""
     if allow_self_test_demo and cfg.provider == "fake:demo":
         cfg.decider = "local"
-        if split_spec(cfg.stt)[0] not in _LOCAL_STT_VENDORS:
-            cfg.stt = "off"
+        cfg.stt = "off"
         cfg.live_provider = ""
         cfg.grounder = ""
         cfg.allowed_providers = []
@@ -1785,7 +1967,7 @@ def enforce_raixis_config(cfg: Config, *, allow_self_test_demo: bool = False) ->
         )
     if not is_raixis_stt(cfg.stt):
         raise ConfigError(
-            f"{RAIXIS_ONLY_ERROR}（不支持 stt={cfg.stt!r}；请使用 {RAIXIS_SEED} 或本机离线语音 sensevoice:small / whisper-local / off）"
+            f"{RAIXIS_ONLY_ERROR}（不支持 stt={cfg.stt!r}；官方发行版不提供本机离线转写，请使用 {RAIXIS_SEED} 或 off）"
         )
     if not is_raixis_live_provider(cfg.live_provider):
         raise ConfigError(f"{RAIXIS_ONLY_ERROR}（不支持 live_provider={cfg.live_provider!r}；请使用 {RAIXIS_SEED}）")

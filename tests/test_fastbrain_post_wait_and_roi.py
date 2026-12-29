@@ -8,11 +8,11 @@ from PIL import Image, ImageDraw
 
 import brain_host
 from freefall.live.qwen_direct import QwenDirectLiveAgent
-from freefall.skydive.dsl import parse_dsl_line
-from freefall.skydive.roi_guard import check_frame_roi_mutation
+from freefall.stardive.dsl import parse_dsl_line
+from freefall.stardive.roi_guard import check_frame_roi_mutation
 from freefall.types import Frame
 from test_lane_c_roi_guard import _make_frame
-from test_skydive_gate_convergence import _FakeMacWS, _ScriptedAdapter, _jpeg, _make_mac_session, _push_frame
+from test_stardive_gate_convergence import _FakeMacWS, _ScriptedAdapter, _jpeg, _make_mac_session, _push_frame
 
 
 @pytest.mark.parametrize(
@@ -20,12 +20,13 @@ from test_skydive_gate_convergence import _FakeMacWS, _ScriptedAdapter, _jpeg, _
     [
         ("quiet", "dispatched_no_visual_change", 0.28, 0.60),
         ("late_paint", "dispatched_check_new_frame", 0.24, 0.42),
+        ("paced_paint", "dispatched_check_new_frame", 0.35, 0.60),
         ("digit", "dispatched_check_new_frame", 0.25, 0.50),
-        ("unproven", "effect_unknown", 0.95, 1.25),
+        ("unproven", "dispatched_no_visual_change", 0.95, 1.25),
         ("no_meta_change", "dispatched_check_new_frame", 0.19, 0.42),
         ("no_meta_change_coarse_clock", "dispatched_check_new_frame", 0.19, 0.30),
-        ("stale_meta_change", "effect_unknown", 0.95, 1.25),
-        ("flash", "effect_unknown", 0.95, 1.25),
+        ("stale_meta_change", "dispatched_no_visual_change", 0.95, 1.25),
+        ("flash", "dispatched_no_visual_change", 0.95, 1.25),
         ("flash_then_paint", "dispatched_check_new_frame", 0.44, 0.70),
     ],
 )
@@ -64,6 +65,9 @@ def test_post_action_observation(monkeypatch, scenario, receipt, earliest, lates
                     _push_frame(session, 2, 640, 400, digit, ts=at + 0.15)
                 else:
                     _push_frame(session, 2, 640, 400, base, ts=at + 0.15)
+                    if scenario == "paced_paint":
+                        # The first unchanged capture consumed the 4 FPS send slot.
+                        loop.call_later(0.25, lambda: _push_frame(session, 3, 640, 400, repaint, ts=at + 0.40))
                     if scenario in ("late_paint", "flash", "flash_then_paint"):
                         loop.call_later(0.10, paint)
 
@@ -91,7 +95,7 @@ def test_post_action_observation(monkeypatch, scenario, receipt, earliest, lates
             start = time.monotonic()
             result = await agent._dispatch_dsl(cmd, raw, start)
             elapsed = time.monotonic() - start
-            assert result == (receipt, "failed" if receipt == "effect_unknown" else "observe")
+            assert result == (receipt, "observe")
             assert earliest <= elapsed < latest
             assert len(ws.commands) == 1
         finally:

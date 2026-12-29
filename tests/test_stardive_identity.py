@@ -51,10 +51,11 @@ def test_macos_app_is_visible_in_the_dock_and_keeps_its_menu_bar_entry():
     info = plistlib.loads((RES / "StarDive-Info.plist").read_bytes())
     assert info["CFBundlePackageType"] == "APPL"
     assert info["CFBundleIconFile"] == "AppIcon"
-    assert info.get("LSUIElement", False) is False
+    # Launch Services must leave the current application active until the delegate runs.
+    assert info["LSUIElement"] is True
     assert info.get("LSBackgroundOnly", False) is False
 
-    # A runtime override can hide the Dock icon even with a regular app bundle.
+    # After startup the Dock icon and menu are restored at runtime.
     main = read(ROOT / "app/Sources/FreefallApp/main.swift")
     assert "app.setActivationPolicy(.regular)" in main
     assert "NSStatusBar.system.statusItem(" in main
@@ -108,18 +109,18 @@ def test_linux_desktop_icon_and_portal_registration_have_one_identity():
 
 
 def test_current_readmes_use_the_new_previews_and_keep_source_attribution():
-    for name in ("README.md", "README.en.md", "DOUBAO.zh-CN.md"):
+    for name in ("README.md", "README.zh-CN.md", "DOUBAO.zh-CN.md"):
         page = read(ROOT / name)
         for image in re.findall(r'(?:src|srcset)="([^"]+)"', page):
             if image in STAR_HISTORY_IMAGES or image.startswith(EXTERNAL_BADGE_PREFIXES):
-                assert name in ("README.md", "README.en.md"), (name, image)
+                assert name in ("README.md", "README.zh-CN.md"), (name, image)
                 continue
             local_image = image
-            if name in ("README.md", "README.en.md"):
+            if name in ("README.md", "README.zh-CN.md"):
                 local_image = image.removeprefix(JSDELIVR_ASSET_PREFIX)
             assert (ROOT / local_image).is_file(), image
             assert "freefall-" not in local_image.lower()
-    for name in ("README.md", "README.en.md"):
+    for name in ("README.md", "README.zh-CN.md"):
         page = read(ROOT / name)
         for image in STAR_HISTORY_IMAGES:
             assert image in page, (name, image)
@@ -153,3 +154,17 @@ def test_no_local_workstation_paths_are_embedded_in_desktop_art():
         offset += size + 12
     assert offset == len(data)
     assert "scene.render.use_stamp_filename = False" in read(ROOT / "scripts/design/seed_sculpture.py")
+
+
+def test_normal_launch_and_reopen_preserve_keyboard_focus():
+    app = ROOT / "app/Sources/FreefallApp"
+    main = read(app / "main.swift")
+    launch = main.split("func applicationDidFinishLaunching", 1)[1].split("private func finishLaunch", 1)[0]
+    normal = main.rsplit("let delegate = AppDelegate()", 1)[1]
+    assert "app.setActivationPolicy(.prohibited)" in normal
+    assert "app.setActivationPolicy(.regular)" in launch
+    reopen = main.split("func applicationShouldHandleReopen", 1)[1].split("return false", 1)[0]
+    assert "openCommandBox()" not in reopen
+    assert "yieldActivation(to:" in reopen
+    assert "frontmostApplication" in reopen
+    assert "existing.activate()" not in read(app / "AppInstallLifecycle.swift")

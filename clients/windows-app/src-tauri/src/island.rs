@@ -2,15 +2,22 @@
 //! pointer crosses the visible bar. No native window region clips the pixels.
 //! The floating island stays non-activating unless the user opens text input.
 use serde_json::Value;
-use std::{sync::Mutex, time::Duration};
+use std::{
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::JoinHandle,
+    time::Duration,
+};
 use tauri::{Emitter, Manager, State, WebviewWindow};
 use windows::Win32::{
     Foundation::{HWND, POINT, RECT},
     UI::WindowsAndMessaging::{
         GA_ROOT, GW_HWNDNEXT, GWL_EXSTYLE, GetAncestor, GetCursorPos, GetForegroundWindow, GetShellWindow,
         GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
-        IsWindowVisible, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
-        SetWindowLongPtrW, SetWindowPos, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        IsWindowVisible, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     },
 };
 
@@ -39,7 +46,20 @@ impl Shape {
 }
 
 #[derive(Default)]
-pub(crate) struct HitArea(Mutex<Option<Shape>>);
+pub(crate) struct HitArea(Mutex<Option<(Shape, Option<Shape>)>>);
+
+impl HitArea {
+    // Only the visible pill can overlap a reply, not the transparent WebView margins.
+    pub(crate) fn pill_rect(&self, frame: [i32; 4]) -> [i32; 4] {
+        let Some((pill, _)) = self.0.lock().ok().and_then(|area| *area) else {
+            return frame;
+        };
+        let [x, y, w, h] = frame;
+        let [l, t, r, b] = pill.bounds;
+        let px = |v: f64, base: i32| (v * f64::from(base)).round() as i32;
+        [x + px(l, w), y + px(t, h), px(r - l, w), px(b - t, h)]
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct FocusTracker(Mutex<Option<isize>>);
@@ -54,15 +74,11 @@ fn should_remember_style(ex_style: isize) -> bool {
     ex_style & skip == 0
 }
 
-/// Returns `Some(None)` for full-screen scope, `Some(Some(pid))` for a valid
-/// single-app target, or `None` when focus handback should be skipped.
+/// Returns `Some(None)` for single-screen scope, or `None` when focus handback
+/// should be skipped.
 pub(crate) fn restore_target_pid(req: &Value) -> Option<Option<u32>> {
     match req["scope"].as_str()? {
         "screen" => Some(None),
-        "app" => {
-            let pid = req["target"].as_str()?.split(',').next()?.trim().parse::<u32>().ok()?;
-            (pid > 0).then_some(Some(pid))
-        }
         _ => None,
     }
 }
@@ -204,6 +220,17 @@ pub(crate) fn set_no_activate(window: &WebviewWindow, no_activate: bool) {
     }
 }
 
+pub(crate) fn show_no_activate(window: &WebviewWindow) -> Result<(), String> {
+    set_no_activate(window, true);
+    let raw = window.hwnd().map_err(|e| e.to_string())?;
+    let hwnd = HWND(raw.0 as _);
+    // SAFETY: shows our own WS_EX_NOACTIVATE floating window without stealing foreground focus.
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub(crate) fn island_focus(
     window: WebviewWindow,
@@ -236,6 +263,7 @@ pub(crate) fn island_shape(
     area: State<'_, HitArea>,
     bounds: [f64; 4],
     radius: f64,
+    popup: Option<[f64; 4]>,
 ) -> Result<(), &'static str> {
     if window.label() != "island" {
         return Err("Island only");
@@ -247,48 +275,103 @@ pub(crate) fn island_shape(
     {
         return Err("Invalid island geometry");
     }
-    *area.0.lock().map_err(|_| "Island unavailable")? = Some(Shape { bounds, radius });
+    // The gap between the menu and the pill stays click-through.
+    let menu = popup.map(|bounds| Shape { bounds, radius: 0. });
+    *area.0.lock().map_err(|_| "Island unavailable")? = Some((Shape { bounds, radius }, menu));
     Ok(())
+}
+
+const NEAR_ISLAND_MARGIN_PX: i32 = 80;
+static ISLAND_HIT_STOP: AtomicBool = AtomicBool::new(false);
+static ISLAND_HIT_THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+
+fn cursor_near_rect(rect: RECT, point: POINT, margin: i32) -> bool {
+    point.x >= rect.left.saturating_sub(margin)
+        && point.x <= rect.right.saturating_add(margin)
+        && point.y >= rect.top.saturating_sub(margin)
+        && point.y <= rect.bottom.saturating_add(margin)
+}
+
+fn poll_interval(visible: bool, inside: bool, cursor_moved: bool, near: bool) -> Duration {
+    if !visible {
+        Duration::from_millis(100)
+    } else if inside || near {
+        Duration::from_millis(16)
+    } else if cursor_moved {
+        Duration::from_millis(32)
+    } else {
+        Duration::from_millis(80)
+    }
+}
+
+pub(crate) fn shutdown() {
+    ISLAND_HIT_STOP.store(true, Ordering::Release);
+    if let Ok(mut slot) = ISLAND_HIT_THREAD.lock()
+        && let Some(handle) = slot.take()
+    {
+        let _ = handle.join();
+    }
 }
 
 pub(crate) fn start(window: WebviewWindow) -> tauri::Result<()> {
     set_no_activate(&window, true);
+    ISLAND_HIT_STOP.store(false, Ordering::Release);
     let handle = window.hwnd()?.0 as usize;
-    std::thread::Builder::new().name("island-hit".into()).spawn(move || {
+    let worker = std::thread::Builder::new().name("island-hit".into()).spawn(move || {
         let hwnd = HWND(handle as _);
         let area = window.state::<HitArea>();
         let tracker = window.state::<FocusTracker>();
         let mut previous = None;
+        let mut last_cursor: Option<POINT> = None;
         loop {
-            // A click-through WebView gets no mousemove. Check locally so it
-            // can become interactive again. No positions are emitted or saved.
-            std::thread::sleep(Duration::from_millis(12));
+            if ISLAND_HIT_STOP.load(Ordering::Acquire) {
+                break;
+            }
+            // SAFETY: read-only window validity check; exits promptly if destroyed
+            // even before `HitArea` is populated.
+            if unsafe { !IsWindow(Some(hwnd)).as_bool() } {
+                break;
+            }
             tracker.observe_foreground();
             let Ok(snapshot) = area.0.lock().map(|v| *v) else { break };
-            let Some(shape) = snapshot else { continue };
+            let Some((shape, menu)) = snapshot else {
+                std::thread::sleep(Duration::from_millis(60));
+                continue;
+            };
             let mut point = POINT::default();
             let mut rect = RECT::default();
             // SAFETY: these calls only inspect our window and fill stack values.
-            unsafe {
+            let visible = unsafe {
                 if GetWindowRect(hwnd, &mut rect).is_err() {
                     break;
                 }
-                if !IsWindowVisible(hwnd).as_bool() {
-                    previous = None;
-                    std::thread::sleep(Duration::from_millis(100));
-                    continue;
-                }
-                if GetCursorPos(&mut point).is_err() {
-                    continue;
-                }
+                IsWindowVisible(hwnd).as_bool()
+            };
+            if !visible {
+                previous = None;
+                last_cursor = None;
+                std::thread::sleep(poll_interval(false, false, false, false));
+                continue;
             }
-            let inside = shape.contains(rect, point);
+            // SAFETY: read-only cursor position query.
+            if unsafe { GetCursorPos(&mut point) }.is_err() {
+                std::thread::sleep(Duration::from_millis(60));
+                continue;
+            }
+            let cursor_moved = last_cursor.is_none_or(|prev| prev.x != point.x || prev.y != point.y);
+            last_cursor = Some(point);
+            let inside = shape.contains(rect, point) || menu.is_some_and(|popup| popup.contains(rect, point));
             if previous != Some(inside) && window.set_ignore_cursor_events(!inside).is_ok() {
                 let _ = window.emit_to("island", "island-hover", inside);
                 previous = Some(inside);
             }
+            let near = cursor_near_rect(rect, point, NEAR_ISLAND_MARGIN_PX);
+            std::thread::sleep(poll_interval(true, inside, cursor_moved, near));
         }
     })?;
+    if let Ok(mut slot) = ISLAND_HIT_THREAD.lock() {
+        *slot = Some(worker);
+    }
     Ok(())
 }
 
@@ -304,6 +387,23 @@ mod tests {
         },
         core::w,
     };
+
+    #[test]
+    fn poll_interval_backs_off_when_hidden_or_cursor_stationary_far_away() {
+        let rect = RECT {
+            left: 500,
+            top: 12,
+            right: 1040,
+            bottom: 94,
+        };
+        assert!(cursor_near_rect(rect, POINT { x: 450, y: 50 }, NEAR_ISLAND_MARGIN_PX));
+        assert!(!cursor_near_rect(rect, POINT { x: 100, y: 500 }, NEAR_ISLAND_MARGIN_PX));
+        assert_eq!(poll_interval(false, false, true, true), Duration::from_millis(100));
+        assert_eq!(poll_interval(true, true, false, true), Duration::from_millis(16));
+        assert_eq!(poll_interval(true, false, false, true), Duration::from_millis(16));
+        assert_eq!(poll_interval(true, false, true, false), Duration::from_millis(32));
+        assert_eq!(poll_interval(true, false, false, false), Duration::from_millis(80));
+    }
 
     #[test]
     fn no_activate_style_bit_toggles_cleanly() {
@@ -331,10 +431,8 @@ mod tests {
         );
         assert_eq!(
             restore_target_pid(&json!({"scope":"app","target":"1234,56789"})),
-            Some(Some(1234))
+            None
         );
-        assert_eq!(restore_target_pid(&json!({"scope":"app","target":"0,56789"})), None);
-        assert_eq!(restore_target_pid(&json!({"scope":"app","target":"bad"})), None);
         assert_eq!(restore_target_pid(&json!({"scope":"unknown"})), None);
     }
     const SMALL: Shape = Shape {

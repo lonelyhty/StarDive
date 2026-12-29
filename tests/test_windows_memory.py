@@ -3,16 +3,13 @@
 import asyncio
 import json
 import sys
-import time
 from pathlib import Path
 
 import pytest
 
-from freefall.config import ARK_SEED
 from freefall.providers.fake import FakeProvider
 from freefall.server import windows_memory as wm
-from freefall.server import windows_ui as ui
-from freefall.server.session import HISTORY_TTL_S, MEMORY_START
+from freefall.server.session import MEMORY_START
 
 from brain_host import as_brain_host
 from test_server import ack, client, send, until
@@ -79,66 +76,15 @@ def test_limits_and_isolation(store):
         wm.Memory("raixis")
 
 
-def test_two_windows_jobs_keep_results_private_and_expire(store, monkeypatch):
-    as_brain_host(monkeypatch, "windows")
-    events = []
-    store.update(dict(action="toggle", enabled=True))
-    store.update(dict(action="add", text="请记住，默认用中文回复"))
-    monkeypatch.setattr(ui, "_enabled", True)
-    monkeypatch.setattr(ui, "_loop", None)
-    monkeypatch.setattr(ui, "_session", None)
-    monkeypatch.setattr(ui, "_previous", None)
-    monkeypatch.setattr(ui, "send", lambda event, **kw: events.append((event, kw)))
-    monkeypatch.setenv("STARDIVE_MEMORY_PROVIDER", "ark")
-    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: FakeProvider(script='done "result-42"\n'))
-
-    async def run():
-        async with client(platform="windows") as (ws, s):
-            s.cfg.provider = ARK_SEED
-            assert ui.attach(s)
-            s.cfg.provider = "fake"
-            assert "默认用中文回复" in s.live_context()
-            await send(ws, "input.text.append", text="计算二十三加十九")
-            await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
-            await until(ws, "task.updated", state="done")
-            if s.job:
-                await s.job
-            s.tasks.add("Always leak this", activate=False)
-            assert wm.Memory("ark").tasks == ["计算二十三加十九"]
-            assert "result-42" not in wm.Memory("ark").context()
-        carried = next(data["value"] for event, data in events if event == "private_context")
-        assert "result-42" in str(carried)
-        monkeypatch.setattr(ui, "_previous", json.loads(json.dumps(carried)))
-        async with client(platform="windows") as (_, s):
-            s.cfg.provider = ARK_SEED
-            assert ui.attach(s)
-            s.cfg.provider = "fake"
-            b = s.brain(planning=True)
-            assert any(MEMORY_START in hint for hint in b.private_hints)
-            assert any("result-42" in hint for hint in b.private_hints)
-            s.mode = "background"
-            assert not s.history
-            s.mode = "drive"
-            assert not s.history
-            carried["tasks"][0][0] = time.monotonic() - HISTORY_TTL_S - 1
-            ui.restore_context(s, carried)
-            assert not s.history
-            s._history.append((s.clock.now(), s.mode, "密码", "hidden", True))
-            ui.save_context(s)
-            assert not events[-1][1]["value"]["tasks"]
-
-    asyncio.run(run())
-
-
 def test_resident_ws_session_keeps_multiturn_context_and_cascades_memory_clear(tmp_path, monkeypatch):
-    """Persistent Windows WS session retains multi-turn history + VoiceContext + Skydive 4-table
+    """Persistent Windows WS session retains multi-turn history + VoiceContext + StarDive 4-table
     cold/hot store naturally inside the resident Brain and cascade-clears all layers on memory.set('')."""
     import sqlite3
 
     from freefall.config import ARK_SEED, Config
     from freefall.live.qwen_direct import QwenDirectLiveAgent
     from freefall.server.session import Session
-    from freefall.skydive.context import TurnRecord
+    from freefall.stardive.context import TurnRecord
     from test_qwen_direct_session import _StubAdapter
 
     as_brain_host(monkeypatch, "windows")
@@ -205,7 +151,7 @@ def test_resident_ws_session_keeps_multiturn_context_and_cascades_memory_clear(t
             assert any("reply-108" in hint for hint in b.private_hints)
             assert s.voice_context.turns
 
-            db_path = tmp_path / "fastbrain-memory.sqlite"
+            db_path = tmp_path / "stardive-memory.sqlite"
             assert db_path.exists()
             with sqlite3.connect(db_path) as conn:
                 before_total = sum(
@@ -215,7 +161,7 @@ def test_resident_ws_session_keeps_multiturn_context_and_cascades_memory_clear(t
             assert before_total > 0
 
             # Sending memory.set("") cascade-clears short-term history, VoiceContext,
-            # and all 4 Skydive cold/hot tables in the resident Brain.
+            # and all 4 StarDive cold/hot tables in the resident Brain.
             await s.receive(json.dumps({"type": "memory.set", "data": {"text": ""}}))
             await agent.context.writes.join()
 
@@ -288,18 +234,11 @@ def test_failed_stopped_and_asked_tasks_never_pollute_windows_memory(store, monk
 
         # 2. Regular planner task: max_turns / asked must NOT pollute desktop_memory.
         store.update(dict(action="clear"))
-        monkeypatch.setattr(ui, "_enabled", True)
-        monkeypatch.setattr(ui, "_loop", None)
-        monkeypatch.setattr(ui, "_session", None)
-        monkeypatch.setattr(ui, "_previous", None)
-        monkeypatch.setattr(ui, "send", lambda *a, **kw: None)
-        monkeypatch.setenv("STARDIVE_MEMORY_PROVIDER", "ark")
         monkeypatch.setattr(
             "freefall.server.session.get_provider", lambda *_: FakeProvider(script='say "要发给谁？"\n')
         )
         async with client(platform="windows") as (cws, cs):
-            cs.cfg.provider = ARK_SEED
-            assert ui.attach(cs)
+            cs.desktop_memory = store
             cs.cfg.provider = "fake"
             await send(cws, "input.text.append", text="记住：别存这条未完成任务")
             await ack(cws, (await until(cws, "computer.commands"))["cmds"][0])

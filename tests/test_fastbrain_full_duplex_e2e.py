@@ -18,13 +18,13 @@ from freefall.audio.silero import SileroDetector  # noqa: E402
 from freefall.live.base import resample_pcm16  # noqa: E402
 from freefall.live.qwen_direct import QwenDirectLiveAgent  # noqa: E402
 from freefall.live.qwen_duplex import QwenDuplex  # noqa: E402
-from freefall.skydive.adapters import qwen_realtime  # noqa: E402
-from freefall.skydive.audio_gate import AudioGate  # noqa: E402
-from freefall.skydive.vision import scale_frame  # noqa: E402
+from freefall.stardive.adapters import qwen_realtime  # noqa: E402
+from freefall.stardive.audio_gate import AudioGate  # noqa: E402
+from freefall.stardive.vision import scale_frame  # noqa: E402
 from test_mac_speaker_lock import OWNER, OTHER, make_lock  # noqa: E402
 from test_qwen_live_control import Client  # noqa: E402
-from test_skydive_private_replay import read_index  # noqa: E402
-from test_skydive_ws_window import _Peer, _Turn, _created  # noqa: E402
+from test_stardive_private_replay import read_index  # noqa: E402
+from test_stardive_ws_window import _Peer, _Turn, _created  # noqa: E402
 
 
 def tone(level):
@@ -270,21 +270,14 @@ def test_busy_arbitration(monkeypatch, branch):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize(
-    "reason,busy", [("frame_held", False), ("sharing_disabled", False), ("sharing_disabled", True)]
-)
-def test_blocked_packets_count_once_at_endpoint(monkeypatch, tmp_path, reason, busy):
+@pytest.mark.parametrize("busy", [False, True])
+def test_blocked_packets_count_once_at_endpoint(monkeypatch, tmp_path, busy):
     async def run():
         monkeypatch.setenv("HOME", str(tmp_path))
         client = Client("success")
         session = client.session
-        session.capture_mode = "app"
-        session.target_app = "Notes"
         async with live(monkeypatch, [], client=client, record_replay=True) as (a, client, mic, dial):
-            if reason == "frame_held":
-                session.note_frames_held("SECRET_BANK_WINDOW")
-            else:
-                session.target_app = None
+            session.note_frames_held("SECRET_BANK_WINDOW")
             a._busy = busy
             await mic.feed(30)
             assert not client.answers
@@ -294,7 +287,7 @@ def test_blocked_packets_count_once_at_endpoint(monkeypatch, tmp_path, reason, b
             dial.assert_not_called()
         index = read_index(a.replay.dir)
         assert sum(e["kind"] == "voice" for e in index["events"]) == 1
-        assert [e["reason"] for e in index["events"] if e["kind"] == "speech_skip"] == [reason]
+        assert [e["reason"] for e in index["events"] if e["kind"] == "speech_skip"] == ["frame_held"]
         assert "SECRET_BANK_WINDOW" not in json.dumps([index, client.answers])
 
     asyncio.run(run())

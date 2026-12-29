@@ -44,19 +44,20 @@ private final class FakeMic: MicrophoneStreaming {
 }
 
 @MainActor
-private func watchState(_ mic: FakeMic) -> AppState {
+private func watchState(_ mic: FakeMic, edition: AppEdition = .openSource) -> AppState {
     KeychainStore.service = "com.starixs.StarDive.listening-watch-tests"
     let suite = "com.starixs.StarDive.listening-watch-tests"
     let store = UserDefaults(suiteName: suite)!
     store.removePersistentDomain(forName: suite)
-    let s = AppState(store: store, mic: mic, edition: .openSource)
+    let s = AppState(store: store, mic: mic, edition: edition)
     s.keyIsSaved = { _ in false }
     s.chatgptSignIn = .chatgpt
     s.agentAccounts = [.codex: .signedIn, .claude: .missing, .antigravity: .missing]
     s.speechModel = ""
-    s.provider = "OpenAI"
-    s.model = "gpt-6-luna"
-    s.captureMode = .screen
+    if edition == .openSource {
+        s.provider = "OpenAI"
+        s.model = "gpt-6-luna"
+    }
     s.voiceOn = true
     s.consent = Disclosure.Consent(accepted: Set(s.recipients(includeLive: true)))
     s.startAudioWatch = { _ in { } }  // no timer in tests: tests call the check directly
@@ -246,6 +247,65 @@ func menuBarShowsMissingAudioWithTheCompanionHidden(live: Bool, packets: Int) {
 }
 
 // MARK: - Push to talk
+
+@MainActor @Test func partialPushToTalkOffersRetryInsteadOfWaitingForReply() throws {
+    let mic = FakeMic()
+    let state = watchState(mic)
+    let client = try #require(state.session)
+    state.wire(client)
+    client.connection.maxInFlightAudio = 0
+    state.startListening()
+    mic.emit()
+    state.stopListening()
+    #expect(!state.listening && state.answerIsProblem)
+    #expect(state.answer?.contains(tr("语音传输不完整", "Incomplete audio")) == true)
+    #expect(state.overlay.model.state == .error)
+}
+
+@MainActor @Test func inputTapLossDoesNotScheduleAutomaticReconnect() async throws {
+    let mic = FakeMic()
+    let state = watchState(mic)
+    let client = try #require(state.session)
+    state.wire(client)
+    state.scheduleReconnect = { _, _ in Issue.record("Tap failure must not retry automatically") }
+    client.start(installTap: { _ in true }, ready: {})
+    state.startListening()
+    try #require(state.listening)
+    let tap = try #require(client.tap)
+    #expect(!tap.handleTapDisabled(type: .tapDisabledByTimeout, reenable: { false }))
+    await withCheckedContinuation { continuation in
+        DispatchQueue.main.async { continuation.resume() }
+    }
+    #expect(state.session == nil && state.status == .off && !state.listening)
+    #expect(state.answerIsProblem && state.problemPane == .privacy)
+    #expect(state.answer?.contains(tr("输入监控", "Input Monitoring")) == true)
+    #expect(mic.stops == 1)
+}
+
+@MainActor @Test func queuedTextCountsOnlyAfterTheFrameAndTransportWrite() throws {
+    let state = watchState(FakeMic(), edition: .official)
+    state.raixisStatus = .signedIn(.init(email: "synthetic@example.com", displayName: "Synthetic", credits: 1))
+    state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))
+    let client = try #require(state.session)
+    state.wire(client)
+    var calls = 0
+    state.runRaixisCLI = { args, _, done in
+        if args.prefix(2) == ["funnel", "first_command_sent"] { calls += 1 }
+        done(0, Data(), Data(), false)
+        return {}
+    }
+    state.ask("test")
+    try #require(!state.pendingText.isEmpty)
+    state.expirePending(state.pendingTicket)
+    #expect(state.draft == "test" && calls == 0)
+    var writes = 0
+    client.connection.sentTap = { env in if env.type == EventType.inputTextAppend { writes += 1 } }
+    state.ask("retry")
+    #expect(writes == 0 && calls == 0)
+    deliverWakeFrame(client)
+    #expect(writes == 1 && calls == 1)
+    #expect(state.pendingText.isEmpty)
+}
 
 @MainActor @Test func pushToTalkWarnsWhenNoPCMArrivesAndClearsOnRecovery() {
     let mic = FakeMic()
@@ -607,10 +667,12 @@ private func runOverlayErrorReset(_ state: AppState) {
 }
 
 @MainActor
-private func doubaoIsland(_ mic: FakeMic) -> IslandSession {
-    let state = watchState(mic)
-    state.provider = Doubao.name
-    state.model = Doubao.model
+private func doubaoIsland(_ mic: FakeMic, edition: AppEdition = .openSource) -> IslandSession {
+    let state = watchState(mic, edition: edition)
+    if edition == .openSource {
+        state.provider = Doubao.name
+        state.model = Doubao.model
+    }
     state.doubaoLive = true
     state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))
     state.onboarded = true
@@ -780,19 +842,19 @@ func islandTalkKeyStillSendsOneUtteranceWithoutStartingLive() {
     model.injectedReason = { nil }
     model.clock = { BuddyModel.now - 1 }
     session.handle(Envelope(type: EventType.confirmRequest, ts: 1, data: [
-        "confirm_id": "c", "summary": "Send?", "countdown_s": 60, "voice": true,
+        "confirm_id": "c", "summary": "确定删除这个文件吗？", "countdown_s": 60, "voice": true,
     ]))
     model.clock = { BuddyModel.now }
     island.refresh()
     let card = try #require(state.pendingDecision)
     #expect(card.voice && card.total == 30 && island.phase == .approval)
-    state.approve(card, source: .voice)
+    island.send(.edit)
     #expect(replies.isEmpty)
     mic.emit(Data(repeating: 32, count: 1920))
     await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } }
     session.handle(Envelope(type: EventType.liveTranscript, ts: 2, data: [
         "confirm_id": "c", "audio_seq": .number(Double(state.audioSeq)),
-        "text": "允许本次", "final": true, "role": "user",
+        "text": "确定，删掉吧", "final": true, "role": "user",
     ]))
     island.refresh()
     #expect(replies == [ConfirmReply(confirmID: "c", approved: true)])
@@ -939,11 +1001,11 @@ func manualRecordingTracksScopeAndStopsBothInputs() async throws {
         defer { state.setLive(false); client.close() }
         if change == .ordinaryStop {
             state.installingUpdate = { true }
-            state.recordSkydive()
+            state.recordStarDive()
             #expect(state.testRun == nil)
             state.installingUpdate = { false }
         }
-        state.recordSkydive()
+        state.recordStarDive()
         let run = try #require(state.testRun)
         await run.preparation?.value
         client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
@@ -971,7 +1033,7 @@ func manualRecordingTracksScopeAndStopsBothInputs() async throws {
             state.chooseModel(RaixisAccount.providerName)
             #expect(state.model == model && applied == 0)
             state.provider = RaixisAccount.providerName
-            #expect(state.provider == selected && state.canAccessSkydiveReplay)
+            #expect(state.provider == selected && state.canAccessStarDiveReplay)
         case .service: state.autoStartBrain = false
         case .address: state.brainURL = "ws://example.invalid/v1/session"
         case .ordinaryStop: break
@@ -1000,7 +1062,9 @@ func manualRecordingTracksScopeAndStopsBothInputs() async throws {
         #expect(!state.live && mic.stops > 0 && source.stops == 1)
         if change == .account {
             state.provider = RaixisAccount.providerName
-            #expect(state.usesRaixis)
+            #expect(!state.usesRaixis)
+            state.provider = "Local"
+            #expect(state.provider == "Local")
         }
         if change == .ordinaryStop {
             let events = try String(contentsOf: run.archive.directory.appending(path: "part-0001.js"), encoding: .utf8)
@@ -1023,15 +1087,14 @@ func localRecordingUsesTheAlreadySharedDisplayAcrossReconnects() async throws {
     let source = TestRunCapture()
     state.testRoot = root
     state.makeTestCapture = { archive, _ in source.archive = archive; return source }
-    var config = SessionConfig()
-    config.captureMode = .screen
+    let config = SessionConfig()
     let session = ClientSession(config: config)
     defer { session.close() }
     state.session = session
     let original = session.configCapture { 7 }
     session.capturer = ScreenCapturer(options: original, clock: session.clock) { _ in }
     #expect(state.sharedDisplayID == nil)
-    state.recordSkydive()
+    state.recordStarDive()
     let run = try #require(state.testRun)
     state.pauseListening()
     await run.preparation?.value
@@ -1050,7 +1113,7 @@ func localRecordingUsesTheAlreadySharedDisplayAcrossReconnects() async throws {
 }
 
 @MainActor @Test
-func skydiveReplaySurvivesListeningUntilManualStop() async throws {
+func stardiveReplaySurvivesListeningUntilManualStop() async throws {
     let mic = FakeMic()
     let state = watchState(mic)
     let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
@@ -1081,7 +1144,7 @@ func skydiveReplaySurvivesListeningUntilManualStop() async throws {
     defer { state.setLive(false); client.close() }
     var starts: [Envelope] = []
     client.connection.sentTap = { if $0.type == EventType.liveStart { starts.append($0) } }
-    state.recordSkydive()
+    state.recordStarDive()
     try #require(state.reviewingReplay && !state.live && mic.starts == 0)
     state.acceptDisclosure()
     #expect(source.starts == 0 && !FileManager.default.fileExists(atPath: root.path))
@@ -1099,7 +1162,7 @@ func skydiveReplaySurvivesListeningUntilManualStop() async throws {
     old.handle(on)
     #expect(state.replay == .requested)
     client.handle(on)
-    let episode = try #require(SkydiveReplay.Episode(id))
+    let episode = try #require(StarDiveReplay.Episode(id))
     #expect(state.replay == .recording(episode))
     state.pauseListening()
     #expect(state.replay == .closing(episode))
@@ -1133,7 +1196,7 @@ func skydiveReplaySurvivesListeningUntilManualStop() async throws {
 }
 
 @MainActor @Test
-func skydiveStartsFromDoubaoOnlyAfterItsOwnDisclosure() throws {
+func stardiveStartsFromDoubaoOnlyAfterItsOwnDisclosure() throws {
     let mic = FakeMic()
     let state = watchState(mic)
     state.provider = Doubao.name
@@ -1170,7 +1233,7 @@ func skydiveStartsFromDoubaoOnlyAfterItsOwnDisclosure() throws {
 }
 
 @MainActor @Test(arguments: [Doubao.name, Bailian.name])
-func skydiveAccessibilityNoticeFollowsCurrentCapture(provider: String) throws {
+func stardiveAccessibilityNoticeFollowsCurrentCapture(provider: String) throws {
     let state = watchState(FakeMic())
     state.provider = provider
     state.applyBrainSettings = {}
@@ -1203,11 +1266,11 @@ func skydiveAccessibilityNoticeFollowsCurrentCapture(provider: String) throws {
 }
 
 @MainActor @Test(arguments: [false, true])
-func changingDesktopProviderCannotTransferSkydiveMic(fromArk: Bool) throws {
+func changingDesktopProviderCannotTransferStarDiveMic(fromArk: Bool) throws {
     let mic = FakeMic()
     let state = watchState(mic)
     state.provider = fromArk ? Doubao.name : "Local"
-    if fromArk { state.skydiveForArk = true } else { state.liveProvider = LiveProviders.qwenDirect }
+    if fromArk { state.stardiveForArk = true } else { state.liveProvider = LiveProviders.qwenDirect }
     state.model = fromArk ? Doubao.model : "qwen3-vl:4b-instruct"
     state.applyBrainSettings = {}
     state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))
@@ -1228,7 +1291,7 @@ func changingDesktopProviderCannotTransferSkydiveMic(fromArk: Bool) throws {
 }
 
 @MainActor @Test(arguments: [false, true])
-func aPendingSkydiveStartBelongsToTheSelectedEngine(changeProvider: Bool) throws {
+func aPendingStarDiveStartBelongsToTheSelectedEngine(changeProvider: Bool) throws {
     let mic = FakeMic()
     let state = watchState(mic)
     state.provider = changeProvider ? Doubao.name : "Local"
@@ -1349,7 +1412,7 @@ func islandWakeWaitsForConnectionAndFrameOnlyOnce() throws {
 }
 
 @MainActor @Test(arguments: ["stop", "dismiss", "edit", "configuration", "timeout", "disconnect",
-                             "scope", "mode", "approval", "work", "local", "permission"])
+                             "mode", "approval", "work", "local", "permission"])
 func islandWakeRejectsLateFrames(reason: String) throws {
     let mic = FakeMic()
     let island = doubaoIsland(mic)
@@ -1382,7 +1445,6 @@ func islandWakeRejectsLateFrames(reason: String) throws {
         state.scheduleReconnect = { _, _ in }
         client.events.disconnected("lost")
         state.status = .connected
-    case "scope": client.events.willMoveCapture()
     case "local": state.brainReportsVoiceLocal = true
     default: state.readPermissions = { .init(screenRecording: true, accessibility: true, microphone: .denied) }
     }
@@ -2013,7 +2075,7 @@ func continuousVoiceOverlayStopKeepsStream() throws {
 @MainActor @Test
 func hostedVoiceConsentStopReconnectAndFreeze() {
     let mic = FakeMic()
-    let island = doubaoIsland(mic)
+    let island = doubaoIsland(mic, edition: .official)
     let state = island.state
     let client = state.session!
     state.provider = RaixisAccount.providerName
@@ -2078,7 +2140,7 @@ func hostedVoiceConsentStopReconnectAndFreeze() {
 func hostedVoicePauseListeningGuidanceAndIslandLayout() {
     _ = NSApplication.shared
     let mic = FakeMic()
-    let island = doubaoIsland(mic)
+    let island = doubaoIsland(mic, edition: .official)
     let state = island.state
     let client = state.session!
     state.provider = RaixisAccount.providerName
@@ -2161,7 +2223,7 @@ func hostedVoicePauseListeningGuidanceAndIslandLayout() {
     #expect(island.phase == .listening && state.listeningPaused && !state.live && island.size == listeningSize)
 }
 
-private final class FakeSpeechForSkydive: SpeechEngine {
+private final class FakeSpeechForStarDive: SpeechEngine {
     let name = "fake"
     var spoken: [String] = []
     func speak(_ text: String) { spoken.append(text) }
@@ -2169,26 +2231,26 @@ private final class FakeSpeechForSkydive: SpeechEngine {
 }
 
 @MainActor @Test
-func raixisSkydiveWaitsForFreshOnAndStopsOnAccountChange() throws {
+func raixisStarDiveWaitsForFreshOnAndStopsOnAccountChange() throws {
     let mic = FakeMic()
-    let island = doubaoIsland(mic)
+    let island = doubaoIsland(mic, edition: .official)
     let state = island.state
     let client = try #require(state.session)
     state.provider = RaixisAccount.providerName
     state.model = RaixisAccount.defaultModel
     state.applyBrainSettings = {}
-    let enabled = RaixisAccount.Profile(email: "", displayName: "", credits: 2, realtimeAvailable: true, skydiveAvailable: true)
+    let enabled = RaixisAccount.Profile(email: "", displayName: "", credits: 2, realtimeAvailable: true, stardiveAvailable: true)
     let legacy = RaixisAccount.Profile(email: "", displayName: "", credits: 2, realtimeAvailable: true)
     state.raixisStatus = .signedIn(enabled)
     state.consent.accept(["Raixis", Disclosure.raixisRealtimeRecipient, "Alibaba Cloud"])
     client.events.connected(SessionCreated(session: "local", provider: state.providerSpec,
                                            decider: "local", stt: "off", voice_local: false))
     client.speakLive = true
-    let speech = FakeSpeechForSkydive()
+    let speech = FakeSpeechForStarDive()
     client.speaker = speech
     var sent: [Envelope] = []
     client.connection.sentTap = { sent.append($0) }
-    func report(_ on: Bool, _ provider: String = LiveProviders.raixisSkydive, error: String? = nil) {
+    func report(_ on: Bool, _ provider: String = LiveProviders.raixisStarDive, error: String? = nil) {
         var data: [String: JSONValue] = ["on": .bool(on), "provider": .string(provider)]
         if let error { data["error"] = .string(error) }
         client.handle(Envelope(type: EventType.liveState, ts: 1, data: .object(data)))
@@ -2196,15 +2258,15 @@ func raixisSkydiveWaitsForFreshOnAndStopsOnAccountChange() throws {
 
     island.send(.invoke)
     #expect(state.needsDisclosure && mic.starts == 0 && sent.isEmpty)
-    #expect(state.consent.unaccepted(state.shownRecipients) == [Disclosure.raixisSkydiveRecipient])
+    #expect(state.consent.unaccepted(state.shownRecipients) == [Disclosure.raixisStarDiveRecipient])
     #expect(state.disclosureText.contains(tr("阿里云千问", "Alibaba Cloud Qwen")))
     state.consent.accept(state.shownRecipients)
     state.needsDisclosure = false
-    state.recordSkydive()
+    state.recordStarDive()
     #expect(!state.live && !state.reviewingReplay)
     island.send(.invoke)
     let start = try #require(sent.first { $0.type == EventType.liveStart }).payload(LiveStart.self)
-    #expect(start.provider == LiveProviders.raixisSkydive && start.speak == false && start.record_replay == nil)
+    #expect(start.provider == LiveProviders.raixisStarDive && start.speak == false && start.record_replay == nil)
     mic.emit()
     report(true, LiveProviders.raixisRealtime)
     #expect(!state.liveReady && client.connection.sentFrames == 0)
@@ -2245,12 +2307,12 @@ func raixisSkydiveWaitsForFreshOnAndStopsOnAccountChange() throws {
 }
 
 @MainActor @Test
-func raixisSkydiveRejectsLocalSpeechAndAnUnexpectedPlanner() throws {
+func raixisStarDiveRejectsLocalSpeechAndAnUnexpectedPlanner() throws {
     let mic = FakeMic()
     let state = doubaoIsland(mic).state
     state.provider = RaixisAccount.providerName
     state.model = RaixisAccount.defaultModel
-    state.raixisStatus = .signedIn(.init(email: "", displayName: "", credits: 2, skydiveAvailable: true))
+    state.raixisStatus = .signedIn(.init(email: "", displayName: "", credits: 2, stardiveAvailable: true))
     state.consent.accept(state.recipients(includeLive: true))
     let client = try #require(state.session)
     var starts = 0
@@ -2261,7 +2323,7 @@ func raixisSkydiveRejectsLocalSpeechAndAnUnexpectedPlanner() throws {
     state.voiceLocal = false
     client.events.connected(SessionCreated(session: "local", provider: state.providerSpec,
                                            decider: "local", stt: "off", voice_local: true))
-    #expect(!state.automaticIslandVoice && !state.shownRecipients.contains(Disclosure.raixisSkydiveRecipient))
+    #expect(!state.automaticIslandVoice && !state.shownRecipients.contains(Disclosure.raixisStarDiveRecipient))
     state.setLive(true)
     client.events.connected(SessionCreated(session: "local", provider: "raixis:ep-other",
                                            decider: "local", stt: "off", voice_local: false))

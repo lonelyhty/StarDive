@@ -13,17 +13,17 @@ import pytest
 from PIL import Image, ImageDraw
 
 import brain_host
-from freefall.config import RAIXIS_SKYDIVE, Config
+from freefall.config import RAIXIS_STARDIVE, Config
 from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.server.session import Session
-from freefall.skydive.adapters.base import ModelSessionAdapter, TurnTelemetry
-from freefall.skydive.adapters.qwen_realtime import QwenRealtimeAdapter
-from freefall.skydive.context import ColdMemoryStore
-from freefall.skydive.dsl import ActionCommand
-from freefall.skydive.fast_lane import match_fast_lane
-from freefall.skydive.pointer_trail import HumanPointerTrail
-from freefall.skydive.roi_guard import check_frame_roi_mutation
-from freefall.skydive.vision import TILE_GRID_COLS, TILE_GRID_ROWS, rgb_grid_to_luma, scale_frame
+from freefall.stardive.adapters.base import ModelSessionAdapter, TurnTelemetry
+from freefall.stardive.adapters.qwen_realtime import QwenRealtimeAdapter
+from freefall.stardive.context import ColdMemoryStore
+from freefall.stardive.dsl import ActionCommand
+from freefall.stardive.fast_lane import match_fast_lane
+from freefall.stardive.pointer_trail import HumanPointerTrail
+from freefall.stardive.roi_guard import check_frame_roi_mutation
+from freefall.stardive.vision import TILE_GRID_COLS, TILE_GRID_ROWS, rgb_grid_to_luma, scale_frame
 from freefall.types import Frame
 
 
@@ -171,6 +171,7 @@ def test_roi_post_click_1080p_focus_caret_detected():
 def test_qwen_direct_pre_click_roi_prefers_meta_received_frame_zero_decode(monkeypatch):
     """When a raw binary frame arrives microseconds before its `media.frame.meta`,
     pre-click ROI guard picks the newest `meta_received` grid frame and stays zero-decode."""
+    brain_host.as_brain_host(monkeypatch, "macos")
     w, h = 1280, 800
     base = Image.new("RGB", (w, h), (240, 242, 245))
     swapped = base.copy()
@@ -188,10 +189,12 @@ def test_qwen_direct_pre_click_roi_prefers_meta_received_frame_zero_decode(monke
         s.mode = "drive"
         s.modes.add("drive")
         s.platform = "macos"
+        s.owner = True
+        s.capabilities.add("seed.direct")
         s.ring.push(f1)
         s.ring.push(f2)
         s.ring.push(f3_no_meta)
-        agent = s.live = QwenDirectLiveAgent(s, adapter=_StubAdapter())
+        agent = s.live = QwenDirectLiveAgent(s, adapter=_StubAdapter(), heartbeat_s=0.04, db_path=":memory:")
 
         def _forbid_open(*args, **kwargs):
             raise AssertionError("must not fall back to PIL.Image.open when a newer meta_received grid frame exists")
@@ -202,9 +205,17 @@ def test_qwen_direct_pre_click_roi_prefers_meta_received_frame_zero_decode(monke
             receipt, control = await agent._dispatch_dsl(cmd, f1, frame_ts=time.monotonic())
             assert receipt.startswith("skipped_roi_mutated(")
             assert control == "observe"
-            _, ctrl2 = await agent._dispatch_dsl(cmd, f1, frame_ts=time.monotonic())
-            _, ctrl3 = await agent._dispatch_dsl(cmd, f1, frame_ts=time.monotonic())
-            assert ctrl2 == "observe" and ctrl3 == "failed"
+            assert not any(m["type"] == "computer.commands" for m in ws.messages)
+            # Continuing animation goes to the client's final review after one reobservation.
+            source = f2
+            for seq, image in ((4, base), (5, swapped)):
+                newer = _frame_with_grid(image, seq=seq, t=s.clock.now())
+                s.ring.push(newer)
+                receipt, control = await agent._dispatch_dsl(cmd, source, frame_ts=time.monotonic())
+                assert control == "observe" and receipt.startswith("dispatched_")
+                source = newer
+            commands = [c["line"] for m in ws.messages if m["type"] == "computer.commands" for c in m["data"]["cmds"]]
+            assert commands == ["click 640 400"] * 2
         finally:
             await agent.close()
 
@@ -219,7 +230,7 @@ def test_qwen_direct_pre_click_roi_prefers_meta_received_frame_zero_decode(monke
 def test_mid_session_upgrade_rebases_logical_steps_and_clears_stale_disk_notes(tmp_path, monkeypatch):
     """Upgrading `:memory:` -> disk when disk already holds steps 1..3 + old notes must
     rebase RAM steps to 4..5 (zero logical_step collision) and prevent stale notes mixing."""
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "lane-c-p0-rebase-key-32bytes!!!!")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "lane-c-p0-rebase-key-32bytes!!!!")
 
     async def run():
         # Session 1: persist steps 1..3 + old VFS notes on disk.
@@ -288,8 +299,8 @@ def test_mid_session_upgrade_rebases_logical_steps_and_clears_stale_disk_notes(t
 
 
 def test_revoke_vacuum_error_propagates_and_same_session_reenable_restores_recovery(tmp_path, monkeypatch):
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "lane-c-p0-revoke-key-32bytes!!!!")
-    db_path = tmp_path / "fastbrain-memory.sqlite"
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "lane-c-p0-revoke-key-32bytes!!!!")
+    db_path = tmp_path / "stardive-memory.sqlite"
     store = ColdMemoryStore(db_path, encrypt=True)
     try:
         store.upsert_task("s/voice_goal", "敏感数据", "active")
@@ -312,7 +323,7 @@ def test_revoke_vacuum_error_propagates_and_same_session_reenable_restores_recov
         s.memory = "初始记忆"
         s.platform = "macos"
         s.voice_session_id = "hosted-sid"
-        agent = s.live = QwenDirectLiveAgent(s, spec=RAIXIS_SKYDIVE)
+        agent = s.live = QwenDirectLiveAgent(s, spec=RAIXIS_STARDIVE)
         agent.adapter.open = AsyncMock(return_value=None)  # type: ignore[method-assign]
         agent.adapter.close = AsyncMock(return_value=None)  # type: ignore[method-assign]
         await agent.start()
@@ -338,7 +349,7 @@ def test_revoke_vacuum_error_propagates_and_same_session_reenable_restores_recov
         s2.memory = "恢复后记忆"
         s2.platform = "macos"
         s2.voice_session_id = "hosted-sid-2"
-        agent2 = s2.live = QwenDirectLiveAgent(s2, spec=RAIXIS_SKYDIVE)
+        agent2 = s2.live = QwenDirectLiveAgent(s2, spec=RAIXIS_STARDIVE)
         try:
             assert agent2.context.active_primary_goal_text == "重开后的新任务"
         finally:
@@ -452,13 +463,13 @@ def test_fast_lane_rejects_url_open_ambiguous_recall_and_non_browser_next_page()
         ("上一页", "Microsoft PowerPoint"),
     ]:
         intent, _ = match_fast_lane(
-            text, mode="drive", capture_mode="screen", platform="macos", app=app, last_scroll=None, now=now
+            text, mode="drive", platform="macos", app=app, last_scroll=None, now=now
         )
         assert intent is None, f"should fall back to cloud model: {text!r} in {app!r}"
 
     # "下一页" inside a browser stays fast-lane!
     intent_ok, _ = match_fast_lane(
-        "下一页", mode="drive", capture_mode="screen", platform="macos", app="Safari", last_scroll=None, now=now
+        "下一页", mode="drive", platform="macos", app="Safari", last_scroll=None, now=now
     )
     assert intent_ok is not None
 

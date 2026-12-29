@@ -28,11 +28,11 @@ from freefall.audio.speaker_profile import (  # noqa: E402
     cleanup_legacy_windows_profiles,
     has_legacy_windows_profile,
 )
-from freefall.config import Config, RAIXIS_SEED, RAIXIS_SKYDIVE  # noqa: E402
+from freefall.config import Config, RAIXIS_SEED, RAIXIS_STARDIVE  # noqa: E402
 from freefall.live.speaker_lock import SpeakerExecutionLock  # noqa: E402
 from freefall.server import session as session_mod  # noqa: E402
-from freefall.skydive.audio_gate import AudioGate  # noqa: E402
-from freefall.skydive.eou import EOUController, EOUState, evaluate_semantic_closure  # noqa: E402
+from freefall.stardive.audio_gate import AudioGate  # noqa: E402
+from freefall.stardive.eou import EOUController, EOUState, evaluate_semantic_closure  # noqa: E402
 
 OWNER, OTHER = np.eye(emb.DIM, dtype=np.float32)[:2]
 ROOT = Path(__file__).resolve().parents[1]
@@ -138,7 +138,7 @@ def test_windows_speaker_encoder_hot_reloads_dpapi_changes(tmp_path, monkeypatch
     monkeypatch.setattr(
         session_mod,
         "_default_windows_speaker_store",
-        lambda data_dir=None: SpeakerProfileStore(DpapiProfileBackend(path, protect_fn=_xor_protect)),
+        lambda data_dir=None, *, mic_uid=None: SpeakerProfileStore(DpapiProfileBackend(path, protect_fn=_xor_protect)),
     )
     monkeypatch.setattr(emb, "_sherpa", lambda: object())
     monkeypatch.setattr(emb, "models_ready", lambda root: True)
@@ -163,7 +163,7 @@ def test_windows_speaker_encoder_hot_reloads_dpapi_changes(tmp_path, monkeypatch
 
 def test_windows_voice_filter_strict_vad_and_owner_check(tmp_path, monkeypatch):
     # 1. Missing FireRedVAD fails closed (zero degradation).
-    monkeypatch.setenv("SKYDIVE_FIRERED_VAD_DIR", str(tmp_path / "missing"))
+    monkeypatch.setenv("STARDIVE_FIRERED_VAD_DIR", str(tmp_path / "missing"))
     monkeypatch.setattr(emb, "bundled_vad_dirs", lambda: [tmp_path / "no-bundled"])
     pcm24k = b"\x00\x20" * 24000  # 1 second @ 24 kHz
     with pytest.raises(SpeakerProfileError, match="FireRedVAD"):
@@ -258,7 +258,8 @@ def test_windows_eou_fast_speculation_and_short_silence():
 
 
 def test_windows_ws_eou_speculation_respects_speaker_lock(monkeypatch, tmp_path):
-    """Windows WS fast-brain enables 450 ms EOU + 300 ms speculation while NEVER bypassing SpeakerExecutionLock."""
+    """Windows WS fast-brain defaults to semantic_vad_ec (macOS #700 parity) and falls back to 450 ms EOU
+    + 300 ms speculation when STARDIVE_NATIVE_VAD=0, NEVER bypassing SpeakerExecutionLock in either mode."""
     from brain_host import as_brain_host
     from test_lazy_transport import Peer
 
@@ -269,39 +270,57 @@ def test_windows_ws_eou_speculation_respects_speaker_lock(monkeypatch, tmp_path)
             return None
 
     async def run():
-        cfg = Config(provider=RAIXIS_SEED, live_provider=RAIXIS_SKYDIVE, decider="local", stt="none")
-        cfg.data_dir = str(tmp_path)
-        s = session_mod.Session(cfg, _FakeWS())
-        s.owner = True
-        s.owner_proof = "a" * 64
-        s.platform = "windows"
-        s.capabilities.update({"ax.query", "live", "voice.out"})
-        store = SpeakerProfileStore(MemoryProfileBackend())
-        store.save_enrollment(OWNER, model_sha256=emb.MODEL_SHA256, enabled=True)
-        s.windows_speaker_store = store
+        async def start_session():
+            cfg = Config(provider=RAIXIS_SEED, live_provider=RAIXIS_STARDIVE, decider="local", stt="none")
+            cfg.data_dir = str(tmp_path)
+            s = session_mod.Session(cfg, _FakeWS())
+            s.owner = True
+            s.owner_proof = "a" * 64
+            s.platform = "windows"
+            s.capabilities.update({"ax.query", "live", "voice.out"})
+            store = SpeakerProfileStore(MemoryProfileBackend())
+            store.save_enrollment(OWNER, model_sha256=emb.MODEL_SHA256, enabled=True)
+            s.windows_speaker_store = store
 
-        peer = Peer()
-        monkeypatch.setattr("freefall.skydive.adapters.qwen_realtime.ws_connect", AsyncMock(return_value=peer))
-        monkeypatch.setattr(
-            session_mod.Session,
-            "_make_windows_audio_gate",
-            lambda self, settings: AudioGate(
-                SileroDetector(probability=lambda _: 1.0),
-                profile=settings,
-                allow_fallback=False,
-            ),
-        )
-        await s.live_start(RAIXIS_SKYDIVE, speak=False)
+            peer = Peer()
+            monkeypatch.setattr("freefall.stardive.adapters.qwen_realtime.ws_connect", AsyncMock(return_value=peer))
+            monkeypatch.setattr(
+                session_mod.Session,
+                "_make_windows_audio_gate",
+                lambda self, settings: AudioGate(
+                    SileroDetector(probability=lambda _: 1.0),
+                    profile=settings,
+                    allow_fallback=False,
+                ),
+            )
+            await s.live_start(RAIXIS_STARDIVE, speak=False)
+            return s
+
+        # 1. Default mode: semantic_vad_ec (macOS #700 parity) still enforces SpeakerExecutionLock.
+        monkeypatch.delenv("STARDIVE_NATIVE_VAD", raising=False)
+        s_native = await start_session()
         try:
-            duplex = s.live.duplex
+            assert s_native.live.native_vad is not None
+            assert s_native.live.duplex is None
+            assert isinstance(s_native.live.speaker_lock, SpeakerExecutionLock)
+            s_native.live.speaker_lock.begin_utterance(1, "1")
+            assert s_native.live.speaker_lock.can_dispatch_action(1, "1") is False
+        finally:
+            await s_native.close()
+
+        # 2. Explicit legacy EOU mode (STARDIVE_NATIVE_VAD=0): 450 ms EOU + speculation + SpeakerExecutionLock.
+        monkeypatch.setenv("STARDIVE_NATIVE_VAD", "0")
+        s_eou = await start_session()
+        try:
+            duplex = s_eou.live.duplex
+            assert duplex is not None
             assert duplex.eou_default_silence_ms == 450
             assert duplex.eou_speculate_without_probe is True
             assert isinstance(duplex.speaker, SpeakerExecutionLock)
-            # While speaker lock is collecting (unverified), can_dispatch_action stays False -> preview never runs.
             duplex.speaker.begin_utterance(1, "1")
             assert duplex.speaker.can_dispatch_action(1, "1") is False
         finally:
-            await s.close()
+            await s_eou.close()
 
     asyncio.run(run())
 

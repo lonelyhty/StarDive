@@ -92,8 +92,6 @@ fn client_payloads_fit_the_spec() {
             modes: vec![Mode::Background],
             mode: Mode::Background,
             input_backend: "uia".into(),
-            target_app: Some("FixtureApp".into()),
-            capture: Some(brain::Capture::App),
             capabilities: CAPABILITIES.iter().map(|c| c.to_string()).collect(),
             confirmations: Some(true),
             platform: Some("windows".into()),
@@ -119,7 +117,6 @@ fn client_payloads_fit_the_spec() {
             scale: 1.0,
             changed_rect: Some(vec![]),
             region: Some([0.0; 4]),
-            windows: Some(1),
             captured: Some(0.5),
             mapping_floor: Some(1),
             tile_grid: Some("AAAA".into()),
@@ -127,6 +124,8 @@ fn client_payloads_fit_the_spec() {
             tile_rgb_diff_ratio: Some(0.046875),
             diff_tiles: Some(vec![[34, 142, 210, 14, 36]]),
             diff_tile_overflow: Some(false),
+            crop_region: Some([121.0, 383.5, 589.5, 325.9]),
+            inspect_id: std::num::NonZeroU32::new(21),
         },
     );
     keys_fit(&s, "CommandResults", &CommandResults { results: vec![] });
@@ -164,7 +163,26 @@ fn client_payloads_fit_the_spec() {
         &ClientState {
             held: vec![],
             frontmost_app: None,
-            pointer: Point { x: 1.0, y: 2.0 },
+            pointer: Some(Point { x: 1.0, y: 2.0 }),
+        },
+    );
+    keys_fit(
+        &s,
+        "ClientState",
+        &ClientState {
+            held: vec![],
+            frontmost_app: None,
+            pointer: None,
+        },
+    );
+    keys_fit(
+        &s,
+        "UIAction",
+        &UiAction {
+            surface_id: "countdown_1".into(),
+            action: "timer_done".into(),
+            epoch: Some(3),
+            context: Some(serde_json::Map::new()),
         },
     );
     let me = TargetBinding { pid: 1, start_time: 2 };
@@ -183,18 +201,6 @@ fn client_payloads_fit_the_spec() {
     for e in &els {
         keys_fit(&s, "AXElement", e);
     }
-    keys_fit(
-        &s,
-        "AXElements",
-        &AxElements {
-            table: "t1".into(),
-            frame_seq: 1,
-            frame: [10, 10],
-            elements: Some(els.clone()),
-            truncated: Some(true),
-            unchanged: None,
-        },
-    );
     keys_fit(
         &s,
         "AXResult",
@@ -232,6 +238,51 @@ fn every_brain_example_parses() {
         }
     }
     assert!(parsed >= 15);
+    // Explicitly verify `frame.request` decodes into `BrainEvent::FrameRequest`
+    // (not `BrainEvent::Other`), forward-compatibly ignores unknown optional
+    // fields without dropping the session, and rejects missing `max_edge`.
+    let req_env = json!({"type": "frame.request", "id": "e", "session": "s", "ts": 1.0, "data": {"max_edge": 2048}});
+    assert_eq!(
+        BrainEvent::parse(&req_env.to_string()).unwrap(),
+        BrainEvent::FrameRequest(FrameRequest {
+            max_edge: 2048,
+            region: None,
+            inspect_id: None,
+        })
+    );
+    let roi_env = json!({"type": "frame.request", "id": "e", "session": "s", "ts": 1.0, "data": {"max_edge": 1280, "region": [120, 380, 560, 340]}});
+    assert_eq!(
+        BrainEvent::parse(&roi_env.to_string()).unwrap(),
+        BrainEvent::FrameRequest(FrameRequest {
+            max_edge: 1280,
+            region: Some([120, 380, 560, 340]),
+            inspect_id: None,
+        })
+    );
+    let mut tagged = roi_env.clone();
+    tagged["data"]["inspect_id"] = json!(21);
+    let BrainEvent::FrameRequest(request) = BrainEvent::parse(&tagged.to_string()).unwrap() else {
+        panic!()
+    };
+    assert_eq!(request.inspect_id.unwrap().get(), 21);
+    for bad in [json!(0), json!(-1), json!(true), json!(null), json!(4294967296u64)] {
+        tagged["data"]["inspect_id"] = bad;
+        assert!(BrainEvent::parse(&tagged.to_string()).is_err());
+    }
+    let mut full = req_env.clone();
+    full["data"]["inspect_id"] = json!(21);
+    assert!(BrainEvent::parse(&full.to_string()).is_err());
+    let fwd_env = json!({"type": "frame.request", "id": "e", "session": "s", "ts": 1.0, "data": {"max_edge": 2048, "reason": "small_text"}});
+    assert_eq!(
+        BrainEvent::parse(&fwd_env.to_string()).unwrap(),
+        BrainEvent::FrameRequest(FrameRequest {
+            max_edge: 2048,
+            region: None,
+            inspect_id: None,
+        })
+    );
+    let bad_env = json!({"type": "frame.request", "id": "e", "session": "s", "ts": 1.0, "data": {}});
+    assert!(BrainEvent::parse(&bad_env.to_string()).is_err());
 }
 
 /// A window with a "Delete report?" dialog, as the Windows and Linux

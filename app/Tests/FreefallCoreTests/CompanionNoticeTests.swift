@@ -214,4 +214,44 @@ import Testing
         #expect(VoiceprintWaveMath.freeze(lastHeights: captured) == captured)
         #expect(VoiceprintWaveMath.freeze(lastHeights: []) == VoiceprintWaveMath.pausedHeights)
     }
+
+    @Test func insufficientCredits402GetsDedicatedShortTitleAndRechargeGuidance() {
+        let http402 = CompanionNotice.error(code: "task", message: "Model call failed (raixis:doubao-seed-2-2-turbo): Raixis HTTP 402 payment required")
+        #expect(http402.short == tr("锐识积分不足", "Insufficient Raixis credits"))
+        #expect(http402.full.contains(tr("充值", "Top up")))
+
+        let byCode = CompanionNotice.error(code: "insufficient_credits", message: "insufficient_credits")
+        #expect(byCode.short == tr("锐识积分不足", "Insufficient Raixis credits"))
+        #expect(byCode.full.contains(tr("充值", "Top up")))
+
+        let zhAlready = CompanionNotice.error(code: "insufficient_credits", message: "锐识积分不足，请充值后恢复监听。")
+        #expect(zhAlready.full.contains("充值"))
+        #expect(zhAlready.full.components(separatedBy: "充值").count == 2)
+    }
+
+    @Test func accountCodesWithoutAMessageUseTheLocalizedTitleAndStep() {
+        let credits = tr("锐识积分不足", "Insufficient Raixis credits")
+        let expired = tr("锐识登录已过期", "Raixis session expired")
+        for (code, title, step) in [
+            ("insufficient_credits", credits, tr("充值", "Top up")),
+            ("auth_expired", expired, tr("重新登录", "Sign in"))
+        ] {
+            for message in ["", " ", code, "  \(code)\n"] {
+                let notice = CompanionNotice.error(code: code, message: message)
+                #expect(notice.short == title)
+                #expect(notice.full.contains(title) && notice.full.contains(step))
+                #expect(!notice.full.contains(code))
+            }
+        }
+    }
+
+    @Test func accountCodesKeepSpecificProviderMessages() {
+        let creditDetail = tr("方舟余额不足，请充值。", "Top up your Ark balance.")
+        let loginDetail = tr("请重新登录工作区。", "Sign in to your workspace.")
+        for (code, text) in [("insufficient_credits", creditDetail), ("auth_expired", loginDetail)] {
+            let notice = CompanionNotice.error(code: code, message: text)
+            #expect(notice.short == text)
+            #expect(notice.full == text)
+        }
+    }
 }

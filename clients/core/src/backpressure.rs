@@ -4,7 +4,8 @@
 //! `maxInFlightAudio = 64`):
 //! - Control frames (`stop` / `input.nack`, `live.start`, `live.stop`,
 //!   `input.text.append`, `confirm.reply`, `memory.set`, `computer.command.results`,
-//!   etc.) live in an unbounded strict-priority queue and are NEVER dropped.
+//!   etc.) are never dropped during normal operation. Emergency termination
+//!   explicitly revokes the entire outgoing queue except the final stop.
 //! - Media frames live in bounded queues (`video <= 16`, `audio <= 64`). When
 //!   saturated, oldest queued media frames are actively dropped and counted so
 //!   control latency stays bounded (`< 50 ms`) and the brain always receives the
@@ -16,6 +17,7 @@
 //!   callers so the host can surface the failure and reconnect (never silently
 //!   swallowed).
 
+use crate::final_gate::RunInterrupt;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -77,6 +79,7 @@ impl AtomicMetrics {
 }
 
 enum ControlFrame {
+    Emergency(String),
     Text(String),
     Binary(Vec<u8>),
 }
@@ -86,10 +89,17 @@ struct VideoPacket {
     meta: Option<String>,
 }
 
+struct Emergency {
+    run: RunInterrupt,
+    notice: Box<dyn FnOnce() -> String + Send>,
+}
+
 struct OutboundState {
     control: VecDeque<ControlFrame>,
     audio: VecDeque<Vec<u8>>,
     video: VecDeque<VideoPacket>,
+    emergency: Option<Emergency>,
+    aborted: bool,
     incoming_ready: bool,
     closed: bool,
     fatal_error: Option<String>,
@@ -102,6 +112,8 @@ impl OutboundState {
             control: VecDeque::new(),
             audio: VecDeque::new(),
             video: VecDeque::new(),
+            emergency: None,
+            aborted: false,
             incoming_ready: false,
             closed: false,
             fatal_error: None,
@@ -113,7 +125,29 @@ impl OutboundState {
         !self.control.is_empty() || !self.audio.is_empty() || !self.video.is_empty()
     }
 
+    fn revoked(&self) -> bool {
+        self.aborted || self.emergency.as_ref().is_some_and(|e| e.run.stopped())
+    }
+
+    /// Check on the I/O side as well as on producers. The stop can race a
+    /// queued approval, an audio callback or Drop on the session worker.
+    fn apply_stop(&mut self) {
+        if self.revoked()
+            && let Some(emergency) = self.emergency.take()
+        {
+            self.aborted = true;
+            self.closed = true;
+            self.audio.clear();
+            self.video.clear();
+            self.control.clear();
+            self.control.push_back(ControlFrame::Emergency((emergency.notice)()));
+        }
+    }
+
     fn check_writable(&self) -> Result<(), String> {
+        if self.revoked() {
+            return Err("transport stopped".into());
+        }
         if let Some(err) = &self.fatal_error {
             return Err(err.clone());
         }
@@ -127,11 +161,29 @@ impl OutboundState {
     }
 }
 
+/// Result of checking whether the OS desktop currently permits outbound
+/// packets on the transport writer thread.
+///
+/// - [`Allow`](Self::Allow): ordinary interactive desktop; send all traffic.
+/// - [`HoldVideo`](Self::HoldVideo): unverified foreground (`Reason::Unknown`);
+///   withhold video frames (never upload unverified pixels) without latching a
+///   permanent transport revocation or killing audio/control (1:1 with macOS `SecureFieldMask`).
+/// - [`Deny`](Self::Deny): confirmed desktop switch, elevated target, or stalled
+///   hook; latch permanent revocation immediately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaGuardVerdict {
+    Allow,
+    HoldVideo,
+    Deny,
+}
+
 struct Shared {
     cfg: BackpressureConfig,
     state: Mutex<OutboundState>,
     wake: Condvar,
     metrics: AtomicMetrics,
+    guard_failed: std::sync::atomic::AtomicBool,
+    media_allowed: std::sync::OnceLock<Box<dyn Fn() -> MediaGuardVerdict + Send + Sync>>,
 }
 
 impl Shared {
@@ -144,7 +196,65 @@ impl Shared {
             state: Mutex::new(OutboundState::new()),
             wake: Condvar::new(),
             metrics: AtomicMetrics::default(),
+            guard_failed: Default::default(),
+            media_allowed: Default::default(),
         }
+    }
+
+    fn allow_audio(&self) -> bool {
+        self.desktop_verdict() != MediaGuardVerdict::Deny && self.run_active()
+    }
+
+    fn allow_video(&self) -> bool {
+        self.desktop_verdict() == MediaGuardVerdict::Allow && self.run_active()
+    }
+
+    // A stop may have raced a slow Win32 probe after dequeue. Never hold
+    // the queue lock across the probe or the underlying socket operation.
+    fn run_active(&self) -> bool {
+        self.state.lock().is_ok_and(|s| !s.revoked())
+    }
+
+    fn desktop_verdict(&self) -> MediaGuardVerdict {
+        // Only the writer probes. Once denied, even a recovered desktop or
+        // a replacement monitor cannot authorize this connection's backlog.
+        if self.guard_failed.load(Ordering::Acquire) {
+            return MediaGuardVerdict::Deny;
+        }
+        let verdict = self
+            .media_allowed
+            .get()
+            .map_or(MediaGuardVerdict::Allow, |check| check());
+        if verdict == MediaGuardVerdict::Deny {
+            self.guard_failed.store(true, Ordering::Release);
+            return MediaGuardVerdict::Deny;
+        }
+        // A shutdown can race the probe itself.
+        if self.guard_failed.load(Ordering::Acquire) {
+            MediaGuardVerdict::Deny
+        } else {
+            verdict
+        }
+    }
+
+    // The control lane also carries AX trees, user text and approval replies.
+    // On revocation only stop messages may cross the connection. Parse only
+    // on this terminal path. Transports without a guard keep their behavior.
+    fn allow_control(&self, frame: &ControlFrame) -> bool {
+        use crate::protocol::ev;
+        if matches!(frame, ControlFrame::Emergency(_)) {
+            return true;
+        }
+        let allowed = self.desktop_verdict() != MediaGuardVerdict::Deny;
+        if !self.run_active() {
+            return false;
+        }
+        if allowed {
+            return true;
+        }
+        let ControlFrame::Text(text) = frame else { return false };
+        serde_json::from_str::<serde_json::Value>(text)
+            .is_ok_and(|v| matches!(v["type"].as_str(), Some(ev::INPUT_NACK | ev::LIVE_STOP)))
     }
 
     fn signal_incoming(&self) {
@@ -225,6 +335,30 @@ impl PrioritizedSender {
         }
     }
 
+    /// Completed push-to-talk clips cannot use the lossy realtime queue. Queue bounded
+    /// chunks in the same FIFO as input.audio.end so the end cannot pass the audio.
+    pub fn send_recording(&self, ts: f64, pcm: &[u8]) -> Result<u32, String> {
+        if !(9600..=1_440_000).contains(&pcm.len()) || pcm.len() & 1 != 0 {
+            return Err("invalid recording length".into());
+        }
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+        let mut guard = self
+            .shared
+            .state
+            .lock()
+            .map_err(|_| "transport state poisoned".to_string())?;
+        guard.check_writable()?;
+        let mut seq = 0;
+        for chunk in pcm.chunks(48_000) {
+            seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            guard
+                .control
+                .push_back(ControlFrame::Binary(media::encode(MediaKind::AudioIn, ts, seq, chunk)));
+        }
+        self.shared.wake.notify_all();
+        Ok(seq)
+    }
+
     /// Encode and enqueue one 20 ms 24 kHz mono PCM16LE audio frame (`MediaKind::AudioIn`, kind 2).
     pub fn send_audio_pcm16(&self, ts: f64, seq: u32, pcm: &[u8]) -> Result<(), String> {
         let frame = media::encode(MediaKind::AudioIn, ts, seq, pcm);
@@ -294,13 +428,42 @@ impl PrioritizedSender {
         Ok(())
     }
 
-    /// Clear any pending queued media frames (e.g. after barge-in or mute) without
+    /// Muting the microphone must preserve queued screenshots and their paired
+    /// metadata while a task waits for verification.
+    pub fn clear_pending_audio(&self) {
+        if let Ok(mut guard) = self.shared.state.lock() {
+            guard.audio.clear();
+        }
+    }
+
+    /// Clear any pending queued media frames (e.g. after barge-in) without
     /// touching control frames.
     pub fn clear_pending_media(&self) {
         if let Ok(mut guard) = self.shared.state.lock() {
             guard.audio.clear();
             guard.video.clear();
         }
+    }
+
+    /// The I/O thread sends only the final NACK once this generation stops.
+    pub fn bind_emergency(
+        &self,
+        run: RunInterrupt,
+        notice: impl FnOnce() -> String + Send + 'static,
+    ) -> Result<(), String> {
+        let mut state = self.shared.state.lock().map_err(|_| "transport state poisoned")?;
+        state.check_writable()?;
+        state.emergency = Some(Emergency {
+            run,
+            notice: Box::new(notice),
+        });
+        Ok(())
+    }
+
+    pub fn interrupt(&self) {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.apply_stop();
+        self.shared.wake.notify_all();
     }
 
     pub fn metrics(&self) -> BackpressureMetrics {
@@ -312,7 +475,8 @@ impl PrioritizedSender {
     }
 
     pub fn is_closed(&self) -> bool {
-        self.shared.state.lock().map_or(true, |g| g.closed)
+        self.shared.guard_failed.load(Ordering::Acquire)
+            || self.shared.state.lock().map_or(true, |g| g.closed || g.revoked())
     }
 }
 
@@ -371,6 +535,7 @@ pub struct PrioritizedTransport {
     incoming_rx: Receiver<Result<Incoming, String>>,
     shutdown_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     worker: Option<JoinHandle<()>>,
+    worker_done: Receiver<()>,
 }
 
 /// Convenience alias for the desktop persistent WebSocket transport.
@@ -402,16 +567,40 @@ impl PrioritizedTransport {
     ) -> Self {
         let (incoming_tx, incoming_rx) = channel::<Result<Incoming, String>>();
         let worker_shared = Arc::clone(&shared);
+        let (done, worker_done) = channel();
         let worker = thread::Builder::new()
             .name("stardive-ws-io".into())
-            .spawn(move || run_io_loop(backend, worker_shared, incoming_tx))
+            .spawn(move || {
+                run_io_loop(backend, worker_shared, incoming_tx);
+                let _ = done.send(());
+            })
             .expect("spawn stardive-ws-io thread");
         Self {
             shared,
             incoming_rx,
             shutdown_hook,
             worker: Some(worker),
+            worker_done,
         }
+    }
+
+    /// Install once before starting a session. Recheck after dequeue so a
+    /// pending packet cannot outlive its sharing permission. Only emergency
+    /// control remains writable after the guard rejects a packet.
+    pub fn set_media_guard(&mut self, check: impl Fn() -> bool + Send + Sync + 'static) {
+        self.set_media_guard_verdict(move || {
+            if check() {
+                MediaGuardVerdict::Allow
+            } else {
+                MediaGuardVerdict::Deny
+            }
+        });
+    }
+
+    /// Install a three-state desktop guard that can withhold video frames
+    /// during transient focus transitions without latching permanent teardown.
+    pub fn set_media_guard_verdict(&mut self, check: impl Fn() -> MediaGuardVerdict + Send + Sync + 'static) {
+        assert!(self.shared.media_allowed.set(Box::new(check)).is_ok());
     }
 
     /// Return a cloneable thread-safe sender for auxiliary threads (e.g. 20 ms
@@ -431,14 +620,35 @@ impl PrioritizedTransport {
     /// BEFORE joining the I/O worker so app teardown can never deadlock against a
     /// non-reading peer.
     pub fn shutdown(&mut self) {
+        let guarded = self.shared.media_allowed.get().is_some();
         if let Ok(mut guard) = self.shared.state.lock() {
+            guard.apply_stop();
+            if guard.aborted {
+                // apply_stop replaced every queue with the single escape NACK.
+                // Leave that frame to the I/O worker, without waiting for a
+                // blocked write. The socket has its own bounded write timeout.
+                self.shared.wake.notify_all();
+                self.worker.take();
+                return;
+            }
             guard.closed = true;
             guard.audio.clear();
             guard.video.clear();
-            guard.control.clear();
+            if guarded {
+                // The writer already filters revoked control frames. Let it
+                // deliver only the final stop notices, never a late approval.
+                self.shared.guard_failed.store(true, Ordering::Release);
+            } else {
+                guard.control.clear();
+            }
             self.shared.wake.notify_all();
         }
         if let Some(hook) = self.shutdown_hook.take() {
+            if guarded {
+                // Best effort only. A stalled peer must still be disconnected
+                // before joining the writer, even when a stop is in flight.
+                let _ = self.worker_done.recv_timeout(Duration::from_millis(50));
+            }
             hook();
         }
         if let Some(handle) = self.worker.take() {
@@ -511,6 +721,7 @@ fn run_io_loop<B: IoBackend>(mut backend: B, shared: Arc<Shared>, incoming_tx: S
         loop {
             let next_ctrl = {
                 let Ok(mut guard) = shared.state.lock() else { return };
+                guard.apply_stop();
                 if guard.closed && guard.control.is_empty() {
                     return;
                 }
@@ -518,7 +729,8 @@ fn run_io_loop<B: IoBackend>(mut backend: B, shared: Arc<Shared>, incoming_tx: S
             };
             let Some(frame) = next_ctrl else { break };
             let res = match frame {
-                ControlFrame::Text(t) => backend.send_text(t),
+                ref control if !shared.allow_control(control) => continue,
+                ControlFrame::Text(t) | ControlFrame::Emergency(t) => backend.send_text(t),
                 ControlFrame::Binary(b) => backend.send_binary(b),
             };
             match res {
@@ -541,12 +753,14 @@ fn run_io_loop<B: IoBackend>(mut backend: B, shared: Arc<Shared>, incoming_tx: S
                     return;
                 }
                 Ok(Some(msg)) => {
-                    if incoming_tx.send(Ok(msg)).is_err() {
-                        return;
-                    }
-                    // Yield back immediately if a control frame was enqueued while receiving.
-                    if shared.state.lock().is_ok_and(|g| !g.control.is_empty()) {
+                    // Drop can disconnect the receiver just as an emergency
+                    // replaces the outbound queue. Give the final NACK priority.
+                    let disconnected = incoming_tx.send(Ok(msg)).is_err();
+                    if shared.state.lock().is_ok_and(|g| g.revoked() || !g.control.is_empty()) {
                         break;
+                    }
+                    if disconnected {
+                        return;
                     }
                 }
                 Ok(None) => break,
@@ -560,6 +774,7 @@ fn run_io_loop<B: IoBackend>(mut backend: B, shared: Arc<Shared>, incoming_tx: S
         // 3. Pick next unit of work: Control > Audio > Video, or wait on Condvar.
         let work = {
             let Ok(mut guard) = shared.state.lock() else { return };
+            guard.apply_stop();
             if guard.closed && !guard.has_outbound() {
                 NextWork::Closed
             } else if let Some(ctrl) = guard.control.pop_front() {
@@ -590,7 +805,8 @@ fn run_io_loop<B: IoBackend>(mut backend: B, shared: Arc<Shared>, incoming_tx: S
             NextWork::PollInbound => continue,
             NextWork::Control(frame) => {
                 let res = match frame {
-                    ControlFrame::Text(t) => backend.send_text(t),
+                    ref control if !shared.allow_control(control) => continue,
+                    ControlFrame::Text(t) | ControlFrame::Emergency(t) => backend.send_text(t),
                     ControlFrame::Binary(b) => backend.send_binary(b),
                 };
                 match res {
@@ -603,6 +819,8 @@ fn run_io_loop<B: IoBackend>(mut backend: B, shared: Arc<Shared>, incoming_tx: S
                     }
                 }
             }
+            NextWork::Audio(_) if !shared.allow_audio() => continue,
+            NextWork::Video(_) if !shared.allow_video() => continue,
             NextWork::Audio(bytes) => match backend.send_binary(bytes) {
                 Ok(()) => {
                     shared.metrics.sent_audio.fetch_add(1, Ordering::Relaxed);
@@ -618,7 +836,9 @@ fn run_io_loop<B: IoBackend>(mut backend: B, shared: Arc<Shared>, incoming_tx: S
                     return;
                 }
                 shared.metrics.sent_video.fetch_add(1, Ordering::Relaxed);
-                if let Some(meta) = pkt.meta {
+                if let Some(meta) = pkt.meta
+                    && shared.allow_audio()
+                {
                     if let Err(err) = backend.send_text(meta) {
                         shared.fail(err, &incoming_tx);
                         return;
@@ -638,6 +858,64 @@ mod tests {
     use tungstenite::Message;
 
     use crate::protocol::SESSION_PATH;
+
+    #[test]
+    fn mute_keeps_control_and_pending_frame_with_its_metadata() {
+        let sender = PrioritizedSender {
+            shared: Arc::new(Shared::new(BackpressureConfig::default())),
+        };
+        sender.send_video_binary(vec![1]).unwrap();
+        sender.send_audio_binary(vec![2]).unwrap();
+        sender.send_control_text("control".into()).unwrap();
+        sender.clear_pending_audio();
+        sender.send_frame_meta("meta".into()).unwrap();
+        let state = sender.shared.state.lock().unwrap();
+        assert!(state.audio.is_empty());
+        assert_eq!(state.control.len(), 1);
+        assert_eq!(state.video.len(), 1);
+        assert_eq!(state.video[0].meta.as_deref(), Some("meta"));
+    }
+
+    #[test]
+    fn emergency_revokes_queued_approval_audio_and_video_behind_a_blocked_send() {
+        struct Blocked(Sender<String>, Receiver<()>);
+        impl Transport for Blocked {
+            fn send_text(&mut self, text: String) -> Result<(), String> {
+                let blocked = text == "in-flight";
+                self.0.send(text).unwrap();
+                if blocked {
+                    self.1.recv_timeout(Duration::from_secs(3)).unwrap();
+                }
+                Ok(())
+            }
+            fn send_binary(&mut self, _: Vec<u8>) -> Result<(), String> {
+                panic!("late media")
+            }
+            fn recv(&mut self, _: Duration) -> Result<Option<Incoming>, String> {
+                Ok(None)
+            }
+        }
+        let (tx, rx) = channel();
+        let (resume, wait) = channel();
+        let t = PrioritizedTransport::from_transport(Blocked(tx, wait), BackpressureConfig::default());
+        let sender = t.sender();
+        let token = RunInterrupt::default();
+        sender.bind_emergency(token.clone(), || "escape".into()).unwrap();
+        sender.send_control_text("in-flight".into()).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "in-flight");
+        sender.send_control_text("approve".into()).unwrap();
+        sender.send_audio_binary(vec![2]).unwrap();
+        sender.send_video_binary(vec![1]).unwrap();
+        let started = Instant::now();
+        token.stop();
+        assert!(sender.send_control_text("late".into()).is_err());
+        assert!(sender.send_audio_binary(vec![2]).is_err());
+        drop(t);
+        assert!(started.elapsed() < Duration::from_millis(100));
+        resume.send(()).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "escape");
+        assert!(rx.recv_timeout(Duration::from_secs(2)).is_err());
+    }
 
     struct SlowMockTransport {
         media_delay: Duration,
@@ -682,6 +960,128 @@ mod tests {
                 Err(RecvTimeoutError::Disconnected) => Ok(Some(Incoming::Closed)),
             }
         }
+    }
+
+    #[test]
+    fn interrupt_during_desktop_check_only_delivers_the_stop_notice() {
+        for lane in ["approval", "audio", "video"] {
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let (_in_tx, rx) = channel();
+            let mock = SlowMockTransport {
+                media_delay: Duration::ZERO,
+                sent: sent.clone(),
+                fail_next: Default::default(),
+                rx,
+            };
+            let mut transport = PrioritizedTransport::from_transport(mock, Default::default());
+            let (checked, checks) = channel();
+            let (resume, paused) = channel();
+            let paused = Mutex::new(paused);
+            let first = AtomicBool::new(true);
+            transport.set_media_guard(move || {
+                if first.swap(false, Ordering::SeqCst) {
+                    checked.send(()).unwrap();
+                    paused.lock().unwrap().recv_timeout(Duration::from_secs(3)).unwrap();
+                }
+                true
+            });
+            let tx = transport.sender();
+            let token = RunInterrupt::default();
+            tx.bind_emergency(token.clone(), || "escape".into()).unwrap();
+            match lane {
+                "approval" => tx.send_control_text("approve".into()).unwrap(),
+                "audio" => tx.send_audio_pcm16(0., 1, &[0; 960]).unwrap(),
+                _ => tx
+                    .send_video_binary(media::encode(MediaKind::ScreenFrame, 0., 1, b"fake"))
+                    .unwrap(),
+            }
+            checks.recv_timeout(Duration::from_secs(3)).unwrap();
+            token.stop();
+            let reusable = !tx.is_closed();
+            tx.interrupt();
+            resume.send(()).unwrap();
+            // Emergency shutdown intentionally detaches a blocked writer.
+            // Wait for this mock only, so the log covers its final write.
+            transport.worker.take().unwrap().join().unwrap();
+            assert!(
+                !reusable,
+                "a revoked run cannot be reused while notification is pending"
+            );
+            let log = sent.lock().unwrap();
+            assert_eq!(
+                log.iter().map(|item| item.0.as_str()).collect::<Vec<_>>(),
+                ["escape"],
+                "{lane}"
+            );
+        }
+    }
+
+    #[test]
+    fn media_revoked_after_enqueue_still_allows_emergency_control() {
+        check_revoked_queue(false);
+    }
+
+    #[test]
+    fn immediate_shutdown_does_not_discard_pending_stop_notices() {
+        check_revoked_queue(true);
+    }
+
+    fn check_revoked_queue(close_immediately: bool) {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let (in_tx, rx) = channel();
+        let mock = SlowMockTransport {
+            media_delay: Duration::ZERO,
+            sent: sent.clone(),
+            fail_next: Default::default(),
+            rx,
+        };
+        let mut transport = PrioritizedTransport::from_transport(mock, Default::default());
+        let (checked, checks) = channel();
+        let (resume, paused) = channel();
+        let paused = Mutex::new(paused);
+        let first = AtomicBool::new(true);
+        transport.set_media_guard(move || {
+            // The desktop recovers before the writer reaches the next frame.
+            if !first.swap(false, Ordering::SeqCst) {
+                return true;
+            }
+            checked.send(()).unwrap();
+            paused.lock().unwrap().recv().unwrap()
+        });
+        let tx = transport.sender();
+        tx.send_audio_pcm16(0., 1, &[0; 960]).unwrap();
+        checks.recv_timeout(Duration::from_secs(3)).unwrap();
+        tx.send_video_binary(media::encode(MediaKind::ScreenFrame, 0., 1, b"fake"))
+            .unwrap();
+        tx.send_frame_meta("meta".into()).unwrap();
+        tx.send_frame_meta("late-meta".into()).unwrap();
+        use crate::protocol::ev;
+        let payload = |kind: &str| serde_json::json!({"type":kind,"data":{}}).to_string();
+        for kind in [
+            ev::AX_RESULT,
+            ev::INPUT_TEXT_APPEND,
+            ev::CONFIRM_REPLY,
+            ev::INPUT_NACK,
+            ev::LIVE_STOP,
+        ] {
+            tx.send_control_text(payload(kind)).unwrap();
+        }
+        resume.send(false).unwrap();
+        if !close_immediately {
+            // The worker drains control before polling inbound. Observe that
+            // barrier so shutdown itself cannot mask a reopened guard.
+            in_tx.send(Incoming::Text("drained".into())).unwrap();
+            assert!(matches!(
+                transport.recv(Duration::from_secs(3)).unwrap(),
+                Some(Incoming::Text(text)) if text == "drained"
+            ));
+            assert!(tx.is_closed());
+        }
+        transport.shutdown();
+        let log = sent.lock().unwrap();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0].0, payload(ev::INPUT_NACK));
+        assert_eq!(log[1].0, payload(ev::LIVE_STOP));
     }
 
     #[test]
@@ -831,6 +1231,15 @@ mod tests {
 
     #[test]
     fn ws_prioritized_transport_shutdown_unblocks_full_send_buffer_without_deadlock() {
+        check_blocked_shutdown(false);
+    }
+
+    #[test]
+    fn guarded_shutdown_still_interrupts_a_blocked_socket() {
+        check_blocked_shutdown(true);
+    }
+
+    fn check_blocked_shutdown(guarded: bool) {
         // Peer completes the WebSocket handshake and then intentionally stops reading
         // so the kernel TCP send buffer saturates and blocks the I/O worker mid-write.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -847,6 +1256,9 @@ mod tests {
 
         let mut t =
             PrioritizedWsTransport::connect(&url, Duration::from_secs(5), BackpressureConfig::default()).unwrap();
+        if guarded {
+            t.set_media_guard(|| true);
+        }
         accepted_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
         // Flood large control frames (~16 MiB total) so the loopback TCP send buffer
@@ -872,5 +1284,53 @@ mod tests {
 
         let _ = release_tx.send(());
         server.join().unwrap();
+    }
+
+    #[test]
+    fn hold_video_withholds_frames_without_revoking_audio_control_or_future_video() {
+        use crate::transport::mem_pair;
+        use std::sync::atomic::AtomicU8;
+        let mode = Arc::new(AtomicU8::new(1)); // 0 = Allow, 1 = HoldVideo, 2 = Deny
+        let probe_mode = Arc::clone(&mode);
+
+        let (client, mut peer) = mem_pair();
+        let mut transport = PrioritizedTransport::from_transport(client, BackpressureConfig::default());
+        transport.set_media_guard_verdict(move || match probe_mode.load(Ordering::Acquire) {
+            0 => MediaGuardVerdict::Allow,
+            1 => MediaGuardVerdict::HoldVideo,
+            _ => MediaGuardVerdict::Deny,
+        });
+        let tx = transport.sender();
+
+        // While in HoldVideo (transient focus gap): video is skipped, audio & control pass,
+        // and the transport is NOT permanently closed.
+        tx.send_video_binary(b"held-video".to_vec()).unwrap();
+        tx.send_audio_pcm16(0.02, 1, &[0x11; 640]).unwrap();
+        tx.send_control_text(r#"{"type":"ping"}"#.into()).unwrap();
+
+        let first = peer.recv(Duration::from_secs(2)).unwrap();
+        let second = peer.recv(Duration::from_secs(2)).unwrap();
+        assert!(matches!(first, Some(Incoming::Text(ref t)) if t.contains("ping")));
+        assert!(matches!(second, Some(Incoming::Binary(ref b)) if media::decode(b).unwrap().0 == MediaKind::AudioIn));
+        assert!(
+            peer.recv(Duration::from_millis(50)).unwrap().is_none(),
+            "held video must not be sent"
+        );
+        assert!(!tx.is_closed());
+
+        // Recovering to Allow immediately resumes video delivery on the same transport.
+        mode.store(0, Ordering::Release);
+        tx.send_video_binary(b"resumed-video".to_vec()).unwrap();
+        let resumed = peer.recv(Duration::from_secs(2)).unwrap();
+        assert_eq!(resumed, Some(Incoming::Binary(b"resumed-video".to_vec())));
+
+        // Switching to Deny latches permanent revocation even if the callback later flips back.
+        mode.store(2, Ordering::Release);
+        tx.send_audio_pcm16(0.04, 2, &[0x22; 640]).unwrap();
+        assert!(peer.recv(Duration::from_millis(50)).unwrap().is_none());
+        mode.store(0, Ordering::Release);
+        tx.send_video_binary(b"late-video".to_vec()).unwrap();
+        assert!(peer.recv(Duration::from_millis(50)).unwrap().is_none());
+        assert!(tx.is_closed());
     }
 }

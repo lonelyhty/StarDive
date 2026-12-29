@@ -9,29 +9,40 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use freefall_client_core::final_gate::FinalReviewGate;
-use freefall_client_core::safety::UserEvent;
+use freefall_client_core::safety::{KillSwitch, UserEvent, UserEventKind};
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
     SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_QUIT,
 };
+use windows::Win32::UI::WindowsAndMessaging::{EVENT_SYSTEM_DESKTOPSWITCH, WINEVENT_OUTOFCONTEXT};
 
+use super::desktop_guard::{self, CURRENT, DesktopGuard, Reason};
 use crate::hooks::{self, Pumped};
 
-type FinalGateHook = (Arc<FinalReviewGate>, Instant);
-static SINK: OnceLock<Mutex<Option<Sender<UserEvent>>>> = OnceLock::new();
+type FinalGateHook = (Arc<FinalReviewGate>, Instant, bool);
+// A hook that is still winding down can only signal its original run.
+struct HookSink {
+    tx: Sender<UserEvent>,
+    background: bool,
+    kill: KillSwitch,
+    emergency: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+thread_local! {
+    static SINK: std::cell::RefCell<Option<HookSink>> = const { std::cell::RefCell::new(None) };
+}
 /// Optional synchronous Gate 1 fence updated directly on the low-level hook thread.
 static FINAL_GATE: OnceLock<Mutex<Option<FinalGateHook>>> = OnceLock::new();
-/// Set when GetMessageW fails on the hook thread (the hooks are gone).
-static LOST: AtomicBool = AtomicBool::new(false);
+
 static CLOCK: OnceLock<Instant> = OnceLock::new();
 
-pub fn attach_final_gate(gate: Arc<FinalReviewGate>, started: Instant) {
+pub fn attach_final_gate(gate: Arc<FinalReviewGate>, started: Instant, interrupts_on_input: bool) {
     let slot = FINAL_GATE.get_or_init(|| Mutex::new(None));
     if let Ok(mut g) = slot.lock() {
-        *g = Some((gate, started));
+        *g = Some((gate, started, interrupts_on_input));
     }
 }
 
@@ -68,30 +79,75 @@ pub(super) fn motion_epoch() -> Option<(u64, u64)> {
 /// The user-input count; `u64::MAX` once the hooks are lost (Esc twice can
 /// no longer be seen, so typing stops).
 pub fn user_input_count() -> u64 {
-    if LOST.load(Ordering::SeqCst) {
+    if CURRENT
+        .lock()
+        .map_or(true, |g| g.as_ref().is_some_and(|g| g.reason().is_some()))
+    {
         return u64::MAX;
     }
     USER_INPUT.load(Ordering::SeqCst)
 }
 
-fn forward(e: Option<UserEvent>) {
-    if let Some(e) = &e
-        && hooks::counts_as_user_input(e)
-    {
-        USER_INPUT.fetch_add(1, Ordering::SeqCst);
-        if let Some(slot) = FINAL_GATE.get()
-            && let Ok(guard) = slot.try_lock()
-            && let Some((gate, started)) = guard.as_ref()
-        {
-            gate.record_interrupt(started.elapsed().as_secs_f64(), true);
+impl HookSink {
+    fn forward(&mut self, e: UserEvent) {
+        if hooks::counts_as_user_input(&e) {
+            let is_kill = matches!(e.kind, UserEventKind::KeyDown { escape: true }) && self.kill.on_escape(e.t);
+            if is_kill && let Some(stop) = &self.emergency {
+                stop();
+            }
+            USER_INPUT.fetch_add(1, Ordering::SeqCst);
+            if let Some(slot) = FINAL_GATE.get()
+                && let Ok(guard) = slot.try_lock()
+                && let Some((gate, started, interrupts_on_input)) = guard.as_ref()
+            {
+                let now_secs = started.elapsed().as_secs_f64();
+                if is_kill || (!self.background && *interrupts_on_input && gate.is_agent_busy()) {
+                    // Match macOS ClientSession.swift (#699): record the hardware timestamp
+                    // and arm the physical takeover cooldown synchronously only on actual
+                    // takeover (Drive + busy) or double-Esc kill-switch, never while
+                    // idle/inferring, and never speculatively advancing min_accepted_epoch.
+                    gate.record_interrupt_with_takeover(now_secs, false, true);
+                } else if !self.background && *interrupts_on_input && gate.in_takeover_cooldown(now_secs) {
+                    // Match macOS InputTap.onPhysicalActivity -> handlePhysicalActivity:
+                    // extend the quiescent cooldown window while the user keeps typing/clicking.
+                    gate.record_physical_activity(now_secs);
+                }
+            }
         }
+        let _ = self.tx.send(e);
     }
-    if let (Some(e), Some(sink)) = (e, SINK.get())
-        && let Ok(guard) = sink.lock()
-        && let Some(tx) = guard.as_ref()
-    {
-        let _ = tx.send(e);
+}
+
+fn forward(e: Option<UserEvent>) {
+    if let Some(e) = e {
+        SINK.with_borrow_mut(|slot| {
+            if let Some(sink) = slot {
+                sink.forward(e);
+            }
+        });
     }
+}
+
+thread_local! {
+    static DESKTOP: std::cell::OnceCell<Arc<DesktopGuard>> = const { std::cell::OnceCell::new() };
+}
+
+// Even a switch back between two samples invalidates the previous run.
+// OUTOFCONTEXT delivers the notification on the installing thread.
+unsafe extern "system" fn switched(
+    _: HWINEVENTHOOK,
+    _: u32,
+    _: windows::Win32::Foundation::HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    DESKTOP.with(|slot| {
+        if let Some(guard) = slot.get() {
+            guard.stop(Reason::Desktop);
+        }
+    });
 }
 
 unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -102,6 +158,17 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
     }
     // SAFETY: always pass the event on; the monitor never swallows input.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+// Only a left click on our nonactivating confirmation or answer surface belongs to
+// the card. All other physical input continues to advance the epoch fence.
+static CONFIRM_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static ANSWER_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+pub fn set_confirm_window(hwnd: isize) {
+    CONFIRM_HWND.store(hwnd, Ordering::Release);
+}
+pub fn set_answer_window(hwnd: isize) {
+    ANSWER_HWND.store(hwnd, Ordering::Release);
 }
 
 unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -115,6 +182,16 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
                 hooks::WM_LBUTTONDOWN | hooks::WM_RBUTTONDOWN | hooks::WM_MBUTTONDOWN => mark("button_down_seen"),
                 hooks::WM_LBUTTONUP | hooks::WM_RBUTTONUP | hooks::WM_MBUTTONUP => mark("button_up_seen"),
                 _ => {}
+            }
+        }
+        let island = CONFIRM_HWND.load(Ordering::Acquire);
+        let answer = ANSWER_HWND.load(Ordering::Acquire);
+        if (island != 0 || answer != 0) && wparam.0 as u32 == hooks::WM_LBUTTONDOWN {
+            use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, WindowFromPoint};
+            // SAFETY: point belongs to the hook structure. Always pass the event to Windows.
+            let root = unsafe { GetAncestor(WindowFromPoint(m.pt), GA_ROOT) }.0 as isize;
+            if root != 0 && (root == island || root == answer) {
+                return unsafe { CallNextHookEx(None, code, wparam, lparam) };
             }
         }
         let mut event = hooks::mouse(wparam.0 as u32, m.dwExtraInfo, now());
@@ -135,19 +212,43 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
 pub struct Monitor {
     rx: Receiver<UserEvent>,
     thread: u32,
+    worker: Option<std::thread::JoinHandle<()>>,
+    guard: Arc<DesktopGuard>,
+    reported: std::cell::Cell<bool>,
 }
 
 impl Monitor {
     /// Install both hooks. One monitor per process.
     pub fn start() -> Result<Monitor, String> {
+        Self::start_inner(false, None)
+    }
+
+    pub fn start_for_run(background: bool, emergency: impl Fn() + Send + Sync + 'static) -> Result<Monitor, String> {
+        Self::start_inner(background, Some(Arc::new(emergency)))
+    }
+
+    fn start_inner(background: bool, emergency: Option<Arc<dyn Fn() + Send + Sync>>) -> Result<Monitor, String> {
         let (tx, rx) = channel();
-        let sink = SINK.get_or_init(|| Mutex::new(None));
-        *sink.lock().map_err(|_| "monitor: poisoned")? = Some(tx);
+        let mut current = CURRENT.lock().map_err(|_| Reason::Monitor.message())?;
+        if current.is_some() {
+            return Err(Reason::Monitor.message().into());
+        }
+        let mut guard = DesktopGuard::new();
+        guard.emergency = emergency.clone();
+        let guard = Arc::new(guard);
+        let worker = guard.clone();
         now();
         let (ready_tx, ready_rx) = channel::<Result<u32, String>>();
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("freefall-input-monitor".into())
             .spawn(move || {
+                use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer, WM_TIMER};
+                SINK.replace(Some(HookSink {
+                    tx,
+                    background,
+                    emergency,
+                    kill: freefall_client_core::safety::KillSwitch::new(),
+                }));
                 // SAFETY: hooks are installed and removed on this thread, which
                 // runs the message loop they need.
                 unsafe {
@@ -167,22 +268,47 @@ impl Monitor {
                             return;
                         }
                     };
-                    let _ = ready_tx.send(Ok(GetCurrentThreadId()));
+                    DESKTOP.with(|slot| {
+                        let _ = slot.set(worker.clone());
+                    });
+                    let switches = SetWinEventHook(
+                        EVENT_SYSTEM_DESKTOPSWITCH,
+                        EVENT_SYSTEM_DESKTOPSWITCH,
+                        None,
+                        Some(switched),
+                        0,
+                        0,
+                        WINEVENT_OUTOFCONTEXT,
+                    );
+                    // Force creation of the message queue before publishing the thread ID.
+                    let timer = SetTimer(None, 0, desktop_guard::TICK_MS, None);
+                    if switches.is_invalid() || timer == 0 || ready_tx.send(Ok(GetCurrentThreadId())).is_err() {
+                        if !switches.is_invalid() {
+                            let _ = UnhookWinEvent(switches);
+                        }
+                        let _ = UnhookWindowsHookEx(kb);
+                        let _ = UnhookWindowsHookEx(ms);
+                        return;
+                    }
                     let mut msg = MSG::default();
                     loop {
                         match hooks::pumped(GetMessageW(&mut msg, None, 0, 0).0) {
+                            Pumped::Message if msg.message == WM_TIMER && msg.wParam.0 == timer => {
+                                worker.tick();
+                                if worker.finished() {
+                                    break;
+                                }
+                            }
                             Pumped::Message => {
                                 let _ = TranslateMessage(&msg);
                                 DispatchMessageW(&msg);
                             }
-                            Pumped::Quit => break,
-                            Pumped::Failed => {
-                                // Never spin on -1: end the loop and stop the session.
-                                LOST.store(true, Ordering::SeqCst);
-                                break;
-                            }
+                            Pumped::Quit | Pumped::Failed => break,
                         }
                     }
+                    worker.lost();
+                    let _ = UnhookWinEvent(switches);
+                    let _ = KillTimer(None, timer);
                     let _ = UnhookWindowsHookEx(kb);
                     let _ = UnhookWindowsHookEx(ms);
                 }
@@ -191,7 +317,18 @@ impl Monitor {
         let thread = ready_rx
             .recv_timeout(Duration::from_secs(5))
             .map_err(|_| "monitor: hook thread did not start")??;
-        Ok(Monitor { rx, thread })
+        *current = Some(guard.clone());
+        Ok(Monitor {
+            rx,
+            thread,
+            worker: Some(handle),
+            guard,
+            reported: Default::default(),
+        })
+    }
+
+    pub fn guard(&self) -> Arc<DesktopGuard> {
+        self.guard.clone()
     }
 
     /// Everything the user did since the last call. If the hook thread died,
@@ -201,9 +338,19 @@ impl Monitor {
     }
 
     pub fn drain_with_status(&self) -> (Vec<UserEvent>, bool) {
-        let mut events: Vec<UserEvent> = self.rx.try_iter().collect();
-        let lost = LOST.swap(false, Ordering::SeqCst);
-        if lost {
+        let mut events = Vec::new();
+        loop {
+            match self.rx.try_recv() {
+                Ok(event) => events.push(event),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.guard.lost();
+                    break;
+                }
+            }
+        }
+        let lost = self.guard.session_ok().is_err();
+        if lost && !self.reported.replace(true) {
             events.extend(hooks::hooks_lost(now()));
         }
         (events, lost)
@@ -212,15 +359,349 @@ impl Monitor {
 
 impl Drop for Monitor {
     fn drop(&mut self) {
+        set_confirm_window(0);
+        let Some(worker) = self.worker.take() else {
+            return;
+        };
         detach_final_gate();
-        if let Some(sink) = SINK.get()
-            && let Ok(mut g) = sink.lock()
+        self.guard.retire();
+        // Finish retiring the old hooks before the next session can install
+        // its final gate. The timer also exits on the latched stop.
+        // SAFETY: only our worker's message queue receives WM_QUIT.
+        if worker.is_finished() || unsafe { PostThreadMessageW(self.thread, WM_QUIT, WPARAM(0), LPARAM(0)) }.is_ok() {
+            let _ = worker.join();
+        }
+        if let Ok(mut current) = CURRENT.lock()
+            && current.as_ref().is_some_and(|g| Arc::ptr_eq(g, &self.guard))
         {
-            *g = None;
+            *current = None;
         }
-        // SAFETY: ends the hook thread's message loop; it unhooks itself.
+    }
+}
+
+#[cfg(test)]
+mod channel_tests {
+    use super::*;
+
+    #[test]
+    fn restriction_ends_both_modes_including_late_commands_and_frames() {
+        use freefall_client_core::{
+            Client, ClientConfig, backend::Input, fakes, owner, plan::PlannedEvent, privacy::TargetBinding,
+            protocol::Mode, transport::{Incoming, Transport, mem_pair},
+        };
+        use serde_json::json;
+
+        struct BgInput(Box<dyn Input>);
+        impl Input for BgInput {
+            fn screen_background(&self) -> bool {
+                true
+            }
+            fn name(&self) -> &'static str {
+                self.0.name()
+            }
+            fn post(
+                &mut self,
+                events: &[PlannedEvent],
+                mode: Mode,
+                target: Option<TargetBinding>,
+            ) -> Result<&'static str, String> {
+                self.0.post(events, mode, target)
+            }
+            fn held(&self) -> Vec<String> {
+                self.0.held()
+            }
+            fn release_all(&mut self) -> Result<Vec<String>, String> {
+                self.0.release_all()
+            }
+            fn let_go(&mut self) -> Result<Vec<String>, String> {
+                self.0.let_go()
+            }
+        }
+
+        for mode in [Mode::Drive, Mode::Background] {
+            for reason in [Reason::Desktop, Reason::Elevated, Reason::Unknown, Reason::Monitor] {
+                let (_tx, rx) = channel();
+                let guard = Arc::new(DesktopGuard::simulated());
+                let monitor = Monitor {
+                    rx,
+                    thread: 0,
+                    worker: None,
+                    guard: guard.clone(),
+                    reported: Default::default(),
+                };
+                let (client_end, mut peer) = mem_pair();
+                let (mut backends, h) = fakes::backends();
+                let mut cfg = ClientConfig::new("guard-test/0.1");
+                cfg.mode = mode;
+                let token = (mode == Mode::Background).then(|| "guard-owner-token".to_string());
+                if mode == Mode::Background {
+                    backends.input = Box::new(BgInput(backends.input));
+                    cfg.owner_token = token.clone();
+                }
+                let mut client = Client::new(cfg, client_end, backends);
+                client.set_user_monitor(Box::new(move || monitor.drain()));
+                let timeout = Duration::from_secs(1);
+                let peer_handle = std::thread::spawn(move || {
+                    let msg = loop {
+                        match peer.recv(timeout).unwrap() {
+                            Some(Incoming::Text(t)) => break serde_json::from_str::<serde_json::Value>(&t).unwrap(),
+                            Some(Incoming::Binary(_)) => continue,
+                            Some(Incoming::Closed) | None => panic!("expected session.create"),
+                        }
+                    };
+                    let mut created = json!({"session":"s_1","brain":"freefall/0.2"});
+                    if let (Some(tok), Some(nonce)) = (token.as_deref(), msg["data"]["owner_nonce"].as_str()) {
+                        created["owner_proof"] = json!(owner::proof(tok, owner::Role::Brain, nonce));
+                    }
+                    peer.send_text(
+                        json!({"type":"session.created","id":"evt_b","session":"s_1","ts":1.0,"data":created})
+                            .to_string(),
+                    )
+                    .unwrap();
+                    peer
+                });
+                client.start(timeout).unwrap();
+                let mut peer = peer_handle.join().unwrap();
+                let mut say = |kind: &str, data: serde_json::Value| {
+                    peer.send_text(json!({"type":kind,"id":"evt_b","session":"s_1","ts":1.0,"data":data}).to_string())
+                        .unwrap()
+                };
+                assert!(client.capture_once().unwrap());
+                let command = |id: &str| {
+                    json!({"cmds":[{"cmd_id":id,"line": if mode == Mode::Background {"click 10 10"} else {"hold control"},"frame_seq":1,"mode":mode.as_str()}]})
+                };
+                say("computer.commands", command("normal"));
+                client.pump(timeout).unwrap();
+                assert!(!h.posted.borrow().is_empty());
+                guard.stop(reason);
+                client.poll_user().unwrap();
+                assert!(client.stopped());
+                assert!(h.held.borrow().is_empty());
+                let posted = h.posted.borrow().len();
+                for id in ["restricted", "recovered"] {
+                    say("computer.commands", command(id));
+                    client.pump(timeout).unwrap();
+                    assert_eq!(h.posted.borrow().len(), posted);
+                    assert!(h.acted.borrow().is_empty());
+                    assert!(!client.capture_once().unwrap());
+                    assert_eq!(*h.grabs.borrow(), 1);
+                    guard.tick(); // ordinary desktop again
+                }
+                assert_eq!(guard.reason(), Some(reason));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "installs the normal hooks on an interactive Windows desktop"]
+    fn native_monitor_exit_stops_and_only_a_new_monitor_recovers() {
+        let (stop, stopped) = channel();
+        let monitor = Monitor::start_for_run(true, move || stop.send(()).unwrap()).unwrap();
+        let guard = monitor.guard();
+        guard.check().unwrap();
+        // SAFETY: quit only our own test worker. Never inject input.
         unsafe {
-            let _ = PostThreadMessageW(self.thread, WM_QUIT, WPARAM(0), LPARAM(0));
+            PostThreadMessageW(monitor.thread, WM_QUIT, WPARAM(0), LPARAM(0)).unwrap();
         }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while guard.reason().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(guard.reason(), Some(Reason::Monitor));
+        stopped.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(monitor.drain_with_status().1);
+        drop(monitor);
+        let fresh = Monitor::start().unwrap();
+        fresh.guard().check().unwrap();
+        assert_eq!(guard.check(), Err(Reason::Monitor));
+    }
+
+    #[test]
+    fn closed_hook_channel_cannot_pass_as_idle() {
+        let (tx, rx) = channel();
+        drop(tx);
+        let monitor = Monitor {
+            rx,
+            thread: 0,
+            worker: None,
+            guard: Arc::new(DesktopGuard::new()),
+            reported: Default::default(),
+        };
+        let (events, lost) = monitor.drain_with_status();
+        assert!(lost, "a dead monitor was considered healthy");
+        assert_eq!(events.len(), 2);
+        assert_eq!(monitor.guard.reason(), Some(Reason::Monitor));
+        assert!(monitor.drain().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Serializes unit tests that mutate the process-global `FINAL_GATE` hook slot.
+    static FINAL_GATE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct DetachOnDrop;
+    impl Drop for DetachOnDrop {
+        fn drop(&mut self) {
+            detach_final_gate();
+        }
+    }
+
+    #[test]
+    fn background_input_and_tagged_esc_do_not_stop_but_physical_double_escape_does() {
+        let (tx, _rx) = channel();
+        let token = freefall_client_core::final_gate::RunInterrupt::default();
+        let run = token.clone();
+        let mut sink = HookSink {
+            tx,
+            background: true,
+            kill: KillSwitch::new(),
+            emergency: Some(Arc::new(move || {
+                run.stop();
+            })),
+        };
+        sink.forward(hooks::mouse(hooks::WM_LBUTTONDOWN, 0, 0.1).unwrap());
+        for (vk, tag, t) in [(65, 0, 0.2), (27, crate::keys::EXTRA_INFO, 0.3), (27, 0, 0.4)] {
+            sink.forward(hooks::keyboard(hooks::WM_KEYDOWN, vk, tag, t).unwrap());
+            assert!(!token.stopped());
+        }
+        sink.forward(hooks::keyboard(hooks::WM_KEYDOWN, 27, 0, 0.8).unwrap());
+        assert!(token.stopped());
+    }
+
+    #[test]
+    fn forward_records_timestamp_only_when_busy_in_drive_or_double_esc_and_never_advances_epoch_floor() {
+        let _lock = FINAL_GATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _detach = DetachOnDrop;
+        let key_down = UserEvent {
+            kind: UserEventKind::KeyDown { escape: false },
+            tag: 0,
+            t: 1.0,
+        };
+        let esc = |t| UserEvent {
+            kind: UserEventKind::KeyDown { escape: true },
+            tag: 0,
+            t,
+        };
+        let started = Instant::now() - Duration::from_millis(50);
+
+        // Drive mode while IDLE (`agent_busy == false`): user pressing Enter to submit
+        // a prompt or scrolling during model inference must NOT poison `last_interrupt_ts`.
+        let (tx, _rx) = channel();
+        let mut drive_sink = HookSink {
+            tx,
+            background: false,
+            kill: KillSwitch::new(),
+            emergency: None,
+        };
+        let drive_gate = Arc::new(FinalReviewGate::new());
+        attach_final_gate(Arc::clone(&drive_gate), started, true);
+        drive_sink.forward(key_down);
+        drive_sink.forward(UserEvent {
+            kind: UserEventKind::Scroll,
+            tag: 0,
+            t: 1.1,
+        });
+        drive_sink.forward(esc(2.0)); // single Esc while idle is ignored
+        assert_eq!(
+            drive_gate.last_interrupt_ts(),
+            0.0,
+            "idle Drive input must not advance last_interrupt_ts"
+        );
+        assert_eq!(drive_gate.min_accepted_epoch(), 0);
+
+        // Drive mode while BUSY (`agent_busy == true`): updates `last_interrupt_ts`
+        // synchronously without advancing `min_accepted_epoch` (aligned with macOS).
+        drive_gate.set_agent_busy(true);
+        drive_sink.forward(key_down);
+        detach_final_gate();
+
+        let ts = drive_gate.last_interrupt_ts();
+        assert!(ts > 0.0, "busy drive hook must record hardware interrupt timestamp");
+        assert_eq!(
+            drive_gate.min_accepted_epoch(),
+            0,
+            "raw hook input must never speculatively advance min_accepted_epoch"
+        );
+        // Pre-input frame is vetoed; fresh post-input frame at epoch 0 is allowed.
+        assert_eq!(
+            drive_gate
+                .check_temporal_and_epoch(Some((ts - 0.01).max(0.0)), None, Some(0), false)
+                .error_code(),
+            Some("stale_context")
+        );
+        assert!(
+            drive_gate
+                .check_temporal_and_epoch(Some(ts + 0.05), None, Some(0), false)
+                .is_allowed()
+        );
+
+        // Double-Esc kill-switch records `last_interrupt_ts` synchronously even when idle
+        // in Background mode (`background = true`, `interrupts_on_input = false`).
+        let (tx2, _rx2) = channel();
+        let mut bg_sink = HookSink {
+            tx: tx2,
+            background: true,
+            kill: KillSwitch::new(),
+            emergency: None,
+        };
+        let bg_gate = Arc::new(FinalReviewGate::new());
+        attach_final_gate(Arc::clone(&bg_gate), started, false);
+        bg_sink.forward(key_down);
+        assert_eq!(bg_gate.last_interrupt_ts(), 0.0);
+        bg_sink.forward(esc(10.0));
+        assert_eq!(bg_gate.last_interrupt_ts(), 0.0);
+        bg_sink.forward(esc(10.3));
+        detach_final_gate();
+
+        assert!(
+            bg_gate.last_interrupt_ts() > 0.0,
+            "double-Esc must record interrupt timestamp even in Background/idle"
+        );
+        assert_eq!(bg_gate.min_accepted_epoch(), 0);
+    }
+
+    #[test]
+    fn forward_arms_and_extends_physical_takeover_cooldown_in_drive_mode() {
+        let _lock = FINAL_GATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _detach = DetachOnDrop;
+        let key_down = UserEvent {
+            kind: UserEventKind::KeyDown { escape: false },
+            tag: 0,
+            t: 1.0,
+        };
+        let started = Instant::now() - Duration::from_millis(50);
+        let (tx, _rx) = channel();
+        let mut drive_sink = HookSink {
+            tx,
+            background: false,
+            kill: KillSwitch::new(),
+            emergency: None,
+        };
+        let gate = Arc::new(FinalReviewGate::with_takeover_cooldown(0.45));
+        attach_final_gate(Arc::clone(&gate), started, true);
+
+        // Idle physical input does not arm cooldown.
+        drive_sink.forward(key_down);
+        assert!(!gate.in_takeover_cooldown(started.elapsed().as_secs_f64()));
+
+        // Busy Drive physical input arms cooldown.
+        gate.set_agent_busy(true);
+        drive_sink.forward(key_down);
+        let first_ts = gate.last_interrupt_ts();
+        assert!(gate.in_takeover_cooldown(first_ts + 0.10));
+
+        // Even after busy drops back to false, further physical input within cooldown
+        // extends the quiescent window (1:1 with macOS InputTap.onPhysicalActivity).
+        gate.set_agent_busy(false);
+        std::thread::sleep(Duration::from_millis(30));
+        drive_sink.forward(key_down);
+        let after_second = started.elapsed().as_secs_f64();
+        detach_final_gate();
+
+        assert!(gate.in_takeover_cooldown(first_ts + 0.45));
+        assert!(!gate.in_takeover_cooldown(after_second + 0.46));
     }
 }

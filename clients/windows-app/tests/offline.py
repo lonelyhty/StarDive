@@ -160,14 +160,15 @@ def test_denial():
         + bridge.RECIPIENT
         + "\nhosted services extra"
     )
-    with patch.object(bridge, "apps", return_value=[dict(key="12,34", label="fixture")]):
-        try:
-            bridge.scope(dict(scope="app", target="12,33"))
-        except bridge.Failure:
-            pass
-        else:
-            raise AssertionError("stale PID accepted")
-    print("PASS changed recipient and stale instance denied")
+    with patch.object(bridge, "screens", return_value=[dict(key="1,0,0,1920,1080", label="显示器 1", pointer=True)]):
+        for bad_req in (dict(scope="app", target="12,33"), dict(scope="screen", target="")):
+            try:
+                bridge.scope(bad_req)
+            except bridge.Failure:
+                pass
+            else:
+                raise AssertionError(f"invalid scope/target accepted: {bad_req}")
+    print("PASS changed recipient, single-app scope and empty screen target denied")
 
 
 def test_raixis_only_surface():
@@ -227,8 +228,20 @@ def test_raixis_only_surface():
             assert "锐识" in str(exc)
         else:
             raise AssertionError("non-raixis live route accepted")
+        try:
+            bridge.run(dict(op="asr_model", action="status", asrModel="qwen3-asr:0.6b"))
+        except bridge.Failure as exc:
+            assert "官方发行版" in str(exc)
+        else:
+            raise AssertionError("official build allowed local asr_model")
+        try:
+            bridge.run(dict(op="notes", action="read"))
+        except bridge.Failure as exc:
+            assert "官方发行版" in str(exc)
+        else:
+            raise AssertionError("official build allowed app notes")
         assert not account.called
-        print("PASS Raixis-only surface rejects Ark/DeepSeek/Seed ops and non-Raixis providers")
+        print("PASS Raixis-only surface rejects Ark/DeepSeek/Seed ops, local ASR/notes and non-Raixis providers")
 
 
 def test_source_surface():
@@ -244,6 +257,19 @@ def test_source_surface():
         patch.object(bridge, "confirm", return_value=False) as deny,
     ):
         os.environ.pop("RAIXIS_ACCESS_TOKEN", None)
+        for op in ("login", "logout", "whoami", "recharge", "funnel"):
+            try:
+                bridge.run({"op": op})
+            except bridge.Failure as exc:
+                assert "开源自编译版" in str(exc), exc
+            else:
+                raise AssertionError(f"source build allowed {op}")
+        try:
+            bridge.Task().run(dict(req, provider="raixis"))
+        except bridge.Failure as exc:
+            assert "开源自编译版" in str(exc), exc
+        else:
+            raise AssertionError("source build allowed raixis provider")
         for provider, key in (("ark", FAKE_KEY), ("deepseek", DS_KEY), ("ollama", None)):
             if key:
                 assert bridge.run(dict(op=provider + "_save", key=key)) == {"saved": True}
@@ -424,23 +450,25 @@ if __name__ == "__main__":
         os.environ.update(USERPROFILE=home, HOME=home, STARDIVE_DESKTOP_UI="1", RAIXIS_ACCESS_TOKEN="synthetic-only")
         test_terminal()
         test_denial()
-        test_transport("raixis")
-        test_transport("raixis", success=True)
         if expected_edition:
             assert bridge.is_official_build() == (expected_edition == "official")
         if bridge.is_official_build():
+            test_transport("raixis")
+            test_transport("raixis", success=True)
             test_raixis_only_surface()
+            memory_provider = "raixis"
         else:
             test_source_surface()
             for provider in ("ark", "deepseek"):
                 test_transport(provider)
                 test_transport(provider, success=True)
-        memory = dict(op="memory", provider="raixis")
+            memory_provider = "ark"
+        memory = dict(op="memory", provider=memory_provider)
         bridge.run(dict(memory, action="toggle", enabled=True))
         bridge.run(dict(memory, action="add", text="sample-pref"))
-        carried = test_transport("raixis", success=True, memory=True)
+        carried = test_transport(memory_provider, success=True, memory=True)
         assert "sample-vision-ok" in str(carried)
-        test_transport("raixis", success=True, memory=True, previous=carried)
+        test_transport(memory_provider, success=True, memory=True, previous=carried)
         assert bridge.run(dict(memory, action="read"))["tasks"] == ["describe the test image"]
         assert not bridge.run(dict(memory, action="clear"))["tasks"]
         print("PASS packaged memory and follow-up across two fresh services, synthetic screen only")

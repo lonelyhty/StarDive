@@ -31,7 +31,6 @@ pub mod ev {
     pub const LIVE_START: &str = "live.start";
     pub const LIVE_STOP: &str = "live.stop";
     pub const AX_RESULT: &str = "ax.result";
-    pub const AX_ELEMENTS: &str = "ax.elements";
     /// macOS app companion events; this skeleton does not send them yet.
     pub const MEMORY_SET: &str = "memory.set";
     pub const ROUTINES_SET: &str = "routines.set";
@@ -39,6 +38,8 @@ pub mod ev {
     /// TODO(draw): drawing feedback (docs/draw.md); sent only by clients with
     /// the `draw` capability, which this client does not have yet.
     pub const DRAW_EVENT: &str = "draw.event";
+    /// Structured user interaction emitted from an active micro-surface.
+    pub const UI_ACTION: &str = "ui.action";
     // brain -> client
     pub const SESSION_CREATED: &str = "session.created";
     pub const LABEL_UPDATED: &str = "computer.label.updated";
@@ -56,6 +57,8 @@ pub mod ev {
     pub const LIVE_ACTIVITY: &str = "live.activity";
     pub const AX_QUERY: &str = "ax.query";
     pub const FRAME_REQUEST: &str = "frame.request";
+    pub const UI_SURFACE: &str = "ui.surface";
+    pub const UI_SURFACE_CLOSE: &str = "ui.surface.close";
 }
 
 pub const CLIENT_TO_BRAIN: [&str; 19] = [
@@ -73,13 +76,13 @@ pub const CLIENT_TO_BRAIN: [&str; 19] = [
     ev::LIVE_START,
     ev::LIVE_STOP,
     ev::AX_RESULT,
-    ev::AX_ELEMENTS,
     ev::MEMORY_SET,
     ev::ROUTINES_SET,
     ev::ANSWER_INSERT,
     ev::DRAW_EVENT,
+    ev::UI_ACTION,
 ];
-pub const BRAIN_TO_CLIENT: [&str; 16] = [
+pub const BRAIN_TO_CLIENT: [&str; 18] = [
     ev::SESSION_CREATED,
     ev::LABEL_UPDATED,
     ev::COMMANDS,
@@ -96,10 +99,12 @@ pub const BRAIN_TO_CLIENT: [&str; 16] = [
     ev::LIVE_ACTIVITY,
     ev::AX_QUERY,
     ev::FRAME_REQUEST,
+    ev::UI_SURFACE,
+    ev::UI_SURFACE_CLOSE,
 ];
 
 /// Capabilities supported by the Rust client core.
-pub const CAPABILITIES: [&str; 4] = ["ax.query", "ax.elements", "live", "voice.out"];
+pub const CAPABILITIES: [&str; 3] = ["ax.query", "live", "voice.out"];
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -184,10 +189,6 @@ pub struct SessionCreate {
     pub modes: Vec<Mode>,
     pub mode: Mode,
     pub input_backend: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub target_app: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub capture: Option<brain::Capture>,
     pub capabilities: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmations: Option<bool>,
@@ -213,8 +214,6 @@ pub struct FrameMeta {
     pub changed_rect: Option<Vec<i64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub region: Option<[f64; 4]>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub windows: Option<u32>,
     /// When the pixels were captured (session clock, never after the frame's
     /// ts). The brain counts a frame captured after a command's `at` as
     /// showing it, even when the frame arrives before the acknowledgement.
@@ -232,6 +231,10 @@ pub struct FrameMeta {
     pub diff_tiles: Option<Vec<[u32; 5]>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff_tile_overflow: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop_region: Option<[f64; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspect_id: Option<std::num::NonZeroU32>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -280,9 +283,11 @@ pub struct Point {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct ClientState {
     pub held: Vec<String>,
-    /// The target's name when it is frontmost, else null: never another app's name.
+    /// Always null on single-screen Rust clients: never leak off-screen app names.
     pub frontmost_app: Option<String>,
-    pub pointer: Point,
+    /// Pointer in global coordinates while inside the shared display; omitted when off-display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer: Option<Point>,
 }
 
 /// The client's identity for a control's nearest enclosing row. Only
@@ -342,19 +347,6 @@ pub struct AxElement {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct AxElements {
-    pub table: String,
-    pub frame_seq: u32,
-    pub frame: [u32; 2],
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub elements: Option<Vec<AxElement>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub truncated: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub unchanged: Option<bool>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct AxResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub controls_table: Option<String>,
@@ -381,9 +373,6 @@ pub struct AxResult {
 pub struct SessionCreated {
     pub session: String,
     pub brain: String,
-    /// Owner-only opt-in for segmented views. Absent for single-display clients.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub display_segments: Option<bool>,
     /// Echo the push-to-talk end event ID on a speech fallback request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speech_fallback_id: Option<bool>,
@@ -427,12 +416,6 @@ pub struct ElementRef {
     pub n: u32,
 }
 
-// A plain Option would turn an explicit null into an absent guard. Preserve
-// every supplied value so unsupported clients can refuse that command.
-fn present_guard<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
-    Value::deserialize(d).map(Some)
-}
-
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct WireCommand {
     pub cmd_id: String,
@@ -441,10 +424,6 @@ pub struct WireCommand {
     pub after_click: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_folder: Option<ElementRef>,
-    #[serde(default, deserialize_with = "present_guard", skip_serializing_if = "Option::is_none")]
-    pub single_window: Option<Value>,
-    #[serde(default, deserialize_with = "present_guard", skip_serializing_if = "Option::is_none")]
-    pub private_click_seq: Option<Value>,
     #[serde(default)]
     pub seq: Option<u32>,
     #[serde(default)]
@@ -548,6 +527,8 @@ pub struct TaskUpdated {
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs_input: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -587,6 +568,51 @@ pub struct LiveActivity {
     pub epoch: Option<u64>,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameRequest {
+    pub max_edge: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<[u32; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspect_id: Option<std::num::NonZeroU32>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct UiAction {
+    pub surface_id: String,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<serde_json::Map<String, Value>>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct UiSurface {
+    pub surface_id: String,
+    pub op: String,
+    pub placement: String,
+    pub lifecycle: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_ms: Option<u64>,
+    pub fallback_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub components: Option<Vec<serde_json::Map<String, Value>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Map<String, Value>>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct UiSurfaceClose {
+    pub surface_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_pinned: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// A decoded brain event. Events this skeleton does not act on stay `Other`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BrainEvent {
@@ -598,10 +624,13 @@ pub enum BrainEvent {
     Say(Say),
     Error(ErrorEvent),
     AxQuery(AxQuery),
+    FrameRequest(FrameRequest),
     TaskUpdated(TaskUpdated),
     LiveState(brain::LiveState),
     LiveTranscript(brain::LiveTranscript),
     LiveActivity(LiveActivity),
+    UiSurface(UiSurface),
+    UiSurfaceClose(UiSurfaceClose),
     Other(String),
 }
 
@@ -622,17 +651,7 @@ impl BrainEvent {
                 let mut batch: Commands = data(&env)?;
                 for (i, cmd) in batch.cmds.iter_mut().enumerate() {
                     let raw = env.data["cmds"][i].as_object();
-                    if cmd.private_click_seq.is_some() {
-                        // A guarded click must stand on its own. Don't let a batch default
-                        // or fields dropped by serde (e.g. ax_only) change its meaning.
-                        const FIELDS: [&str; 6] = ["cmd_id", "line", "mode", "seq", "frame_seq", "private_click_seq"];
-                        if !raw.is_some_and(|m| {
-                            m.len() == FIELDS.len() && FIELDS.iter().all(|field| m.contains_key(*field))
-                        }) {
-                            // Keep the guard present so this command gets a refusal receipt.
-                            cmd.private_click_seq = Some(Value::Null);
-                        }
-                    } else if cmd.after_click.is_some() || raw.is_some_and(|m| m.contains_key("after_click")) {
+                    if cmd.after_click.is_some() || raw.is_some_and(|m| m.contains_key("after_click")) {
                         const FIELDS: [&str; 6] = ["cmd_id", "line", "mode", "seq", "frame_seq", "after_click"];
                         if !raw.is_some_and(|m| {
                             m.len() == FIELDS.len()
@@ -645,7 +664,7 @@ impl BrainEvent {
                             // Keep after_click present so explicit null or extra keys are refused.
                             cmd.after_click = Some(String::new());
                         }
-                    } else if cmd.single_window.is_none() {
+                    } else {
                         if let Some(seq) = batch.frame_seq {
                             cmd.frame_seq.get_or_insert(seq);
                         }
@@ -664,8 +683,7 @@ impl BrainEvent {
                     }
                     // Batch-level safety locks are strictly monotonic (ADR 0001): once set to
                     // true on the batch, they apply to every command (including guarded
-                    // private clicks, bound-type after_click, and single_window arrows) and
-                    // cannot be relaxed by a per-command `false`.
+                    // after_click commands) and cannot be relaxed by a per-command `false`.
                     if batch.readonly_mode == Some(true) {
                         cmd.readonly_mode = Some(true);
                     }
@@ -680,10 +698,19 @@ impl BrainEvent {
             ev::SAY => BrainEvent::Say(data(&env)?),
             ev::ERROR => BrainEvent::Error(data(&env)?),
             ev::AX_QUERY => BrainEvent::AxQuery(data(&env)?),
+            ev::FRAME_REQUEST => {
+                let request: FrameRequest = data(&env)?;
+                if env.data.get("inspect_id").is_some() && (request.inspect_id.is_none() || request.region.is_none()) {
+                    return Err("frame.request: inspect_id requires region".into());
+                }
+                BrainEvent::FrameRequest(request)
+            }
             ev::TASK_UPDATED => BrainEvent::TaskUpdated(data(&env)?),
             ev::LIVE_STATE => BrainEvent::LiveState(data(&env)?),
             ev::LIVE_TRANSCRIPT => BrainEvent::LiveTranscript(data(&env)?),
             ev::LIVE_ACTIVITY => BrainEvent::LiveActivity(data(&env)?),
+            ev::UI_SURFACE => BrainEvent::UiSurface(data(&env)?),
+            ev::UI_SURFACE_CLOSE => BrainEvent::UiSurfaceClose(data(&env)?),
             other if BRAIN_TO_CLIENT.contains(&other) => BrainEvent::Other(other.to_string()),
             other => return Err(format!("unknown event {other}")),
         })
@@ -726,36 +753,6 @@ mod tests {
         assert_eq!(platform_of("freefall-test/0.1"), None);
         assert_eq!(platform_of("stardive-windows-evil/0.1"), None);
         assert!(PLATFORMS.contains(&"windows"));
-    }
-
-    #[test]
-    fn guarded_click_needs_its_own_frame_and_no_other_instructions() {
-        use serde_json::json;
-        let click = json!({"cmd_id":"c", "line":"click 10 20", "mode":"background",
-            "seq":3, "frame_seq":3, "private_click_seq":4});
-        let batch = |cmd: Value| {
-            let packet = json!({"type":"computer.commands", "id":"e", "session":"s", "ts":1,
-                "data":{"frame_seq":3, "cmds":[cmd, {"cmd_id":"w","line":"wait 1"}]}});
-            let BrainEvent::Commands(mut commands) = BrainEvent::parse(&packet.to_string()).unwrap() else {
-                panic!("expected commands")
-            };
-            assert_eq!(commands.cmds[1].frame_seq, Some(3));
-            commands.cmds.remove(0).private_click_seq
-        };
-        assert_eq!(batch(click.clone()), Some(json!(4)));
-        let mut missing = click.clone();
-        missing.as_object_mut().unwrap().remove("frame_seq");
-        assert_eq!(batch(missing), Some(Value::Null));
-        for (key, value) in [
-            ("ax_only", json!(true)),
-            ("image", json!({"png":""})),
-            ("target", Value::Null),
-            ("private_click_seq", Value::Null),
-        ] {
-            let mut mixed = click.clone();
-            mixed[key] = value;
-            assert_eq!(batch(mixed), Some(Value::Null), "{key}");
-        }
     }
 
     #[test]
@@ -825,10 +822,7 @@ mod tests {
                 "sensitive_intent": true,
                 "cmds": [
                     {"cmd_id": "reg", "line": "click 10 20", "readonly_mode": false, "sensitive_intent": false},
-                    {"cmd_id": "sw", "line": "press left", "mode": "background", "seq": 4, "frame_seq": 4, "single_window": true, "readonly_mode": false},
-                    {"cmd_id": "pc", "line": "click 10 20", "mode": "background", "seq": 3, "frame_seq": 3, "private_click_seq": 4},
-                    {"cmd_id": "ac", "line": "type \"hi\"", "mode": "background", "seq": 4, "frame_seq": 4, "after_click": "pc"},
-                    {"cmd_id": "pc_bad", "line": "click 10 20", "mode": "background", "seq": 3, "frame_seq": 3, "private_click_seq": 4, "ax_only": true}
+                    {"cmd_id": "ac", "line": "type \"hi\"", "mode": "background", "seq": 4, "frame_seq": 4, "after_click": "c1"}
                 ]
             }
         });
@@ -839,10 +833,8 @@ mod tests {
             assert_eq!(cmd.readonly_mode, Some(true), "cmd {}", cmd.cmd_id);
             assert_eq!(cmd.sensitive_intent, Some(true), "cmd {}", cmd.cmd_id);
         }
-        // Strict raw-JSON whitelist for guarded commands remains intact.
-        assert_eq!(batch.cmds[2].private_click_seq, Some(json!(4)));
-        assert_eq!(batch.cmds[3].after_click.as_deref(), Some("pc"));
-        assert_eq!(batch.cmds[4].private_click_seq, Some(Value::Null));
+        // Strict raw-JSON whitelist for guarded after_click commands remains intact.
+        assert_eq!(batch.cmds[1].after_click.as_deref(), Some("c1"));
 
         // Batch false never relaxes per-command true.
         let relaxed = json!({

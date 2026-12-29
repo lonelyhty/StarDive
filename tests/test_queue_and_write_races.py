@@ -12,12 +12,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from freefall.config import RAIXIS_SKYDIVE, Config
+from freefall.config import RAIXIS_STARDIVE, Config
 from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.server import windows_ui
 from freefall.server.session import HEADER, Session
-from freefall.skydive.adapters.qwen_realtime import QwenRealtimeAdapter
-from freefall.skydive.context import ColdMemoryStore
+from freefall.stardive.adapters.qwen_realtime import QwenRealtimeAdapter
+from freefall.stardive.context import ColdMemoryStore
 from brain_host import as_brain_host
 from test_qwen_direct_session import _FakeWS, _StubAdapter, _jpeg
 from test_seed_control import desktop
@@ -214,7 +214,7 @@ def test_start_qwen_text_rechecks_idle_after_closing_previous_agent():
 
 def test_mid_session_memory_upgrade_preserves_in_flight_writes_without_errors(tmp_path, monkeypatch):
     """P0 #6: Upgrading `:memory:` -> managed disk while writes are queued must not fail on closed DB."""
-    monkeypatch.setattr("freefall.skydive.context.load_or_create_local_key", lambda: b"U" * 32)
+    monkeypatch.setattr("freefall.stardive.context.load_or_create_local_key", lambda: b"U" * 32)
 
     async def run():
         holder: list[Session | None] = [None]
@@ -249,7 +249,7 @@ def test_mid_session_memory_upgrade_preserves_in_flight_writes_without_errors(tm
 
             # Upgrade from :memory: to disk while old_store writes are still queued/in-flight.
             s.set_memory("开启持久化记忆")
-            assert agent.context.store.path == str(tmp_path / "fastbrain-memory.sqlite")
+            assert agent.context.store.path == str(tmp_path / "stardive-memory.sqlite")
             release.set()
             await agent._write_queue.join()
 
@@ -267,7 +267,7 @@ def test_mid_session_memory_upgrade_preserves_in_flight_writes_without_errors(tm
             await agent._write_queue.join()
             assert agent.stats["write_failures"] == 0
             with closing(
-                ColdMemoryStore(tmp_path / "fastbrain-memory.sqlite", encrypt=True, encryption_key=b"U" * 32)
+                ColdMemoryStore(tmp_path / "stardive-memory.sqlite", encrypt=True, encryption_key=b"U" * 32)
             ) as chk:
                 assert chk.table_counts()["history_items"] >= 1
         finally:
@@ -279,7 +279,7 @@ def test_mid_session_memory_upgrade_preserves_in_flight_writes_without_errors(tm
 
 def test_recall_handles_sqlite_lock_gracefully_and_disk_store_sets_busy_timeout(tmp_path, monkeypatch):
     """P1 #7: Disk store configures busy_timeout, and recall() degrades cleanly under EXCLUSIVE lock."""
-    monkeypatch.setattr("freefall.skydive.context.load_or_create_local_key", lambda: b"B" * 32)
+    monkeypatch.setattr("freefall.stardive.context.load_or_create_local_key", lambda: b"B" * 32)
     db_path = tmp_path / "locked.sqlite"
 
     async def run():
@@ -314,7 +314,7 @@ def test_recall_handles_sqlite_lock_gracefully_and_disk_store_sets_busy_timeout(
 
 def test_revoke_memory_cancels_active_turn_and_never_closes_replacement_socket(tmp_path, monkeypatch):
     """P1 #8: revoke_memory cancels in-flight turn cleanly and detaches only the old WS."""
-    monkeypatch.setattr("freefall.skydive.context.load_or_create_local_key", lambda: b"R" * 32)
+    monkeypatch.setattr("freefall.stardive.context.load_or_create_local_key", lambda: b"R" * 32)
 
     class FakeWS:
         def __init__(self, name: str):
@@ -406,7 +406,7 @@ def test_windows_ui_ignores_pcm_when_audio_paused_and_serializes_live_text(monke
         monkeypatch.setattr(windows_ui, "_enabled", True)
         windows_ui.attach(s2)
         monkeypatch.setattr(windows_ui, "send", lambda *a, **k: None)
-        windows_ui._paused_live_spec = RAIXIS_SKYDIVE
+        windows_ui._paused_live_spec = RAIXIS_STARDIVE
         windows_ui._windows_muted_with_task = True
 
         resume_started = asyncio.Event()
@@ -475,7 +475,7 @@ def test_windows_bridge_history_concurrent_writes_never_collide(tmp_path, monkey
     bridge = importlib.util.module_from_spec(spec)
     assert spec and spec.loader
     spec.loader.exec_module(bridge)
-    monkeypatch.setattr(bridge, "_history_path", lambda: tmp_path / "task-history.json")
+    monkeypatch.setattr(bridge, "_history_path", lambda: tmp_path / ".stardive" / "task-history.json")
 
     errors: list[Exception] = []
 
@@ -499,7 +499,7 @@ def test_windows_bridge_history_concurrent_writes_never_collide(tmp_path, monkey
     assert errors == []
     items = bridge.handle_history({"action": "list"})["items"]
     assert len(items) == 40
-    assert list(tmp_path.glob(".task-history-*.tmp")) == []
+    assert list((tmp_path / ".stardive").glob("*.tmp")) == []
 
 
 def test_qwen_paused_queued_turn_skips_intermediate_listening_and_emits_explicit_retirement():
@@ -585,16 +585,16 @@ def test_qwen_set_mode_dynamically_enables_open_and_refreshes_system_prompt(monk
     """Scheme A: QwenDirectLiveAgent computes open capability dynamically on mode changes."""
     import brain_host
 
-    brain_host.as_brain_host(monkeypatch, "macos")
+    brain_host.as_brain_host(monkeypatch, "windows")
 
     async def run():
         holder: list[Session | None] = [None]
         ws = _FakeWS(holder)
         s = holder[0] = Session(Config(stt="none", provider="fake:scripted", decider="local"), ws)
         s.owner = True
-        s.platform = "macos"
-        s.capture_mode = "app"
-        s.target_app = "Notes"
+        s.owner_proof = "verified"
+        s.platform = "windows"
+        s.capabilities.add("input.open_app")
         s.modes.update({"drive", "background"})
         s.mode = "background"
         prompts: list[str] = []
@@ -607,101 +607,24 @@ def test_qwen_set_mode_dynamically_enables_open_and_refreshes_system_prompt(monk
             async def update_system_prompt(self, system_prompt: str):
                 prompts.append(system_prompt)
 
-        adapter = PromptTrackingAdapter(['open "Safari"\n', "done ok\n"])
+        adapter = PromptTrackingAdapter(['open "Notepad"\n', "done ok\n"])
         agent = s.live = QwenDirectLiveAgent(
             s, adapter=adapter, max_steps=2, heartbeat_s=0.1, idle_disconnect_s=None, db_path=":memory:"
         )
         await agent.start()
         try:
             assert agent._can_open() is False
-            s.capture_mode = "screen"
-            s.target_app = None
             await s.call("set_mode", mode="drive")
             assert s.mode == "drive"
             assert agent._can_open() is True
             s.media(HEADER.pack(1, 0.1, 1) + _jpeg(320, 200))
-            await agent._run_utterance(None, "打开 Safari", text_input=True)
+            await agent._run_utterance(None, "打开 Notepad", text_input=True)
             assert agent.stats["last_error"] != "open_unavailable"
             assert agent.stats["commands_dispatched"] >= 1
             assert len(prompts) >= 2 and prompts[-1] != prompts[0]
             assert "- open APP_NAME" in prompts[-1]
         finally:
             await agent.close()
-
-    asyncio.run(run())
-
-
-def test_qwen_blocks_actions_for_readonly_reference_display_text_and_voice(monkeypatch):
-    """Scheme A: QwenDirectLiveAgent respects DisplayInbox read-only screen routing for text and provider ASR."""
-    import brain_host
-    from freefall.server.display_stream import DisplayInbox
-    from freefall.types import Frame
-
-    brain_host.as_brain_host(monkeypatch, "macos")
-
-    async def run():
-        holder: list[Session | None] = [None]
-        ws = _FakeWS(holder)
-        s = holder[0] = Session(Config(stt="none", provider="fake:scripted", decider="local"), ws)
-        s.owner = True
-        s.platform = "macos"
-        s.modes.update({"drive"})
-        s.mode = "drive"
-        s.display_inbox = DisplayInbox(
-            [
-                {"id": 1, "width_pt": 1440, "height_pt": 900, "scale": 1.0, "origin": [0, 0]},
-                {"id": 2, "width_pt": 1440, "height_pt": 900, "scale": 1.0, "origin": [1440, 0]},
-            ]
-        )
-
-        # Case 1: Text instruction targeting read-only Screen 2.
-        agent = s.live = QwenDirectLiveAgent(
-            s,
-            adapter=_StubAdapter(["click 500 500\n"]),
-            max_steps=1,
-            heartbeat_s=0.1,
-            idle_disconnect_s=None,
-            db_path=":memory:",
-        )
-        await agent.start()
-        try:
-            s.ring.push(
-                Frame(_jpeg(320, 200), 320, 200, 0.1, changed=True, meta={"display": 1, "meta_received": True}),
-                seq=1,
-            )
-            await agent._run_utterance(None, "点2号屏上的按钮", text_input=True)
-            assert [m for m in ws.messages if m["type"] == "computer.commands"] == []
-            assert any(
-                "只读参考屏" in m["data"].get("text", "")
-                for m in ws.messages
-                if m["type"] in ("say", "live.transcript")
-            )
-        finally:
-            await agent.close()
-
-        # Case 2: Voice utterance with local fastbrain transcript targeting read-only Screen 2.
-        ws.messages.clear()
-
-        agent2 = s.live = QwenDirectLiveAgent(
-            s,
-            adapter=_StubAdapter(["click 500 500\n"]),
-            max_steps=1,
-            heartbeat_s=0.1,
-            idle_disconnect_s=None,
-            db_path=":memory:",
-        )
-        await agent2.start()
-        try:
-            await agent2._run_utterance(bytes(640), "", text_input=False, local_transcript="帮我点一下2号屏的确定")
-            assert [m for m in ws.messages if m["type"] == "computer.commands"] == []
-            assert not [m for m in ws.messages if m["type"] == "live.transcript" and m["data"].get("role") == "user"]
-            assert any(
-                "只读参考屏" in m["data"].get("text", "")
-                for m in ws.messages
-                if m["type"] in ("say", "live.transcript")
-            )
-        finally:
-            await agent2.close()
 
     asyncio.run(run())
 
@@ -808,7 +731,7 @@ def test_windows_bridge_state_on_false_task_active_true_does_not_close_stdin(mon
                 "on": False,
                 "audio_on": False,
                 "task_active": True,
-                "provider": RAIXIS_SKYDIVE,
+                "provider": RAIXIS_STARDIVE,
             }
         ).encode("utf-8")
         + b"\n"

@@ -3,7 +3,7 @@ import Testing
 @testable import FreefallCore
 
 @Suite struct RaixisAuthTests {
-    @Test func raixisSkydiveRequiresAnExactStringArray() throws {
+    @Test func raixisStarDiveRequiresAnExactStringArray() throws {
         let model = "qwen3.8-omni-flash-realtime"
         func status(_ models: String, legacy: String = "false") throws -> RaixisAccount.Status {
             let data = Data("""
@@ -14,33 +14,36 @@ import Testing
             return .signedIn(profile)
         }
         let valid = #"["other","\#(model)"]"#
-        #expect(try status(valid).realtimeProvider == LiveProviders.raixisSkydive)
-        #expect(try status(valid, legacy: "1").realtimeProvider == LiveProviders.raixisSkydive)
+        #expect(try status(valid).realtimeProvider == LiveProviders.raixisStarDive)
+        #expect(try status(valid, legacy: "1").realtimeProvider == LiveProviders.raixisStarDive)
         for bad in ["null", "{}", "[]", #""\#(model)""#, #"["\#(model)",1]"#, #"["\#(model) "]"#] {
             #expect(try status(bad).realtimeProvider == nil)
             #expect(try status(bad, legacy: "true").realtimeProvider == LiveProviders.raixisRealtime)
         }
-        #expect(Disclosure.recipient(spec: LiveProviders.raixisSkydive) == Disclosure.raixisSkydiveRecipient)
-        #expect(!LiveProviders.isSeedStream(LiveProviders.raixisSkydive))
+        #expect(Disclosure.recipient(spec: LiveProviders.raixisStarDive) == Disclosure.raixisStarDiveRecipient)
+        #expect(!LiveProviders.isSeedStream(LiveProviders.raixisStarDive))
     }
 
     @Test func raixisProviderDefinitionAndOpenRouterCompatibility() {
-        let raixis = BrainLaunch.provider(named: RaixisAccount.providerName)
+        let raixis = BrainLaunch.provider(named: RaixisAccount.providerName, edition: .official)
         #expect(raixis.name == "Raixis")
         #expect(raixis.vendor == "raixis")
         #expect(raixis.defaultModel == "doubao-seed-2-2-turbo")
         #expect(raixis.keyAccount == nil)
         #expect(!raixis.scripted)
-        #expect(BrainLaunch.spec(provider: RaixisAccount.providerName, model: "") == "raixis:doubao-seed-2-2-turbo")
-        // Unknown providers must continue to fall back to providers[0] ("OpenRouter").
+        #expect(BrainLaunch.spec(provider: RaixisAccount.providerName, model: "", edition: .official) == "raixis:doubao-seed-2-2-turbo")
+        // Unknown providers and Raixis in open-source edition fall back to OpenRouter.
         #expect(BrainLaunch.providers.first?.name == "OpenRouter")
         #expect(BrainLaunch.provider(named: "nonexistent-provider").name == "OpenRouter")
-        // Official AppEdition also permits Raixis.
+        #expect(BrainLaunch.provider(named: RaixisAccount.providerName, edition: .openSource).name == "OpenRouter")
+        // Official AppEdition permits Raixis; open-source AppEdition excludes Raixis.
         #expect(AppEdition.official.allows(provider: raixis))
         #expect(AppEdition.official.allows(providerName: RaixisAccount.providerName))
+        #expect(!AppEdition.openSource.allows(provider: raixis))
+        #expect(!AppEdition.openSource.allows(providerName: RaixisAccount.providerName))
     }
 
-    @Test func officialEditionShowsOnlyRaixisWhileOpenSourceRetainsAllProviders() {
+    @Test func officialEditionShowsOnlyRaixisWhileOpenSourceExcludesRaixis() {
         #expect(!RaixisAccount.officialRaixisOnly)
         #expect(RaixisAccount.isRaixisOnly(edition: .official) == true)
         #expect(RaixisAccount.isRaixisOnly(edition: .openSource) == false)
@@ -50,8 +53,7 @@ import Testing
         #expect(RaixisAccount.openSourceProviders(edition: .official).isEmpty)
 
         let visible = RaixisAccount.visibleProviders(edition: .openSource)
-        #expect(visible.first?.name != RaixisAccount.providerName)
-        #expect(visible.last?.name == RaixisAccount.providerName)
+        #expect(!visible.contains { $0.name == RaixisAccount.providerName })
         let names = Set(visible.map(\.name))
         #expect(names.contains("Doubao"))
         #expect(names.contains("OpenRouter"))
@@ -60,9 +62,10 @@ import Testing
         #expect(names.contains(ChatGPTPlan.providerName))
         #expect(names.contains("Local"))
         #expect(names.contains("Demo"))
-        #expect(visible.count == BrainLaunch.providers.count)
+        #expect(visible.count == BrainLaunch.providers.count - 1)
 
         let openSource = RaixisAccount.openSourceProviders(edition: .openSource)
+        #expect(openSource == visible)
         #expect(!openSource.contains { $0.name == RaixisAccount.providerName })
         #expect(openSource.count == BrainLaunch.providers.count - 1)
         #expect(openSource.contains { $0.name == "OpenAI" })
@@ -90,9 +93,9 @@ import Testing
     }
 
     @Test func raixisHandsNoAPIKeysAndStripsChildEnvironment() {
-        #expect(BrainLaunch.brainKeyAccounts(provider: RaixisAccount.providerName, liveProvider: "raixis:doubao-seed-2-2-turbo") == [])
-        #expect(BrainLaunch.brainKeyAccounts(provider: RaixisAccount.providerName, liveProvider: LiveProviders.appDefault) == [])
-        #expect(BrainLaunch.brainKeyAccounts(provider: RaixisAccount.providerName, liveProvider: "openai-realtime:gpt-realtime") == [])
+        #expect(BrainLaunch.brainKeyAccounts(provider: RaixisAccount.providerName, liveProvider: "raixis:doubao-seed-2-2-turbo", edition: .official) == [])
+        #expect(BrainLaunch.brainKeyAccounts(provider: RaixisAccount.providerName, liveProvider: LiveProviders.appDefault, edition: .official) == [])
+        #expect(BrainLaunch.brainKeyAccounts(provider: RaixisAccount.providerName, liveProvider: "openai-realtime:gpt-realtime", edition: .official) == [])
 
         let base = [
             "HOME": "/Users/Shared/tester",
@@ -340,6 +343,51 @@ import Testing
         #expect(parsed.timedCredits == 0)
         #expect(parsed.onboardingUnlock == nil)
     }
+
+    @Test func profileParsesFractionalAndStringCreditsAndDebtAndSwitchesRechargeURL() throws {
+        // Fractional credits in (0, 1) must NOT be treated as zero / low credits.
+        let fracCreditsJSON = #"{"ok": true, "authenticated": true, "email": "a@example.com", "credits": 0.5, "credit_debt": 0}"#
+        let fracCredits = try #require(RaixisAccount.Profile.parse(Data(fracCreditsJSON.utf8)))
+        #expect(fracCredits.creditsExact == 0.5)
+        #expect(!fracCredits.hasLowCredits)
+        #expect(!fracCredits.hasCreditDebt)
+        #expect(fracCredits.formattedCredits == "0.5")
+
+        // Fractional debt in (0, 1) must NOT be truncated to 0 and slip past debt warning.
+        let fracDebtJSON = #"{"ok": true, "authenticated": true, "email": "b@example.com", "credits": 10, "credit_debt": 0.25}"#
+        let fracDebt = try #require(RaixisAccount.Profile.parse(Data(fracDebtJSON.utf8)))
+        #expect(fracDebt.creditDebtExact == 0.25)
+        #expect(fracDebt.hasCreditDebt)
+        #expect(fracDebt.hasLowCredits)
+        #expect(fracDebt.formattedCreditDebt == "0.25")
+
+        // Numeric strings must parse cleanly without returning nil.
+        let strJSON = #"{"ok": true, "authenticated": true, "email": "c@example.com", "credits": "88.9", "credit_debt": "0.0"}"#
+        let strProfile = try #require(RaixisAccount.Profile.parse(Data(strJSON.utf8)))
+        #expect(strProfile.credits == 88)
+        #expect(strProfile.creditsExact == 88.9)
+        #expect(strProfile.formattedCredits == "88.9")
+        #expect(!strProfile.hasLowCredits)
+
+        // defaultRechargeURL / validatedRechargeURL switch domain for testGateway.
+        #expect(RaixisAccount.defaultRechargeURL(testGateway: false).host == "www.raixis.com")
+        #expect(RaixisAccount.defaultRechargeURL(testGateway: true).host == "test.raixis.com")
+        #expect(RaixisAccount.validatedRechargeURL(nil, testGateway: true).host == "test.raixis.com")
+        #expect(RaixisAccount.validatedRechargeURL("https://evil.example/recharge", testGateway: true).host == "test.raixis.com")
+
+        // parseRechargeURL preserves one-time #handoff fragment and falls back to custom URL on errors or untrusted hosts.
+        let customFallback = URL(string: "https://staging.raixis.com/recharge?tab=credits&from=stardive")!
+        let handoffJSON = #"{"ok": true, "url": "https://www.raixis.com/recharge?tab=credits&from=stardive#handoff=SwiftTicket_0123456789"}"#
+        let parsedHandoff = RaixisAccount.parseRechargeURL(Data(handoffJSON.utf8), fallback: customFallback)
+        #expect(parsedHandoff.absoluteString == "https://www.raixis.com/recharge?tab=credits&from=stardive#handoff=SwiftTicket_0123456789")
+        #expect(parsedHandoff.fragment == "handoff=SwiftTicket_0123456789")
+
+        let badHostJSON = #"{"ok": true, "url": "https://evil.example/recharge#handoff=abc"}"#
+        #expect(RaixisAccount.parseRechargeURL(Data(badHostJSON.utf8), fallback: customFallback) == customFallback)
+        let errorJSON = #"{"ok": false, "url": "https://www.raixis.com/recharge#handoff=abc"}"#
+        #expect(RaixisAccount.parseRechargeURL(Data(errorJSON.utf8), fallback: customFallback) == customFallback)
+        #expect(RaixisAccount.parseRechargeURL(Data(), fallback: customFallback) == customFallback)
+    }
 }
 
 @Test func hostedVoiceRequiresAnExplicitCapabilityAndSeparateConsent() {
@@ -348,5 +396,5 @@ import Testing
     #expect(RaixisAccount.Profile.parse(old)?.realtimeAvailable == false)
     #expect(RaixisAccount.Profile.parse(hosted)?.realtimeAvailable == true)
     #expect(Disclosure.recipient(spec: LiveProviders.raixisRealtime) == Disclosure.raixisRealtimeRecipient)
-    #expect(BrainLaunch.brainKeyAccounts(provider: "Raixis", liveProvider: LiveProviders.raixisRealtime).isEmpty)
+    #expect(BrainLaunch.brainKeyAccounts(provider: "Raixis", liveProvider: LiveProviders.raixisRealtime, edition: .official).isEmpty)
 }

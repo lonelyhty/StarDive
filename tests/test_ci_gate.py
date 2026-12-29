@@ -804,3 +804,125 @@ def test_cancel_closed_pr_ci_sweeps_workflow_dispatch_without_touching_main(monk
     cancelled = [c[-1] for c in calls if "--method" in c and c[c.index("--method") + 1] == "POST"]
     assert cancelled == ["repos/acme/repo/actions/runs/301/cancel"]
     assert "cancelled run #10 (301, branch=feat/closed)" in out
+
+
+def test_detect_changes_windows_tauri_cargo_triggers_audit_and_rust_windows():
+    detect = load_script("detect_changes")
+    for rel in ("clients/windows-app/src-tauri/Cargo.toml", "clients/windows-app/src-tauri/Cargo.lock"):
+        res = detect.classify([rel])
+        assert res["audit"] is True, rel
+        assert res["has_rust"] is True, rel
+        assert any(entry["name"] == "windows" for entry in res["rust_matrix"]), rel
+
+
+def test_packaging_and_installer_hardening_invariants():
+    appimage = (ROOT / "clients/linux/packaging/build-appimage.sh").read_text(encoding="utf-8")
+    assert "PIP_CONFIG_FILE=/dev/null" in appimage
+    assert "ImageMath.py" in appimage
+    assert "-I -m pip check" in appimage
+
+    bundle = (ROOT / "app/scripts/bundle.sh").read_text(encoding="utf-8")
+    assert "trap 'restore_keychains' EXIT" in bundle
+    assert "trap 'restore_keychains; exit 130' INT" in bundle
+    assert "trap 'restore_keychains; exit 143' TERM" in bundle
+
+    check_dmg = (ROOT / "scripts/check_dmg.sh").read_text(encoding="utf-8")
+    assert 'mktemp -d "$MNT_BASE/mnt.XXXXXX"' in check_dmg
+    assert "trap 'cleanup_mnt' EXIT" in check_dmg
+    assert "trap 'cleanup_mnt; exit 130' INT" in check_dmg
+    assert "trap 'cleanup_mnt; exit 143' TERM" in check_dmg
+
+    build_ps1 = (ROOT / "clients/windows-app/build.ps1").read_text(encoding="utf-8")
+    assert "sys.argv[1]" in build_ps1
+    assert "r'$repo/pyproject.toml'" not in build_ps1
+
+    nsi = (ROOT / "windows-ui/Setup.nsi").read_text(encoding="utf-8")
+    assert '"StarDiveIslandTest007"' in nsi
+    assert '"${APP_DIR}"' in nsi
+    assert "manifest.txt" in nsi
+    assert 'RMDir "$INSTDIR\\.stardive-rollback"' in nsi
+
+    pkg_ps1 = (ROOT / "windows-ui/package.ps1").read_text(encoding="utf-8")
+    assert "rollback-manifest.txt" in pkg_ps1
+    assert "brain-prev" in pkg_ps1
+
+
+def test_ci_downstream_jobs_handle_skipped_dispatch_guard_ancestor():
+    """GitHub Actions skips downstream jobs whose `if:` omits a status check function
+    whenever any transitive `needs:` ancestor (`dispatch-guard` on `main`) is skipped."""
+    import re
+
+    text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    jobs: dict[str, dict[str, object]] = {}
+    in_jobs = False
+    current: str | None = None
+    in_needs_list = False
+    for raw_line in text.splitlines():
+        if raw_line.startswith("jobs:"):
+            in_jobs = True
+            current = None
+            in_needs_list = False
+            continue
+        if not in_jobs:
+            continue
+        if raw_line and not raw_line[0].isspace():
+            break
+        m_job = re.match(r"^  ([A-Za-z0-9_-]+)\s*:", raw_line)
+        if m_job:
+            current = m_job.group(1)
+            jobs[current] = {"needs": [], "if": ""}
+            in_needs_list = False
+            continue
+        if current is None:
+            continue
+        if in_needs_list:
+            m_item = re.match(r"^      -\s*([A-Za-z0-9_-]+)", raw_line)
+            if m_item:
+                jobs[current]["needs"].append(m_item.group(1))
+                continue
+            in_needs_list = False
+        m_needs = re.match(r"^    needs:\s*(.*)$", raw_line)
+        if m_needs:
+            val = m_needs.group(1).split("#", 1)[0].strip()
+            if not val:
+                in_needs_list = True
+            elif val.startswith("[") and val.endswith("]"):
+                jobs[current]["needs"].extend(p.strip().strip("'\"") for p in val[1:-1].split(",") if p.strip())
+            else:
+                jobs[current]["needs"].append(val.strip("'\""))
+            continue
+        m_if = re.match(r"^    if:\s*(.+)$", raw_line)
+        if m_if:
+            jobs[current]["if"] = m_if.group(1).strip()
+
+    assert "dispatch-guard" in jobs and jobs["dispatch-guard"]["if"]
+
+    def _reaches(job_name: str, target: str) -> bool:
+        seen: set[str] = set()
+        stack = list(jobs[job_name]["needs"])
+        while stack:
+            cur = stack.pop()
+            if cur == target:
+                return True
+            if cur not in seen and cur in jobs:
+                seen.add(cur)
+                stack.extend(jobs[cur]["needs"])
+        return False
+
+    checked = []
+    for name, job in jobs.items():
+        if name == "dispatch-guard" or not _reaches(name, "dispatch-guard"):
+            continue
+        checked.append(name)
+        cond = str(job["if"])
+        assert any(fn in cond for fn in ("cancelled()", "always()")), (
+            f"CI job {name!r} transitively depends on skipped-on-main dispatch-guard "
+            f"without an explicit status check function in `if: {cond}`"
+        )
+        for parent in job["needs"]:
+            assert f"needs.{parent}.result" in cond, (
+                f"CI job {name!r} uses a status check function but does not verify needs.{parent}.result"
+            )
+    assert {"changes", "schema", "python", "rust", "linux-e2e", "swift", "install", "audit", "workflows", "msi"} <= set(
+        checked
+    )

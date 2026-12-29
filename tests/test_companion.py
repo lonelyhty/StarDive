@@ -8,6 +8,7 @@ import json
 from freefall.providers.fake import FakeProvider
 from freefall.server.session import MAX_MEMORY_CHARS, MEMORY_END, MEMORY_START, insert_text, memory_hint
 
+from brain_host import as_brain_host
 from test_server import ack, client, send, until
 
 
@@ -226,44 +227,6 @@ def test_insert_is_validated_and_waits_for_a_running_task():
     asyncio.run(run())
 
 
-def test_private_mode_insert_types_only_into_the_shared_app():
-    # Fake client over a socket: nothing reaches a real app.
-    async def run():
-        async with client("background") as (ws, s):
-            # Private mode in Drive (as session.create with target_app and consent would set).
-            s.target_app, s.mode, s.modes = "Notes", "drive", s.modes | {"drive"}
-            # Another app is frontmost (the client reports null then): refused,
-            # and `until` fails if any computer.commands is sent.
-            await send(ws, "client.state", held=[], frontmost_app=None)
-            await send(ws, "answer.insert", text="Meet at 3 pm.")
-            err = await until(ws, "error", code="insert")
-            assert "only into the shared app" in err["message"]
-            assert s.job is None or s.job.done()
-            # The shared app is frontmost: it goes through the gate and down as usual.
-            # A text field has focus (the spaces in the answer press nothing).
-            await send(ws, "client.state", **dict(FIELD_FOCUS, frontmost_app="Notes"))
-            await send(ws, "answer.insert", text="Meet at 3 pm.")
-            c = (await until(ws, "computer.commands"))["cmds"][0]
-            assert c["mode"] == "drive" and c["line"] == 'type "Meet at 3 pm."'
-            await ack(ws, c)
-            assert await s.job == [c["line"] + " (ok)"]
-            # Background: the client types into the shared app's process alone,
-            # so no frontmost check is needed. Typing may have moved focus, so
-            # the next focus report counts only once read after that command
-            # (after_cmd) and arrived 1.2 s after it ran.
-            s.mode = "background"
-            await asyncio.sleep(1.25)
-            focus = dict(FIELD_FOCUS["ax_focus"], after_cmd=c["cmd_id"])
-            await send(ws, "client.state", **dict(FIELD_FOCUS, ax_focus=focus))
-            await send(ws, "answer.insert", text="Meet at 4 pm.")
-            c = (await until(ws, "computer.commands"))["cmds"][0]
-            assert c["mode"] == "background"
-            await ack(ws, c)
-            await s.job
-
-    asyncio.run(run())
-
-
 async def updates_until(ws, title, state):
     """Ack every command and collect task.updated events until the task titled
     `title` reaches `state`."""
@@ -330,7 +293,8 @@ def test_reactivation_keeps_the_original_origin(monkeypatch):
     asyncio.run(run())
 
 
-def test_insert_limit_matches_the_app():
+def test_insert_limit_matches_the_app(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
     # The app caps Insert at 2000 Unicode scalars (Python code points): exactly
     # that is accepted, one more is refused.
     thumb = "\U0001f44d\U0001f3fd"  # 1 grapheme, 2 code points
@@ -342,6 +306,24 @@ def test_insert_limit_matches_the_app():
             await until(ws, "error", code="bad_event")
             await send(ws, "answer.insert", text=thumb * 1000)
             c = (await until(ws, "computer.commands"))["cmds"][0]
+            await ack(ws, c)
+            assert await s.job == [c["line"] + " (ok)"]
+
+    asyncio.run(run())
+
+
+def test_windows_drive_insert_refuses_oversize_then_accepts_exact_limit(monkeypatch):
+    as_brain_host(monkeypatch, "windows")
+
+    async def run():
+        async with client(platform="windows") as (ws, s):
+            text = "\U0001f44d\U0001f3fd" * 500  # 1000 Unicode scalars
+            await send(ws, "answer.insert", text=text + "x")
+            await until(ws, "error", code="insert")
+            assert "refused: too long for Windows Drive" in (await s.job)[0]
+            await send(ws, "answer.insert", text=text)
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            assert c["line"] == f'type "{text}"'
             await ack(ws, c)
             assert await s.job == [c["line"] + " (ok)"]
 
