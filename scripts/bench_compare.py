@@ -17,6 +17,7 @@ else:
 
 # Keep the published workload independent of later additions to bench_speed.
 SPEED_CASES = {"search", "answer", "scroll", "find", "click"}
+REPLAY_CASES = SPEED_CASES | {"pause", "trailing", "scroll+fan", "scroll+cough"}
 
 
 @dataclass(frozen=True)

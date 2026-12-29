@@ -42,6 +42,11 @@ summary digest used for matching.
 
 ## Scope
 
+- Speed reports declaring `--scenario all` must contain all five scenarios.
+  A named selection must contain exactly that scenario. Older speed reports
+  without a selection still use the groups present in the file. Endpoint
+  replay runs the full audio suite regardless of `--scenario`. Missing or
+  extra groups fail both export and matching before counts are combined.
 - For speed, success uses the fixture result. For endpoint-only runs it
   means a detected end without an early cut. Live uses the verified outcome.
   Click uses the final trial verdict. A recorded first-hit time must

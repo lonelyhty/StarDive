@@ -55,6 +55,50 @@ def test_all_committed_suites_and_optional_synthetic_reproduction():
     assert r["timed_successes"] == 1 and r["median_ms"] == 200
 
 
+@pytest.mark.parametrize("fixture_ids", [False, True])
+def test_export_refuses_a_missing_scenario_even_when_remaining_runs_are_complete(tmp_path, capsys, fixture_ids):
+    data = sample()
+    data["args"]["scenario"] = "all"
+    data["results"] = {
+        case: [{"run": 1, "ok": True}, {"run": 2, "ok": case != "find"}]
+        for case in ("search", "answer", "scroll", "find", "click")
+    }
+    assert bench.summary(data, fixture_ids)["summary"]["failed"] == 1
+    del data["results"]["find"]
+    source, dest = tmp_path / "input.json", tmp_path / "output.json"
+    source.write_text(json.dumps(data), encoding="utf-8")
+    opts = ["--fixture-ids"] if fixture_ids else []
+    with pytest.raises(SystemExit) as exc:
+        bench.main([str(source), "--out", str(dest), *opts])
+    assert exc.value.code == 2 and not dest.exists()
+    assert "export refused" in capsys.readouterr().err
+
+
+def test_named_speed_export_checks_the_selection_and_keeps_legacy_reports():
+    data = sample()
+    legacy = bench.summary(data)
+    data["args"]["scenario"] = "search"
+    assert bench.summary(data) == legacy
+    data["args"]["scenario"] = "find"
+    with pytest.raises(ValueError):
+        bench.summary(data)
+    data["results"]["find"] = data["results"]["search"]
+    with pytest.raises(ValueError):
+        bench.summary(data)
+
+
+def test_endpoint_replay_always_covers_the_audio_suite():
+    # --replay runs every recording even if --scenario selects one task.
+    path = Path(__file__).resolve().parents[1] / "benchmarks" / "endpoint-baseline.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    expected = bench.summary(data)
+    data["args"]["scenario"] = "click"
+    assert bench.summary(data) == expected
+    del data["results"]["scroll+cough"]
+    with pytest.raises(ValueError):
+        bench.summary(data)
+
+
 def test_live_drops_free_text_and_handles_guards():
     r = RunResult("planner", 1, notes=["placeholder note"], actions=["placeholder command"])
     doc = {"summary": summary([r]), "runs": [asdict(r)]}

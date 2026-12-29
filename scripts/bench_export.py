@@ -20,8 +20,10 @@ from freefall.bench_live import RunResult
 
 if __package__:
     from .bench_click_timing import click_timing, speed_click_timing
+    from .bench_compare import REPLAY_CASES, SPEED_CASES
 else:
     from bench_click_timing import click_timing, speed_click_timing
+    from bench_compare import REPLAY_CASES, SPEED_CASES
 
 TIMES = ("action_ms", "feedback_ms", "pointer_ms", "answer_ms", "done_ms", "endpoint_ms")
 SPEED_FIELDS = set(TIMES) | {
@@ -35,7 +37,6 @@ SPEED_FIELDS = set(TIMES) | {
     "decider_frames",
     "replans_skipped",
 }
-SCENARIOS = {"click", "find", "search", "answer", "scroll"}
 STATUSES = {"passed", "miss", "empty", "invalid", "unsupported", "provider_error", "timeout", "diverged", "incomplete"}
 
 
@@ -88,10 +89,19 @@ def summary(data, fixture_ids=False):
         kind, clock = ("endpoint", "endpoint_ms") if endpoint else ("speed", "action_ms")
         planned = data["args"]["runs"]
         require(type(planned) is int and planned > 0)
+        # Per-case run counts cannot detect a whole missing group of failures.
+        if endpoint:
+            require(data["results"].keys() == REPLAY_CASES)
+        elif "scenario" in data["args"]:
+            scenario = data["args"]["scenario"]
+            require(
+                isinstance(scenario, str)
+                and data["results"].keys() == (SPEED_CASES if scenario == "all" else {scenario})
+            )
         for case, runs in data["results"].items():
             require(isinstance(runs, list) and len(runs) == planned)
             if not endpoint:
-                require(case in SCENARIOS)
+                require(case in SPEED_CASES)
             timed = endpoint or case != "click" or speed_click_timing(runs) is None
             withheld += int(not timed)
             for index, row in enumerate(runs, 1):
