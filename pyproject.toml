@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "stardive"
-version = "0.0.24"
+version = "0.0.30"
 description = "Mandarin voice control for macOS and Windows with Doubao Seed and optional local Qwen3-ASR, plus a Linux CLI"
 maintainers = [{ name = "Starixs" }]
 keywords = [
@@ -93,9 +93,16 @@ voice = ["sounddevice==0.5.6"]
 # On-device speech-to-text (audio/local_speech.py): SenseVoice Small via
 # sherpa-onnx (bundled in StarDive.dmg, CPU) and Qwen3-ASR 1.7B via
 # mlx-qwen3-asr (Apple Silicon MLX, downloaded on demand). Not in the default
-# dependencies: StarDive.dmg's brain ships with these pins (hashed in
+# dependencies: source DMG builds ship with these pins (hashed in
 # scripts/brain-lock.txt) and install.sh adds them on Python 3.12 or 3.13.
-# Nothing installs them at runtime.
+# Official release DMGs ship only `official-voice` (scripts/brain-lock-official.txt)
+# without MLX / HuggingFace wheels. Nothing installs them at runtime.
+official-voice = [
+  "sherpa-onnx==1.13.8; python_version >= '3.12' and python_version < '3.14'",
+  "sherpa-onnx-core==1.13.8; python_version >= '3.12' and python_version < '3.14'",
+  "numpy==2.5.5; python_version >= '3.12' and python_version < '3.14'",
+  "packaging==26.4; python_version >= '3.12' and python_version < '3.14'",
+]
 local-stt = [
   "sherpa-onnx==1.13.8; python_version >= '3.12' and python_version < '3.14'",
   "sherpa-onnx-core==1.13.8; python_version >= '3.12' and python_version < '3.14'",
@@ -126,7 +133,7 @@ freefall = "freefall.cli:main"
 
 [tool.stardive.release]
 # Other three-part tags still build all platforms.
-macos-only = ["0.0.15", "0.0.16", "0.0.17", "0.0.18", "0.0.19", "0.0.20", "0.0.21", "0.0.22", "0.0.23", "0.0.24"]
+macos-only = ["0.0.15", "0.0.16", "0.0.17", "0.0.18", "0.0.19", "0.0.20", "0.0.21", "0.0.22", "0.0.23", "0.0.24", "0.0.25", "0.0.26", "0.0.27", "0.0.28", "0.0.29", "0.0.30"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -134,7 +141,7 @@ where = ["src"]
 [tool.setuptools.package-data]
 # tested_models.json: the providers catalog. update_keys.json: public keys that
 # sign the update manifest (design: src/freefall/update.py).
-freefall = ["tested_models.json", "update_keys.json", "model_picks.json", "skydive/trace.html"]
+freefall = ["tested_models.json", "update_keys.json", "model_picks.json", "stardive/trace.html"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

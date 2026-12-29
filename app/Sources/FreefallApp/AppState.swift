@@ -247,7 +247,6 @@ final class AppState: ObservableObject {
             if mode != oldValue {
                 if singlePlatform { cancelCaptureInput() }
                 endDoubaoLive()
-                clearAwaitingTarget()
                 lastFailedRequest = nil
             }
             if mode != oldValue, let active = session {
@@ -344,8 +343,12 @@ final class AppState: ObservableObject {
     @Published var speed: Double { didSet { defaults.set(speed, forKey: "speed") } }
     @Published var letModelSeeFreefall: Bool {
         didSet {
+            if edition == .official {
+                if letModelSeeFreefall { letModelSeeFreefall = false }
+                return
+            }
             defaults.set(letModelSeeFreefall, forKey: "seeFreefall")
-            if captureMode == .screen && oldValue != letModelSeeFreefall {
+            if oldValue != letModelSeeFreefall {
                 if session == nil { refreshTestScope() }
                 else { captureChanged(true) }
             }
@@ -358,63 +361,73 @@ final class AppState: ObservableObject {
     }
     @Published var drawingsVisible: Bool {
         didSet {
+            if edition == .official {
+                if drawingsVisible { drawingsVisible = false }
+                return
+            }
             defaults.set(drawingsVisible, forKey: "drawingsVisible")
             overlay.drawing.setVisibleToModel(drawingsVisible)
             captureChanged(oldValue != drawingsVisible)
         }
     }
     @Published var onboarded: Bool { didSet { if onboarded != oldValue { endDoubaoLive() }; defaults.set(onboarded, forKey: "onboarded") } }
-    /// `screen` (default): the whole display goes to the model. `app`: Private
-    /// mode, only `privateApp`'s windows.
-    @Published var captureMode: CaptureMode {
-        didSet {
-            defaults.set(captureMode.rawValue, forKey: "captureMode")
-            if captureMode == .app { linkedDisplays = nil }
-            if oldValue != captureMode {
-                clearAwaitingTarget(restoreDraft: true)
-                lastFailedRequest = nil
-            }
-            captureChanged(oldValue != captureMode)
-        }
+
+    struct StarterTask: Identifiable, Equatable {
+        let id: String
+        let title: String
+        let prompt: String
     }
-    @Published var privateApp: String {
-        didSet {
-            defaults.set(privateApp, forKey: "privateApp")
-            let changed = oldValue != privateApp && captureMode == .app
-            let resumable = changed ? awaitingTargetRequest : nil
-            if changed {
-                clearAwaitingTarget()
-                lastFailedRequest = nil
-            }
-            captureChanged(changed)
-            if changed, !needsTarget, let request = resumable {
-                resumeAwaitingTarget(request)
-            }
-        }
+
+    static let starterCardsDismissedKey = "stardiveStarterCardsDismissed"
+    static let completedUserTaskCountKey = "stardiveCompletedUserTaskCount"
+
+    static var starterTasks: [StarterTask] {
+        [
+            StarterTask(
+                id: "summarize-screen",
+                title: tr("看懂当前屏幕", "Summarize screen"),
+                prompt: tr("帮我总结当前屏幕里的重点内容，并用三点列出", "Summarize the key points on my current screen in three bullets")
+            ),
+            StarterTask(
+                id: "organize-todos",
+                title: tr("整理待办", "Extract to-dos"),
+                prompt: tr("帮我把当前窗口里的主要信息整理成待办清单，先给我看结果", "Extract the main items from the current window into a to-do list and show me first")
+            ),
+            StarterTask(
+                id: "polish-text",
+                title: tr("润色这段文字", "Polish text"),
+                prompt: tr("帮我检查当前屏幕里这段文字，给出更清晰简练的改写建议", "Review the text currently on screen and suggest a clearer, more concise rewrite")
+            ),
+        ]
+    }
+
+    @Published var starterCardsDismissed: Bool {
+        didSet { defaults.set(starterCardsDismissed, forKey: Self.starterCardsDismissedKey) }
+    }
+    @Published var completedUserTaskCount: Int {
+        didSet { defaults.set(completedUserTaskCount, forKey: Self.completedUserTaskCountKey) }
+    }
+    private var countedCompletedTaskKeys = Set<String>()
+    private var inFlightFunnelStages = Set<String>()
+
+    var showsStarterCards: Bool {
+        guard onboarded, !firstLook, usesRaixis, !starterCardsDismissed,
+              completedUserTaskCount < 3,
+              case .signedIn(let profile) = raixisStatus,
+              profile.onboardingUnlock?.isActive == true || profile.timedCredits > 0,
+              (profile.onboardingUnlock?.totalValidCalls ?? 0) < 3
+        else { return false }
+        return true
+    }
+
+    func dismissStarterCards() {
+        starterCardsDismissed = true
     }
     // Quartz display IDs can change across restarts.
     @Published var sharedDisplayID: UInt32? {
         didSet {
-            if oldValue != sharedDisplayID, linkedDisplays?.foreground != sharedDisplayID { linkedDisplays = nil }
-            captureChanged(oldValue != sharedDisplayID && captureMode == .screen)
+            captureChanged(oldValue != sharedDisplayID)
         }
-    }
-    @Published private(set) var linkedDisplays: LinkedDisplays?
-    @Published private(set) var reviewDisplays = false
-
-    /// One explicit confirmation applies the whole selection and reconnects
-    /// once. Pending input and Live consent never span a change of scope.
-    func selectDisplays(_ layout: DisplayTopology, active: UInt32, references: [UInt32]) {
-        guard captureMode == .screen, layout.roots[active] == active else { return }
-        let next = LinkedDisplays(layout: layout, foreground: active, references: references)
-        guard references.isEmpty || next != nil else { return }
-        let changed = next != linkedDisplays || reviewDisplays || active != sharedDisplayID
-        guard changed else { return }
-        cancelCaptureInput()
-        reviewDisplays = false
-        linkedDisplays = next
-        if sharedDisplayID != active { sharedDisplayID = active }
-        else { captureChanged(true) }
     }
     /// The companies the user accepted in the disclosure (what StarDive
     /// sends, and to whom). Stored as a set, so turning Live on or switching
@@ -425,7 +438,7 @@ final class AppState: ObservableObject {
             if consent != oldValue {
                 refreshTestScope()
                 cancelLiveStart()
-                if (live || session?.hasDrainingLive == true) && (usesSeedRealtime || usesSkydive) && !disclosureAccepted {
+                if (live || session?.hasDrainingLive == true) && (usesSeedRealtime || usesStarDive) && !disclosureAccepted {
                     endLive(notify: true)
                 }
             }
@@ -440,7 +453,7 @@ final class AppState: ObservableObject {
         let recipients = shownRecipients
         let names = recipients.map { name in
             // The consent keys stay distinct for voice and desktop tasks.
-            if name == Disclosure.raixisSkydiveRecipient && recipients.contains("Raixis") {
+            if name == Disclosure.raixisStarDiveRecipient && recipients.contains("Raixis") {
                 return tr("阿里云千问", "Alibaba Cloud Qwen")
             }
             return SeedLanguage.chinese ? Self.recipientLabel(name) : name
@@ -451,7 +464,7 @@ final class AppState: ObservableObject {
         if name == "Raixis" || name == "Raixis (Doubao Seed)" {
             return SeedLanguage.chinese ? "星图锐识" : "Raixis"
         }
-        if name == Disclosure.raixisSkydiveRecipient {
+        if name == Disclosure.raixisStarDiveRecipient {
             return SeedLanguage.chinese ? "锐识（阿里云千问）" : name
         }
         if name == Disclosure.raixisRealtimeRecipient {
@@ -535,7 +548,15 @@ final class AppState: ObservableObject {
         }
     }
     /// Spoken language, ISO 639-1 ("" = detect).
-    @Published var voiceLanguage: String { didSet { defaults.set(voiceLanguage, forKey: "voiceLanguage") } }
+    @Published var voiceLanguage: String {
+        didSet {
+            if edition == .official {
+                if !voiceLanguage.isEmpty { voiceLanguage = "" }
+                return
+            }
+            defaults.set(voiceLanguage, forKey: "voiceLanguage")
+        }
+    }
     /// How much pointer motion counts as "you took control" in Drive and Dry-run.
     @Published var pointerTolerance: PointerTolerance {
         didSet {
@@ -547,6 +568,10 @@ final class AppState: ObservableObject {
     // Spoken replies (Settings > Voice).
     @Published var voiceOn: Bool {
         didSet {
+            if edition == .official {
+                if voiceOn { voiceOn = false }
+                return
+            }
             defaults.set(voiceOn, forKey: "voiceOn")
             speechChanged(wasEnabled: oldValue)
         }
@@ -665,13 +690,21 @@ final class AppState: ObservableObject {
     /// Set on the launch where a saved ⌃Space was changed to ⌃⇧Space.
     @Published var talkMovedNote: String?
     /// The latest answer StarDive gave in words (Copy / Insert).
+    private(set) var answerRevision: UInt64 = 0
+    private(set) var screenFailureNotice = false
     @Published var answer: String? {
         didSet {
+            answerRevision &+= 1
+            screenFailureNotice = false
             if answer == nil && !questionOptions.isEmpty { questionOptions = [] }
         }
     }
     @Published var answerNote: String?
     @Published var questionOptions: [String] = []
+    /// Declarative A2UI-style micro-surfaces (ephemeral island card + top-right pinned widgets).
+    let surfaceStore = SurfaceStore()
+    var onSurfaceActionForTesting: ((UIAction) -> Void)?
+    var onSurfaceInsertForTesting: ((String) -> Void)?
     /// The card holds what went wrong (an error, a lost connection), not an
     /// answer: it says so and offers no Insert.
     @Published var answerIsProblem = false
@@ -687,6 +720,16 @@ final class AppState: ObservableObject {
     }
     private var showingAccessibilityHold: Bool {
         answerIsProblem && problemPane == .privacy && answer == ScreenCapturer.needsAccessibility
+    }
+
+    static func isAccessibilityHoldOverlayLabel(_ text: String) -> Bool {
+        let candidates: Set<String> = [
+            CompanionNotice.fit(CompanionNotice.screenHold(SecureFieldMask.Hold.noAccess.rawValue).short),
+            CompanionNotice.fit(SecureFieldMask.Hold.noAccess.overlayText),
+            CompanionNotice.fit("辅助功能不可用，已暂停共享"),
+            CompanionNotice.fit("Sharing needs Accessibility access."),
+        ]
+        return candidates.contains(text)
     }
 
     var problemDescription: String? {
@@ -763,7 +806,7 @@ final class AppState: ObservableObject {
     }
     @Published var liveDetail: String?
     @Published var reviewingReplay = false
-    @Published private(set) var replay = SkydiveReplay.idle {
+    @Published private(set) var replay = StarDiveReplay.idle {
         didSet { testRun?.changed(from: oldValue, to: replay) }
     }
     @Published private(set) var testRun: LocalTestRun? {
@@ -781,22 +824,22 @@ final class AppState: ObservableObject {
     }
     @Published private(set) var savedTest: URL?
     @Published private(set) var testIssue: String?
-    var testRoot = SkydiveReplay.root
+    var testRoot = StarDiveReplay.root
     var makeTestCapture: @MainActor (LocalTestArchive, @escaping @Sendable (String) -> Void) -> any TestCaptureSource = { archive, issue in
         LocalTestCapture(onPCM: { archive.recordAudio($0) }, onFrame: { archive.recordFrame($0) }, onIssue: issue)
     }
-    var canAccessSkydiveReplay: Bool { edition == .openSource && !usesRaixis }
-    var localSkydive: Bool { canChooseSkydive && usesSkydive && autoStartBrain && BrainLaunch.localEndpoint(brainURL) != nil }
+    var canAccessStarDiveReplay: Bool { edition == .openSource && !usesRaixis }
+    var localStarDive: Bool { canChooseStarDive && usesStarDive && autoStartBrain && BrainLaunch.localEndpoint(brainURL) != nil }
 
-    @MainActor func recordSkydive() {
-        guard localSkydive, onboarded, !firstLook, !canStop, !recordingOrSaving,
+    @MainActor func recordStarDive() {
+        guard localStarDive, onboarded, !firstLook, !canStop, !recordingOrSaving,
               !AppInstallLifecycle.isMoving, !installingUpdate() else { return }
         guard consent.covers(recipients(includeLive: true)) else {
             reviewingReplay = true
             return
         }
         guard testScope != nil else {
-            testIssue = tr("请先确认要录制的一个屏幕或应用。", "Select one display or app to record first.")
+            testIssue = tr("请先确认要录制的一个屏幕。", "Select one screen to record first.")
             return
         }
         if let problem = checkReadiness(for: .spoken) {
@@ -843,7 +886,7 @@ final class AppState: ObservableObject {
                 self.stopTestRecording()
                 return
             }
-            guard self.testRun === run, run.wantsFirstStream, self.localSkydive, self.testScope != nil else { return }
+            guard self.testRun === run, run.wantsFirstStream, self.localStarDive, self.testScope != nil else { return }
             run.wantsFirstStream = false
             if self.setLive(true, silentWhenNoMicrophone: false) == .failed {
                 run.archive.event("issue", detail: "未能开始监听，本机仍在录制")
@@ -876,18 +919,13 @@ final class AppState: ObservableObject {
     @MainActor func finishReplayDisclosure() {
         guard reviewingReplay else { return }
         reviewingReplay = false
-        recordSkydive()
+        recordStarDive()
     }
 
     private func startStream(_ client: ClientSession) {
-        // The shared target can disappear while the local service is connecting.
-        if usesSkydive && needsTarget {
-            endLive(notify: false)
-            return
-        }
-        let recordReplay = testRun != nil && localSkydive
+        let recordReplay = testRun != nil && localStarDive
         if recordReplay {
-            guard disclosureAccepted, client.canRecordSkydive else {
+            guard disclosureAccepted, client.canRecordStarDive else {
                 endLive(notify: false)
                 replay = .unconfirmed
                 testIssue = tr("未能确认本机服务，已停止监听。本机录制继续。", "Could not verify the service. Listening stopped. Local recording continues.")
@@ -1001,7 +1039,10 @@ final class AppState: ObservableObject {
         listeningPaused = true
         pausedByIdleSilence = byIdleSilence
         if live || stopDraining {
-            let discardBeforeStop = live && (!hasActiveTask || !keepTask)
+            // Manual idle mute in StarDive omits discard so the brain can flush and
+            // gate-verify a just-spoken utterance before retiring the muted stream;
+            // silence timeout, hard stops, and non-StarDive streams still discard first.
+            let discardBeforeStop = live && (!keepTask || byIdleSilence || (!hasActiveTask && !usesStarDive))
             endLive(notify: true, keepTask: keepTask, discardAudioFirst: discardBeforeStop)
         }
     }
@@ -1059,25 +1100,25 @@ final class AppState: ObservableObject {
     }
     // Ark used to ignore the saved realtime engine. Give it an explicit opt-in
     // so an old selection from another planner cannot change an existing mic.
-    @Published var skydiveForArk: Bool {
-        willSet { if skydiveForArk != newValue && usesArk { endLiveForProviderChange() } }
+    @Published var stardiveForArk: Bool {
+        willSet { if stardiveForArk != newValue && usesArk { endLiveForProviderChange() } }
         didSet {
-            defaults.set(skydiveForArk, forKey: "skydiveForArk")
-            if skydiveForArk != oldValue { shortcutsChanged?() }
+            defaults.set(stardiveForArk, forKey: "stardiveForArk")
+            if stardiveForArk != oldValue { shortcutsChanged?() }
         }
     }
-    var canChooseSkydive: Bool { edition == .openSource && !usesRaixis && provider != "Demo" }
-    var hostedSkydive: Bool { usesRaixis && raixisStatus.realtimeProvider == LiveProviders.raixisSkydive }
-    var usesSkydive: Bool {
-        if usesRaixis { return hostedSkydive }
+    var canChooseStarDive: Bool { edition == .openSource && !usesRaixis && provider != "Demo" }
+    var hostedStarDive: Bool { usesRaixis && raixisStatus.realtimeProvider == LiveProviders.raixisStarDive }
+    var usesStarDive: Bool {
+        if usesRaixis { return hostedStarDive }
         if edition == .openSource && provider == Bailian.name && !voiceKeptLocal && !voiceStaysLocal { return true }
-        return canChooseSkydive && (usesArk ? skydiveForArk : liveProvider == LiveProviders.qwenDirect)
+        return canChooseStarDive && (usesArk ? stardiveForArk : liveProvider == LiveProviders.qwenDirect)
     }
     /// Official edition and Qwen Multi-step mode rely on hands-free listening
     /// and typing; retire the legacy push-to-talk global shortcut there, while
     /// preserving push-to-talk when an open-source user enables local transcription.
     var usesPushToTalkShortcut: Bool {
-        edition == .openSource && (!usesSkydive || voiceKeptLocal || voiceStaysLocal)
+        edition == .openSource && (!usesStarDive || voiceKeptLocal || voiceStaysLocal)
     }
 
     /// A realtime stream needs its own opt-in. Never inherit it from the clip provider.
@@ -1101,7 +1142,7 @@ final class AppState: ObservableObject {
     }
     var usesSeedRealtime: Bool { hostedVoice || (usesArk && usesDoubaoLive && seedRealtime) }
     var directRealtimeActions: Bool { usesSeedRealtime && !hostedVoice }
-    var usesDoubaoLive: Bool { !usesSkydive && (usesRaixis || doubaoLive) && LiveProviders.isDoubao(providerSpec) }
+    var usesDoubaoLive: Bool { !usesStarDive && (usesRaixis || doubaoLive) && LiveProviders.isDoubao(providerSpec) }
     /// A pasted Live name in the desktop field disables Ark speech. Keep
     /// custom endpoints intact and require an explicit switch to streaming.
     var seedPlannerIssue: CompanionNotice? {
@@ -1134,8 +1175,8 @@ final class AppState: ObservableObject {
     }
 
     var selectedLiveProvider: String {
-        if hostedSkydive { return LiveProviders.raixisSkydive }
-        if usesSkydive { return LiveProviders.qwenDirect }
+        if hostedStarDive { return LiveProviders.raixisStarDive }
+        if usesStarDive { return LiveProviders.qwenDirect }
         if hostedVoice { return LiveProviders.raixisRealtime }
         if usesRaixis { return providerSpec }
         if usesSeedRealtime { return LiveProviders.seedRealtime }
@@ -1145,7 +1186,7 @@ final class AppState: ObservableObject {
     }
     /// Realtime engine spec used for typed commands when Qwen Live / Multi-step
     var textLiveProvider: String? {
-        guard !firstLook, demo != .running, usesSkydive else { return nil }
+        guard !firstLook, demo != .running, usesStarDive else { return nil }
         return selectedLiveProvider
     }
     var usesRaixis: Bool { provider == RaixisAccount.providerName }
@@ -1159,7 +1200,6 @@ final class AppState: ObservableObject {
         case .unchecked, .signedIn: return false
         }
     }
-    var needsTarget: Bool { captureMode == .app ? sharedApp == nil : reviewDisplays }
     @Published var arkFrameReady = false
     @Published var arkCaptureIssue: String? { didSet { if arkCaptureIssue != nil { cancelLiveStart() } } }
     @Published var liveReady = false {
@@ -1171,6 +1211,7 @@ final class AppState: ObservableObject {
     @Published var settingsPane: SettingsView.Pane? = .general
     var showSettings: (SettingsView.Pane) -> Void = { _ in }
     var showHistory: () -> Void = {}
+    var showGuide: () -> Void = {}
     var showFeedback: (UserFeedback.Context) -> Void = { _ in }
     @Published var feedbackContext = UserFeedback.Context(source: .menuBar)
     @Published var feedbackSubmitting = false
@@ -1186,6 +1227,11 @@ final class AppState: ObservableObject {
     var dismissIsland: () -> Void = {}
     var onEscapePause: () -> Void = {}
     var arkPermissionNote: String? { disclosureAccepted ? nil : tr("请先确认画面和语音的数据去向。", "Confirm who receives your screen and voice first.") }
+    var offersReconnect: Bool {
+        if case .unreachable = status { return true }
+        return status == .off || arkCaptureIssue != nil || screenFailureNotice
+    }
+
     func retryArkAccess() {
         if needsScreenPermissionHelp {
             showSettings(.privacy)
@@ -1203,15 +1249,6 @@ final class AppState: ObservableObject {
         overlay.model.answerConfirm(false)
     }
 
-    /// Resolve only the request the person actually saw, using the original
-    /// executor guard for synthetic input and the half-second settling period.
-    func approve(_ displayed: BuddyModel.Confirm, source: BuddyModel.ConfirmSource) {
-        guard source != .program, source != .voice, let current = overlay.model.confirm,
-              current.id == displayed.id, current.start == displayed.start,
-              current.remaining(at: BuddyModel.now) > 0 else { return }
-        overlay.model.answerConfirm(true, source: source)
-    }
-
     var canStop: Bool {
         current != nil || pendingDecision != nil || menuBarActivity.isActive || awaitingLiveStart || live || listening || wantsLive || !pendingText.isEmpty
     }
@@ -1223,7 +1260,7 @@ final class AppState: ObservableObject {
 
     // A task label alone never authorizes an action.
     var decisionHint: String {
-        tr("请在 Agent Island 中核对操作", "Review the request in Agent Island")
+        tr("等你回答", "Waiting for your answer")
     }
 
     func useReplyAsDraft() {
@@ -1243,6 +1280,7 @@ final class AppState: ObservableObject {
         }
         brainSession = nil
         brainReportsTranscriptionOff = false
+        surfaceStore.handleScopeChange()
     }
 
     private var canRestoreDraft: Bool {
@@ -1250,58 +1288,19 @@ final class AppState: ObservableObject {
         draft.isEmpty && !editedWhilePending && (NSApp?.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() != true
     }
 
-    /// A request paused while the user picks a target app in Private mode;
-    /// automatically resumed once `privateApp` is chosen (expires after 60 s).
-    @Published var awaitingTargetRequest: PendingText?
-    private var awaitingTargetTicket = UUID()
     /// Most recent failed or unsent user request in the current scope, for one-click retry.
     @Published var lastFailedRequest: String?
     private var userInitiatedStop = false
 
     var canRetryLastRequest: Bool {
         guard let req = lastFailedRequest, !req.isEmpty else { return false }
-        return status == .connected && !needsTarget && !needsRaixisSignIn && !canStop
+        return status == .connected && !needsRaixisSignIn && !canStop
     }
 
     func retryLastFailedRequest() {
         guard let req = lastFailedRequest, !req.isEmpty else { return }
         lastFailedRequest = nil
         ask(req)
-    }
-
-    func clearAwaitingTarget(restoreDraft: Bool = false) {
-        guard let pending = awaitingTargetRequest else { return }
-        awaitingTargetTicket = UUID()
-        awaitingTargetRequest = nil
-        if restoreDraft, canRestoreDraft, !pending.replay {
-            draft = pending.originalDraft ?? pending.text
-        }
-    }
-
-    func expireAwaitingTarget(_ ticket: UUID) {
-        guard awaitingTargetTicket == ticket, awaitingTargetRequest != nil else { return }
-        clearAwaitingTarget(restoreDraft: true)
-        showProblem(tr("等待选择应用超时，原指令已放回输入框。", "Timed out waiting for an app choice. Your draft was restored."), pane: .privacy)
-    }
-
-    private func resumeAwaitingTarget(_ request: PendingText) {
-        if answerIsProblem && problemPane == .privacy {
-            answer = nil
-            answerIsProblem = false
-            problemPane = nil
-        }
-        barDetail = ""
-        if let session, status == .connected, disclosureAccepted, !usesSeedModel || arkFrameReady || quietSessions {
-            _ = session.sendText(request.text, replay: request.replay,
-                                 liveProvider: request.replay ? nil : textLiveProvider)
-            return
-        }
-        if usesSeedModel && !quietSessions && !firstLook {
-            let ticket = pendingTicket
-            DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in self?.expirePending(ticket) }
-        }
-        pendingText.append(request)
-        if status != .connecting && (status != .connected || !disclosureAccepted) { connect() }
     }
 
     /// A pending request belongs to one sharing scope. An invisible or stalled
@@ -1315,7 +1314,8 @@ final class AppState: ObservableObject {
             }
         }
         pendingText.removeAll()
-        arkCaptureIssue = "等待画面超时，指令未发送。请检查共享窗口后重试。"
+        arkCaptureIssue = tr("等待画面超时，指令未发送。请检查共享屏幕后重试。",
+                             "Timed out waiting for a screen frame. Check the shared screen and try again.")
     }
 
     func cancelCaptureInput(keepingLive: Bool = false) {
@@ -1328,7 +1328,7 @@ final class AppState: ObservableObject {
         reviewingReplay = false
         wantsLive = false
         if (live || session?.hasDrainingLive == true) && !keepingLive {
-            endLive(notify: usesSeedRealtime || usesSkydive, discardAudioFirst: true)
+            endLive(notify: usesSeedRealtime || usesStarDive, discardAudioFirst: true)
         }
         if listening {
             listening = false
@@ -1345,11 +1345,28 @@ final class AppState: ObservableObject {
     func handleEscapePause() {
         let wasVoiceActive = live || awaitingLiveStart || wantsLive
         cancelCaptureInput()
+        surfaceStore.handleEscapeStop()
         if label == .thinking || label == .working { label = .paused }
         if usesUnifiedIsland && wasVoiceActive {
             listeningPaused = true
         }
         onEscapePause()
+    }
+
+    func sendSurfaceAction(_ action: UIAction) {
+        if let hook = onSurfaceActionForTesting {
+            hook(action)
+            return
+        }
+        session?.sendUIAction(action)
+    }
+
+    func sendSurfaceInsert(_ text: String) {
+        if let hook = onSurfaceInsertForTesting {
+            hook(text)
+            return
+        }
+        _ = session?.insertAnswer(text)
     }
     /// One line about the brain: who runs it, or what went wrong, in plain words.
     @Published var brainNote: String?
@@ -1366,7 +1383,20 @@ final class AppState: ObservableObject {
     }
     @Published var raixisSigningOut = false
     private var raixisSignInCancel: (() -> Void)?
-    private var raixisRefreshCancel: (() -> Void)?
+    @Published private var raixisRefreshCancel: (() -> Void)?
+    @Published private var raixisRechargeCancel: (() -> Void)?
+    @Published private(set) var creditRefreshFailed = false
+    var refreshingRaixisAccount: Bool { raixisRefreshCancel != nil }
+    var openingRaixisRecharge: Bool { raixisRechargeCancel != nil }
+    var lowCreditProfile: RaixisAccount.Profile? {
+        guard case .signedIn(let profile) = raixisStatus,
+              profile.hasLowCredits else { return nil }
+        return profile
+    }
+    static let maxVoiceRetries = 5
+    static let taskCreditRefreshInterval: TimeInterval = 15
+    var creditRefreshClock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    private var lastTaskCreditRefreshAt: TimeInterval?
     private var raixisSignOutCancel: (() -> Void)?
     private var raixisOpToken = UUID()
     /// Runs a `stardive` CLI auth subcommand off the main thread; replaced in tests.
@@ -1374,6 +1404,8 @@ final class AppState: ObservableObject {
         arguments, timeout, done in
         AppState.runBrainTool(arguments: arguments, timeout: timeout, done: done)
     }
+    /// Brings StarDive back to the front once browser sign-in succeeds; wired by AppDelegate.
+    var activateAfterRaixisSignIn: () -> Void = {}
     /// Runs `stardive feedback --stdin --json` with a UTF-8 JSON payload on stdin; replaced in tests.
     lazy var runRaixisFeedbackCLI: ([String], Data, TimeInterval, @escaping (Int32?, Data, Data, Bool) -> Void) -> () -> Void = {
         arguments, stdin, timeout, done in
@@ -1477,7 +1509,7 @@ final class AppState: ObservableObject {
             }
             audioWatchLock.withLock {
                 audioSessionRef = session
-                if oldValue !== session, live, usesSkydive, oldValue != nil {
+                if oldValue !== session, live, usesStarDive, oldValue != nil {
                     audioTarget = nil
                     qwenOpeningAudio = nil
                 }
@@ -1485,7 +1517,7 @@ final class AppState: ObservableObject {
             if oldValue !== session, oldValue != nil { replay.disconnected() }
             if oldValue !== session && drainingLiveTask { drainingLiveTask = false }
             if oldValue !== session && brainReportsTranscriptionOff { brainReportsTranscriptionOff = false }
-            if oldValue !== session, live, usesSkydive {
+            if oldValue !== session, live, usesStarDive {
                 // Keep a cold start's first words. A replacement session gets
                 // a clean packet boundary even when the mic never stopped.
                 if session != nil, audioWatchLock.withLock({ qwenOpeningAudio == nil }) {
@@ -1617,28 +1649,38 @@ final class AppState: ObservableObject {
         showBuddy = d.object(forKey: "showBuddy") as? Bool ?? true
         followCursor = d.object(forKey: "followCursor") as? Bool ?? true
         speed = d.object(forKey: "speed") as? Double ?? 0.5
-        letModelSeeFreefall = d.bool(forKey: "seeFreefall")
+        letModelSeeFreefall = edition == .official ? false : d.bool(forKey: "seeFreefall")
         drawingOn = d.object(forKey: "drawingOn") as? Bool ?? true
-        drawingsVisible = d.object(forKey: "drawingsVisible") as? Bool ?? false
+        drawingsVisible = edition == .official ? false : (d.object(forKey: "drawingsVisible") as? Bool ?? false)
         onboarded = d.bool(forKey: "onboarded")
-        captureMode = CaptureMode(rawValue: d.string(forKey: "captureMode") ?? "") ?? .defaultMode
-        privateApp = d.string(forKey: "privateApp") ?? ""
+        starterCardsDismissed = d.bool(forKey: Self.starterCardsDismissedKey)
+        completedUserTaskCount = max(0, d.integer(forKey: Self.completedUserTaskCountKey))
+        // Auto-migrate legacy Private mode settings to single-screen sharing.
+        // Require one-time re-consent when upgrading from single-app Private mode so
+        // full-screen capture never starts silently without user approval.
+        let migratedFromPrivate = d.string(forKey: "captureMode") == "app"
+        if d.object(forKey: "captureMode") != nil { d.removeObject(forKey: "captureMode") }
+        if d.object(forKey: "privateApp") != nil { d.removeObject(forKey: "privateApp") }
+        if migratedFromPrivate {
+            d.removeObject(forKey: "disclosureRecipients")
+            d.removeObject(forKey: "disclosureAccepted")
+        }
         consent = Disclosure.Consent()
         speechModel = edition == .official ? "" : (LocalSpeechModel.named(d.string(forKey: "speechModel"))?.id ?? "")
         idlePauseMinutes = d.object(forKey: "idlePauseMinutes") != nil
             ? Self.normalizedIdlePauseMinutes(d.integer(forKey: "idlePauseMinutes"))
             : Self.defaultIdlePauseMinutes
         liveProvider = LiveProviders.forApp(d.string(forKey: "liveProvider"), edition: edition)
-        skydiveForArk = d.bool(forKey: "skydiveForArk")
+        stardiveForArk = d.bool(forKey: "stardiveForArk")
         realtimeOnWake = d.string(forKey: "realtimeOnWake")
         seedRealtime = edition.allows(providerName: Doubao.name) ? d.bool(forKey: "seedRealtime") : false
         doubaoLive = d.object(forKey: "doubaoLive") as? Bool ?? (initialProvider == RaixisAccount.providerName)
         autoStartBrain = edition == .official || (d.object(forKey: "autoStartBrain") as? Bool ?? true)
         updateDaily = d.bool(forKey: "updateDailyCheck")  // off unless turned on
         voiceLocal = edition == .official ? false : d.bool(forKey: "voiceLocal")
-        voiceLanguage = d.string(forKey: "voiceLanguage") ?? ""
+        voiceLanguage = edition == .official ? "" : (d.string(forKey: "voiceLanguage") ?? "")
         // Answers are written on screen; speaking them is opt-in (off until turned on).
-        voiceOn = d.object(forKey: "voiceOn") as? Bool ?? false
+        voiceOn = edition == .official ? false : (d.object(forKey: "voiceOn") as? Bool ?? false)
         let storedEngine = SpeechSettings.Engine(rawValue: d.string(forKey: "voiceEngine") ?? "") ?? .system  // cloud is opt-in
         voiceEngine = (!edition.supportsOpenAI && storedEngine == .openai) ? .system : storedEngine
         voiceName = d.string(forKey: "voiceName") ?? ""
@@ -1666,6 +1708,12 @@ final class AppState: ObservableObject {
             }
         overlay.drawing.setVisibleToModel(drawingsVisible)
         if !drawingOn { overlay.drawing.store.setPaused(true) }
+        surfaceStore.onAction = { [weak self] action in
+            self?.sendSurfaceAction(action)
+        }
+        surfaceStore.onInsertText = { [weak self] text in
+            self?.sendSurfaceInsert(text)
+        }
     }
 
     /// macOS's own shortcut table and enabled keyboards (read-only preferences).
@@ -1691,7 +1739,8 @@ final class AppState: ObservableObject {
     var brainArguments: [String] {
         let local = edition == .official ? false : voiceLocal
         let model = edition == .official ? "" : speechModel
-        let args = BrainLaunch.Voice(local: local, language: voiceLanguage, model: model).serveArguments
+        let language = edition == .official ? "" : voiceLanguage
+        let args = BrainLaunch.Voice(local: local, language: language, model: model).serveArguments
         return (selfTestDemo || firstLook) ? args + ["--self-test"] : args
     }
 
@@ -1885,7 +1934,7 @@ final class AppState: ObservableObject {
     }
 
     var disclosureText: String {
-        if hostedSkydive && !voiceStaysLocal && shownRecipients.contains(Disclosure.raixisSkydiveRecipient) {
+        if hostedStarDive && !voiceStaysLocal && shownRecipients.contains(Disclosure.raixisStarDiveRecipient) {
             return liveAudioNote + tr("桌面任务所需的控件文字、指令和操作结果也会经锐识转发。",
                                       " Raixis also relays control text, instructions and action results.")
                 + (companion.memoryEnabled ? tr("近期任务和偏好摘要会随规划请求发送。", " Planning includes recent tasks and preferences.") : "")
@@ -1917,19 +1966,13 @@ final class AppState: ObservableObject {
         return Disclosure.firstRun(recipients: shownRecipients, voiceLocal: voiceStaysLocal, memoryOn: companion.memoryEnabled)
     }
 
-    /// The app Private mode shares, nil when none is picked.
-    var sharedApp: String? {
-        let name = privateApp.trimmingCharacters(in: .whitespacesAndNewlines)
-        return name.isEmpty ? nil : name
-    }
-
     var menuBarActivity: MenuBarActivity {
         let effective = (drainingLiveTask && (label == .idle || label == .listening)) ? .working : label
         return MenuBarActivity(label: status == .connected ? effective : .idle, microphoneOpen: listening || live)
     }
 
     func observeMenuBar(_ changed: @escaping () -> Void) -> AnyCancellable {
-        $status.combineLatest($live, $captureMode, $privateApp)
+        $status.combineLatest($live, $sharedDisplayID)
             .combineLatest($label, $listening, $drainingLiveTask)
             .combineLatest($audioWarningShowing.removeDuplicates())
             .sink { _ in changed() }
@@ -1962,10 +2005,6 @@ final class AppState: ObservableObject {
     var menuBarText: (title: String, detail: String) { menuBarText(recipients: recipients) }
 
     func menuBarText(recipients resolve: (Bool) -> [String]) -> (title: String, detail: String) {
-        if captureMode == .screen, reviewDisplays {
-            return (tr("共享已暂停", "Sharing paused"), tr("请重新确认共享显示器", "Review the shared displays"))
-        }
-        if SeedLanguage.chinese, needsTarget { return ("未选择共享应用", "请选择要共享的应用") }
         let names = resolve(live)
         let active = menuBarActivity.isActive
         if SeedLanguage.chinese {
@@ -1975,45 +2014,38 @@ final class AppState: ObservableObject {
             if target.isEmpty {
                 title = "仅限本机"
             } else {
-                let source = captureMode == .screen ? "屏幕" : (sharedApp ?? "")
-                title = active ? "\(source) → \(target)" : "请求时发送给\(target)"
+                title = active ? "屏幕 → \(target)" : "请求时发送给\(target)"
             }
             if names.isEmpty { return (title, "\(scope)，仅在本机处理") }
             let when = active ? "正在发送给" : "请求时发送给"
             let detail = "\(scope)，\(when)\(target)" + (voiceStaysLocal ? "。语音留在本机" : "")
             return (title, detail)
         }
-        let title = Disclosure.menuBarTitle(capture: captureMode, targetApp: sharedApp, recipients: names, active: active)
-        let detail = Disclosure.indicator(capture: captureMode, targetApp: sharedApp, recipients: names,
-                                          active: active, voiceLocal: voiceStaysLocal)
-        return (title, linkedDisplays == nil ? detail : "\(sharingScope) · \(detail)")
-    }
-
-    /// Apps Private mode can share: running apps with a Dock icon, not StarDive.
-    static func shareableApps() -> [String] {
-        let own = ProcessInfo.processInfo.processIdentifier
-        let names = NSWorkspace.shared.runningApplications
-            .filter { $0.activationPolicy == .regular && $0.processIdentifier != own }
-            .compactMap(\.localizedName)
-        return Array(Set(names)).sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+        let title = Disclosure.menuBarTitle(recipients: names, active: active)
+        let detail = Disclosure.indicator(recipients: names, active: active, voiceLocal: voiceStaysLocal)
+        return (title, detail)
     }
 
     /// A capture change takes effect on a fresh session.
     func captureChanged(_ changed: Bool) {
         guard changed else { return }
         refreshTestScope()
-        if singlePlatform || usesSkydive { cancelCaptureInput() }
+        if singlePlatform || usesStarDive { cancelCaptureInput() }
         endDoubaoLive()
         guard session != nil || (usesSeedModel && onboarded && !quietSessions) else { return }
         connect()
     }
 
-    func acceptDisclosure() {
+    func acceptDisclosure(connectIfNeeded: Bool = true) {
         let wanted = needsDisclosure  // something tried to connect before
         let liveWanted = wantsLive
         consent.accept(shownRecipients)
         needsDisclosure = false
         wantsLive = false
+        guard connectIfNeeded else { return }
+        if !firstLook && demo != .running {
+            reportActivationFunnel("share_selected", mode: mode.rawValue)
+        }
         if liveWanted {
             setLive(true)  // connects too when needed
         } else if wanted || !pendingText.isEmpty || demo == .running {
@@ -2047,10 +2079,10 @@ final class AppState: ObservableObject {
     }
 
     var keyAccountsForBrain: [String] {
-        if usesArk && !usesSkydive && !usesDoubaoLive && seedRealtime { return [Doubao.key] }
+        if usesArk && !usesStarDive && !usesDoubaoLive && seedRealtime { return [Doubao.key] }
         // The fallback Live vendor is not an opt-in to read cloud credentials
         // while using a local planner.
-        if provider == "Local" && !usesSkydive && !automaticIslandVoice && !live && !wantsLive { return [] }
+        if provider == "Local" && !usesStarDive && !automaticIslandVoice && !live && !wantsLive { return [] }
         return BrainLaunch.brainKeyAccounts(provider: provider, liveProvider: selectedLiveProvider, edition: edition)
             + (usesJev && !usesHostedJev ? [BrainLaunch.jevKey] : [])
     }
@@ -2121,13 +2153,14 @@ final class AppState: ObservableObject {
 
     /// Start the local brain if needed (and allowed), then open the session.
     func connect() {
-        if captureMode == .screen, reviewDisplays, !firstLook { return }
         if usesSeedRealtime && live { endLive(notify: true) }
         cancelLiveStart()
         arkFrameReady = false
         liveReady = false
-        if answerIsProblem && (answer == Self.screenPermissionMessage || answer == Self.screenStoppedMessage ||
+        if answerIsProblem && (screenFailureNotice || answer == Self.screenPermissionMessage || answer == Self.screenStoppedMessage ||
+                               problemPane == .privacy ||
                                (inputProblem?.id == "screen-recording" && inputProblem?.full == answer)) {
+            if barDetail == answer { barDetail = "" }
             answer = nil
             answerIsProblem = false
             inputProblem = nil
@@ -2141,7 +2174,7 @@ final class AppState: ObservableObject {
         retireCurrentSession()
         session?.close()
         session = nil
-        if testRun != nil && live && localSkydive { replay = .connecting }
+        if testRun != nil && live && localStarDive { replay = .connecting }
         else if replay == .connecting { replay.disconnected() }
         reportedPlanner = nil
         brainReportsVoiceLocal = nil  // the next brain says for itself
@@ -2167,7 +2200,7 @@ final class AppState: ObservableObject {
             return
         }
         if usesSeedModel && !quietSessions && !firstLook && onboarded {
-            if needsTarget || needsRaixisSignIn {
+            if needsRaixisSignIn {
                 status = .off
                 endLiveWithoutSession()
                 return
@@ -2343,7 +2376,7 @@ final class AppState: ObservableObject {
 
     // The service negotiates direct streaming at session creation, before live.start.
     func configureLiveCapabilities(_ config: inout SessionConfig) {
-        config.seedDirect = !usesRaixis || hostedSkydive
+        config.seedDirect = !usesRaixis || hostedStarDive
         config.seedJev = usesJev
     }
 
@@ -2373,6 +2406,7 @@ final class AppState: ObservableObject {
         configureLiveCapabilities(&cfg)
         cfg.confirmCountdown = confirmationWait
         cfg.pointerTolerance = pointerTolerance
+        cfg.takeoverCooldownSeconds = 0.45
         cfg.drawingsVisible = drawingsVisible
         overlay.drawing.setVisibleToModel(drawingsVisible)
         cfg.speakLive = liveVoice
@@ -2413,14 +2447,17 @@ final class AppState: ObservableObject {
         arkFrameReady = false
         arkCaptureIssue = reason == .permission ? ScreenCapturer.needsScreenRecording : ScreenCapturer.sharingStopped
         barDetail = message
+        // Keep recovery available without opening a settings window over the task.
         showProblem(message, pane: .privacy)
-        // Discovery can be refused asynchronously after the launch check.
-        if interruptedSession && reason == .permission { showSettings(.privacy) }
     }
 
     /// What the app does with a session's events. Separate from opening it,
     /// so tests can drive a session that never connects anywhere.
     func wire(_ s: ClientSession) {
+        s.events.userTextSent = { [weak self, weak s] in
+            guard let self, let s, self.session === s, !self.firstLook, self.demo != .running else { return }
+            self.reportActivationFunnel("first_command_sent", mode: s.config.mode.rawValue)
+        }
         liveConfirmation = nil
         s.confirmCountdown = confirmationWait
         s.events.connected = { [weak self, weak s] created in
@@ -2454,6 +2491,9 @@ final class AppState: ObservableObject {
             let speechVendor = created.stt?.prefix { $0 != ":" }.trimmingCharacters(in: .whitespacesAndNewlines)
             self.brainReportsTranscriptionOff = !self.firstLook && speechVendor?.lowercased() == "off"
             self.rememberedTaskIDs.removeAll()
+            if !self.firstLook && self.demo != .running {
+                self.reportActivationFunnel("share_selected", mode: self.mode.rawValue)
+            }
             if !self.firstLook { self.sendMemory() }  // before any queued request, so its plan gets it
             if !self.usesSeedModel || self.quietSessions || self.firstLook {
                 let queued = self.pendingText
@@ -2488,20 +2528,36 @@ final class AppState: ObservableObject {
             self.status = .unreachable(why)
             self.failPending(why)
             self.cancelCaptureInput()
-            if lost { self.recover(after: why) }
+            if s.inputMonitoringFailed {
+                // Do not let automatic reconnect restart a session without its kill switch.
+                self.reconnectWork?.cancel()
+                self.reconnectAttempt = 0
+                self.session = nil
+                self.status = .off
+                let control = ControlPermission.displayName()
+                self.notify(CompanionNotice(
+                    short: tr("输入监控中断，已停止操作", "Input monitoring lost. Task stopped."),
+                    full: tr("已停止操作和收音。请在系统设置中检查 StarDive 的「输入监控」和「\(control)」权限，然后重新连接并发出指令。",
+                             "Control and listening stopped. Check Input Monitoring and \(control) for StarDive in System Settings, then reconnect and send your request again.")
+                ), state: .error, pane: .privacy)
+            } else if lost {
+                self.recover(after: why)
+            }
         }
         s.events.frame = { [weak self, weak s] _ in
             guard let self, let s, self.session === s else { return }
             // A grant can precede working AX reads. Wait for an actual frame
             // from this session, even after the first frame or outside Ark.
-            if self.showingAccessibilityHold, s.config.captureEnabled, s.lastScreenFrameAt != nil {
-                self.answer = nil
-                self.answerIsProblem = false
-                self.problemPane = nil
-                if self.inputProblem?.id == "accessibility" { self.inputProblem = nil }
+            if s.config.captureEnabled, s.lastScreenFrameAt != nil {
+                if self.showingAccessibilityHold {
+                    self.answer = nil
+                    self.answerIsProblem = false
+                    self.problemPane = nil
+                    if self.inputProblem?.id == "accessibility" { self.inputProblem = nil }
+                }
                 let model = self.overlay.model
                 if model.state == .error, model.confirm == nil,
-                   model.labelText == CompanionNotice.fit(SecureFieldMask.Hold.noAccess.overlayText) {
+                   Self.isAccessibilityHoldOverlayLabel(model.labelText) {
                     model.set(state: self.live ? .listening : .idle)
                 }
             }
@@ -2522,20 +2578,16 @@ final class AppState: ObservableObject {
             requests.forEach { s.sendText($0.text, replay: $0.replay,
                                           liveProvider: $0.replay ? nil : self.textLiveProvider) }
         }
-        s.events.willMoveCapture = { [weak self, weak s] in
-            guard let self, let s, self.session === s else { return }
-            self.cancelCaptureInput()
-            self.arkFrameReady = false
-            self.barDetail = "窗口已跨屏，上次任务已停止。请核对新画面后再下达指令。"
-        }
         s.events.captureInterrupted = { [weak self, weak s] reason in
             guard let self, let s, self.session === s else { return }
             self.pauseForScreenAccess(reason)
         }
         s.events.sharingEnded = { [weak self, weak s] reason in
             guard let self, let s, self.session === s else { return }
-            self.linkedDisplays = nil
-            self.reviewDisplays = true
+            // Keep unsent text editable without replaying it into a new scope.
+            if self.canRestoreDraft, let unsent = self.pendingText.first(where: { !$0.replay }) {
+                self.draft = unsent.originalDraft ?? unsent.text
+            }
             self.refreshTestScope()
             if reason == "screen_recording" || reason == "sharing_stopped" {
                 self.pauseForScreenAccess(reason == "screen_recording" ? .permission : .stopped)
@@ -2546,22 +2598,9 @@ final class AppState: ObservableObject {
             self.cancelCaptureInput()
             self.arkFrameReady = false
             self.status = .off
-            self.barDetail = reason == "display_handshake"
-                ? tr("多屏联动需要新版内置服务。请检查设置后重新选择。", "Use the updated built-in service, then select displays again.")
-                : tr("显示器布局已变化或采集已中断。请在隐私设置中重新确认共享范围。",
-                     "The display layout changed or capture stopped. Review sharing in Privacy.")
+            self.barDetail = tr("显示器布局已变化或采集已中断。请在隐私设置中重新确认要共享的屏幕。",
+                                "The display layout changed or capture stopped. Choose a screen to share in Privacy.")
             self.showProblem(self.barDetail, pane: .privacy)
-        }
-        s.events.displayMatches = { [weak self, weak s] ids in
-            guard let self, let s, self.session === s, let selection = self.linkedDisplays else { return }
-            let names = ids.compactMap { id in selection.sources.firstIndex(of: id).map { String($0 + 1) } }
-            if names.count > 1 {
-                self.barDetail = tr("多块屏幕匹配，请指定屏号（\(names.joined(separator: "、"))）",
-                                    "Multiple matches. Specify a screen (\(names.joined(separator: ", "))).")
-            } else if let n = names.first, ids.first != selection.foreground {
-                self.barDetail = tr("第 \(n) 屏是只读参考屏。如需操作，请在隐私设置中切换操作屏。",
-                                    "Screen \(n) is read-only. Change the input screen in Privacy to act there.")
-            }
         }
         s.events.stopTaskRequested = { [weak self, weak s] in
             guard let self, let s, self.session === s else { return }
@@ -2573,7 +2612,7 @@ final class AppState: ObservableObject {
             guard let self, let s, self.session === s else { return }
             self.handleEscapePause()
         }
-        s.events.skydiveStopped = { [weak self, weak s] in
+        s.events.stardiveStopped = { [weak self, weak s] in
             guard let self, let s, self.session === s, case .closing = self.replay else { return }
             self.replay.stop(waitForReply: false)
         }
@@ -2592,9 +2631,9 @@ final class AppState: ObservableObject {
         s.events.liveState = { [weak self, weak s] l in
             guard let self, let s, self.session === s else { return }
             let wasReady = self.liveReady
-            let matched = l.on && self.live && (!(self.usesDoubaoLive || self.usesSkydive) || l.provider == self.selectedLiveProvider)
+            let matched = l.on && self.live && (!(self.usesDoubaoLive || self.usesStarDive) || l.provider == self.selectedLiveProvider)
             self.liveReady = matched
-            if self.live && self.usesSkydive {
+            if self.live && self.usesStarDive {
                 self.audioWatchLock.withLock {
                     self.streamGeneration &+= 1
                     if matched {
@@ -2620,8 +2659,8 @@ final class AppState: ObservableObject {
                 self.doubaoAudioSession = matched ? s : nil
                 self.audioWatchLock.unlock()
             }
-            if matched && self.usesSkydive {
-                if self.localSkydive, self.replay == .requested {
+            if matched && self.usesStarDive {
+                if self.localStarDive, self.replay == .requested {
                     self.replay.acknowledge(l.replay_id)
                     if self.replay == .unconfirmed {
                         self.testIssue = tr("本机服务未确认模型记录，原音与画面仍在本机录制。", "No model trace confirmed. Local audio and screen recording continues.")
@@ -2640,13 +2679,14 @@ final class AppState: ObservableObject {
                 self.liveDetail = l.error ?? l.provider.map { "\($0.split(separator: ":").last ?? "")，\(Int((l.fps ?? 1).rounded())) fps" }
             }
             if !l.on && self.live {
+                let exhausted = self.voiceRetryCount >= Self.maxVoiceRetries
                 if self.retryLiveStream(l, client: s, wasReady: wasReady) { return }
-                let startup = !wasReady && !self.usesDoubaoLive && !self.hostedSkydive && l.provider == self.selectedLiveProvider
+                let startup = (!wasReady || exhausted) && !self.usesDoubaoLive && !self.hostedStarDive && l.provider == self.selectedLiveProvider
                 self.endLive(notify: false, startupError: startup ? l.error : nil)
                 // Account streams and Doubao clips report refusals under Voice.
-                if self.usesDoubaoLive || self.hostedSkydive, let reason = l.error, !reason.isEmpty {
+                if self.usesDoubaoLive || self.hostedStarDive, let reason = l.error, !reason.isEmpty {
                     let short = self.usesRaixis ? tr("连续语音已关闭", "Hands-free voice is off") : "Doubao Live is off"
-                    let full = self.hostedSkydive ? Self.localizeLiveError(reason) : reason
+                    let full = self.hostedStarDive ? Self.localizeLiveError(reason) : reason
                     self.notify(CompanionNotice(short: short, full: full), state: .error, pane: .voice)
                 }
             } else if !l.on && !self.live, let reason = l.error?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty {
@@ -2688,22 +2728,37 @@ final class AppState: ObservableObject {
                 self.answerIsProblem = false
             } else { self.showAnswer(text) }
         }
-        // Live text is cumulative. Keep it visible on the island even when
+        s.events.uiSurface = { [weak self, weak s] surface in
+            guard let self, let s, self.session === s else { return }
+            self.surfaceStore.apply(surface)
+        }
+        s.events.uiSurfaceClose = { [weak self, weak s] close in
+            guard let self, let s, self.session === s else { return }
+            self.surfaceStore.close(close)
+        }
+        // Live text is cumulative. Keep it visible in the answer card even when
         // playback is disabled or the mic was paused while a task finishes,
         // without starting a second system voice.
         var partialReply: String?
+        var pendingLiveVoiceTurn = false
         s.events.liveTranscript = { [weak self, weak s] line in
             guard let self, let s, self.session === s else { return }
             let listeningReady = self.live && self.liveReady
             if listeningReady { self.noteIdleVoiceActivity(force: true) }
-            guard (self.usesSeedRealtime || self.usesSkydive), !self.answerIsProblem else { return }
+            if line.role == "user", listeningReady, line.final == true, line.after_reply != true,
+               !self.firstLook, self.demo != .running {
+                self.reportActivationFunnel("first_command_sent", mode: self.mode.rawValue)
+                if self.usesStarDive { pendingLiveVoiceTurn = true }
+            }
+            guard (self.usesSeedRealtime || self.usesStarDive), !self.answerIsProblem else { return }
             if line.role == "user" {
                 guard listeningReady else { return }
-                if (self.hostedVoice || self.usesSkydive), line.final == true, line.after_reply != true {
+                if (self.hostedVoice || self.usesStarDive), line.final == true, line.after_reply != true {
                     partialReply = nil
                     if line.acting != true { self.clearTaskFeedback() }
                     self.answer = nil
                     self.questionOptions = []
+                    self.surfaceStore.dismissEphemeral()
                     if self.turnProgress == .question { self.progress(.thinking) }
                 }
                 return
@@ -2712,15 +2767,24 @@ final class AppState: ObservableObject {
             let isQuestion = line.kind == "question"
             self.showAnswer(line.text, question: isQuestion, options: line.options ?? [])
             partialReply = line.final == true ? nil : self.answer
+            if line.final == true, !isQuestion, self.usesStarDive, pendingLiveVoiceTurn,
+               !self.firstLook, self.demo != .running {
+                pendingLiveVoiceTurn = false
+                self.recordCompletedUserInteraction()
+            }
         }
         s.events.liveActivity = { [weak self, weak s] activity in
             guard let self, let s, self.session === s, self.live else { return }
             if self.liveReady { self.noteIdleVoiceActivity(force: true) }
             if activity.who == "user" {
-                if activity.active || self.usesSkydive {
+                if !activity.active, activity.manual_input != true, !self.firstLook, self.demo != .running {
+                    self.reportActivationFunnel("first_command_sent", mode: self.mode.rawValue)
+                    if self.usesStarDive { pendingLiveVoiceTurn = true }
+                }
+                if activity.active || self.usesStarDive {
                     if self.liveConfirmation == .unconfirmed { self.liveConfirmation = nil }
                     if !self.questionOptions.isEmpty { self.questionOptions = [] }
-                    if self.usesSkydive && !self.answerIsProblem {
+                    if self.usesStarDive && !self.answerIsProblem {
                         if !activity.active { self.clearTaskFeedback() }
                         partialReply = nil
                         self.answer = nil
@@ -2730,7 +2794,7 @@ final class AppState: ObservableObject {
                     }
                 }
             }
-            guard self.usesSeedModel && !self.usesSkydive else { return }
+            guard self.usesSeedModel && !self.usesStarDive else { return }
             if self.usesSeedRealtime && activity.who == "agent" {
                 if activity.interrupted == true, let partialReply, self.answer == partialReply, !self.answerIsProblem {
                     self.answer = nil
@@ -2765,6 +2829,11 @@ final class AppState: ObservableObject {
         s.events.task = { [weak self, weak s] t in
             guard let self, let s, self.session === s else { return }
             self.taskUpdated(t)
+        }
+        s.events.confirmationUnavailable = { [weak self, weak s] in
+            guard let self, let s, self.session === s else { return }
+            self.showAnswer(tr("当前无法通过语音确认，这一步没有执行。请在原应用中手动完成。",
+                               "Voice confirmation is unavailable. This step was skipped. Please complete it in the app."))
         }
         var pending: HistoryDecision?
         s.events.confirmationShown = { [weak self, weak s] request in
@@ -2804,6 +2873,14 @@ final class AppState: ObservableObject {
                 // A server error with the same text must not change it.
                 return
             }
+            if let notice = CompanionNotice.screenFailure(code: e.code, message: e.message) {
+                // A service notice cannot replace a pending approval or local permission card.
+                guard self.overlay.model.confirm == nil, !self.waitingForDecision, !self.answerIsProblem else { return }
+                if self.usesSeedModel { self.barDetail = notice.short }
+                self.showProblem(notice.full, pane: .privacy)
+                self.screenFailureNotice = true
+                return
+            }
             if self.usesSeedModel {
                 if e.code == "capture_start" { self.arkCaptureIssue = e.message }
                 self.barDetail = self.voiceErrorNotice(for: e)?.short ?? e.message
@@ -2841,9 +2918,26 @@ final class AppState: ObservableObject {
         }
     }
 
+    static func isAuthOrCreditError(code: String, message: String) -> Bool {
+        if code == "insufficient_credits" || code == "auth_expired" { return true }
+        let lower = message.lowercased()
+        if CompanionNotice.extractHTTPStatus(from: message) == "402"
+            || CompanionNotice.extractHTTPStatus(from: message) == "401" {
+            return true
+        }
+        return lower.contains("4401") || lower.contains("4402")
+            || lower.contains("insufficient_credits")
+            || message.contains("积分") || message.contains("欠费")
+            || message.contains("登录已过期") || message.contains("重新登录")
+    }
+
     private var taskFeedbackID: UUID?
     private func onSessionError(_ e: ErrorEvent) {
         taskFeedbackID = nil
+        if usesRaixis && raixisStatus.isSignedIn && testRun == nil && Self.isAuthOrCreditError(code: e.code, message: e.message) {
+            lastTaskCreditRefreshAt = creditRefreshClock()
+            refreshRaixisAccount(showError: false)
+        }
         if let text = CompanionNotice.taskFeedback(code: e.code, message: e.message) {
             guard overlay.model.confirm == nil, !waitingForDecision, !answerIsProblem else { return }
             let ticket = UUID()
@@ -2883,29 +2977,10 @@ final class AppState: ObservableObject {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return }
         lastFailedRequest = nil
-        clearAwaitingTarget()
         // Name a missing permission now, instead of sending a request no frame can follow.
         if let problem = checkReadiness(for: .typed) {
             notify(CompanionNotice(short: problem.short, full: problem.full), state: .error)
             return  // the draft stays, so the request can be sent again once it is fixed
-        }
-        if needsTarget {
-            var request = PendingText(text: t, replay: replay)
-            if !replay {
-                if text == draft && text != t { request.originalDraft = text }
-                draft = ""
-                editedWhilePending = false
-            }
-            let ticket = UUID()
-            awaitingTargetTicket = ticket
-            awaitingTargetRequest = request
-            DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self] in self?.expireAwaitingTarget(ticket) }
-            showProblem(
-                tr("请先选择要共享的应用，选定后将自动继续当前指令。", "Choose an app to share first. Your request will continue automatically once selected."),
-                pane: .privacy
-            )
-            showSettings(.privacy)
-            return
         }
         if !replay, textLiveProvider != nil, !consent.covers(recipients(includeLive: true)) {
             needsDisclosure = true
@@ -3000,7 +3075,6 @@ final class AppState: ObservableObject {
     /// recording poster only, no voice and no Keychain read.
     static func withoutCapture(_ base: SessionConfig, drawOnScreen: Bool) -> SessionConfig {
         var cfg = base
-        cfg.linkedDisplays = nil
         cfg.captureEnabled = false
         cfg.blankFrames = true
         cfg.recordInputOnly = true
@@ -3056,7 +3130,6 @@ final class AppState: ObservableObject {
 
     func stop() {
         userInitiatedStop = true
-        clearAwaitingTarget()
         lastFailedRequest = nil
         cancelCaptureInput(keepingLive: true)
         if live || session?.hasDrainingLive == true {
@@ -3083,7 +3156,7 @@ final class AppState: ObservableObject {
     /// that run's generation, so a late callback from an earlier run is ignored.
     private func beginAudioCapture(requiresLive: Bool) {
         let waitForDoubao = requiresLive && usesDoubaoLive
-        let waitForQwen = requiresLive && usesSkydive
+        let waitForQwen = requiresLive && usesStarDive
         let isSeedPTT = usesSeedModel && !requiresLive
         audioWarningShowing = false
         audioWatchLock.lock()
@@ -3300,7 +3373,7 @@ final class AppState: ObservableObject {
     }
 
     var liveAudioNote: String {
-        if hostedSkydive {
+        if hostedStarDive {
             return tr("唤起小岛后，锐识会向阿里云千问实时转发麦克风声音和共享画面。点「暂停聆听」或连按两次 Esc 关麦。停止任务后仍会保持聆听。",
                       "Summoning the island streams microphone audio and the shared view through Raixis to Alibaba Cloud Qwen. Choose Pause listening or press Esc twice to mute. Stopping a task keeps listening on.")
         }
@@ -3316,14 +3389,14 @@ final class AppState: ObservableObject {
     /// or keep speech local even when both app settings are off.
     var doubaoLiveRefusal: CompanionNotice? {
         if let issue = seedPlannerIssue { return issue }
-        if usesSkydive && !hostedSkydive { return nil }
+        if usesStarDive && !hostedStarDive { return nil }
         if usesArk && doubaoLive && seedRealtime,
            !LiveProviders.isDoubao(providerSpec) || (status == .connected && reportedPlanner != providerSpec) {
             return CompanionNotice(short: tr("豆包实时音视频已关闭", "Doubao Live is off"),
                 full: tr("豆包实时音视频需要服务确认使用所选方舟桌面模型。",
                          "Doubao Voice requires the service to confirm the selected Ark planner."))
         }
-        guard usesDoubaoLive || hostedSkydive else { return nil }
+        guard usesDoubaoLive || hostedStarDive else { return nil }
         if status == .connected, let reportedPlanner, reportedPlanner != providerSpec {
             if usesRaixis {
                 return CompanionNotice(short: tr("连续语音已关闭", "Hands-free voice is off"),
@@ -3383,7 +3456,7 @@ final class AppState: ObservableObject {
         cancelLiveStart()
         // Never switch an open mic into or out of the clip route on a settings change.
         let nextIsRaixisLive = next?.lowercased().hasPrefix("raixis:") == true && LiveProviders.isDoubao(next)
-        guard usesDoubaoLive || hostedSkydive || ((doubaoLive || nextIsRaixisLive) && LiveProviders.isDoubao(next)) else { return }
+        guard usesDoubaoLive || hostedStarDive || ((doubaoLive || nextIsRaixisLive) && LiveProviders.isDoubao(next)) else { return }
         wantsLive = false
         if live || session?.hasDrainingLive == true { endLive(notify: true) }
     }
@@ -3451,7 +3524,6 @@ final class AppState: ObservableObject {
             return false
         }
         if let refusal = doubaoLiveRefusal { notify(refusal, state: .error, pane: .voice); return true }
-        guard !needsTarget else { showSettings(.privacy); return true }
         guard consent.covers(recipients(includeLive: true)) else {
             needsDisclosure = true
             showDisclosure()
@@ -3487,7 +3559,7 @@ final class AppState: ObservableObject {
         guard audioClock() < deadline else { expireLiveStart(); return }
         guard status == .connected, !usesSeedModel || arkFrameReady else { return }
         cancelLiveStart()
-        guard canInvokeLive, !needsTarget, arkCaptureIssue == nil,
+        guard canInvokeLive, arkCaptureIssue == nil,
               consent.covers(recipients(includeLive: true)) else { return }
         if setLive(true, silentWhenNoMicrophone: true) == .noInputDevice {
             fallbackToTypingForMissingMicrophone?()
@@ -3528,17 +3600,12 @@ final class AppState: ObservableObject {
             showDisclosure()
             return .failed
         }
-        if usesSkydive && needsTarget && !quietSessions {
-            showSettings(.privacy)
-            return .failed
-        }
-        if (usesSkydive || usesDoubaoLive || automaticIslandVoice) && onboarded, let problem = checkReadiness(for: .spoken) {
+        if (usesStarDive || usesDoubaoLive || automaticIslandVoice) && onboarded, let problem = checkReadiness(for: .spoken) {
             notify(CompanionNotice(short: problem.short, full: problem.full), state: .error)
             return .failed
         }
-        if usesSeedModel && !usesSkydive && onboarded && !quietSessions && (status != .connected || !arkFrameReady) {
-            if needsTarget { showSettings(.privacy) }
-            else if status != .connecting && status != .connected { connect() }
+        if usesSeedModel && !usesStarDive && onboarded && !quietSessions && (status != .connected || !arkFrameReady) {
+            if status != .connecting && status != .connected { connect() }
             barDetail = "画面就绪后，请再次开启麦克风。"
             showProblem(barDetail)
             return .failed
@@ -3563,7 +3630,7 @@ final class AppState: ObservableObject {
             startStream(session)
         } else if status != .connecting {
             connect()
-        } else if testRun != nil && localSkydive {
+        } else if testRun != nil && localStarDive {
             replay = .connecting
         }
         if !live { return .failed }
@@ -3598,8 +3665,8 @@ final class AppState: ObservableObject {
             "模型不可用", "模型不存在", "请求过于频繁", "并发超限",
             "api_key", "api key", "invalidapikey", "invalid_api_key", "unauthorized", "forbidden",
             "not signed in", "insufficient", "arrearage", "throttling", "rate_limit", "ratelimit",
-            "datainspection", "content_filter", "modelnotfound", "invalid_model", "invalidparameter",
-            "4400", "4401", "4402", "4403", "4429", "4510",
+            "data_inspection", "datainspection", "content_filter", "modelnotfound", "invalid_model", "invalidparameter",
+            "4400", "4401", "4402", "4403", "4422", "4429", "4510",
         ]
         if nonRetryable.contains(where: { lower.contains($0) }) { return false }
         if let code = CompanionNotice.extractHTTPStatus(from: trimmed) {
@@ -3619,13 +3686,14 @@ final class AppState: ObservableObject {
     /// realtime stream (Qwen Live or Seed-Realtime). A retry reuses the desktop
     /// session and never replays audio captured while disconnected.
     private func retryLiveStream(_ state: LiveState, client: ClientSession, wasReady: Bool) -> Bool {
-        guard usesSeedRealtime || usesSkydive, state.provider == selectedLiveProvider,
+        guard usesSeedRealtime || usesStarDive, state.provider == selectedLiveProvider,
               let reason = state.error, wasReady || voiceRetryCount > 0,
               Self.isTransientLiveError(reason) else { return false }
         if let connectedSince, audioClock() - connectedSince >= 30 { voiceRetryCount = 0 }
         connectedSince = nil
+        guard voiceRetryCount < Self.maxVoiceRetries else { return false }
         voiceRetry?.cancel()
-        voiceRetryCount = min(voiceRetryCount + 1, 6)
+        voiceRetryCount += 1
         let delay = Double(1 << (voiceRetryCount - 1))
         liveDetail = tr("语音连接中断，正在重连", "Reconnecting voice")
         overlay.model.set(state: .idle)
@@ -3634,8 +3702,8 @@ final class AppState: ObservableObject {
             guard let self, let client, self.session === client, self.live,
                   !self.liveReady, self.audioWatchLock.withLock({ self.streamGeneration == ticket }) else { return }
             self.voiceRetry = nil
-            guard self.status == .connected, self.usesSeedRealtime || self.usesSkydive,
-                  self.disclosureAccepted, self.doubaoLiveRefusal == nil, !self.needsTarget,
+            guard self.status == .connected, self.usesSeedRealtime || self.usesStarDive,
+                  self.disclosureAccepted, self.doubaoLiveRefusal == nil,
                   !self.needsRaixisSignIn, self.readPermissions().microphone == .allowed else {
                 self.endLive(notify: false)
                 return
@@ -3689,6 +3757,10 @@ final class AppState: ObservableObject {
         if lower == "live session closed" {
             return "实时语音会话已断开。"
         }
+        if !reason.contains("积分") && !reason.contains("欠费")
+            && (CompanionNotice.extractHTTPStatus(from: reason) == "402" || lower.contains("4402")) {
+            return "锐识积分不足，请充值后恢复监听。"
+        }
         if lower.contains("no qwen api key") || lower.contains("dashscope_api_key") || lower.contains("qwen_api_key") {
             return "请先在「设置 → 模型与语音 → API 密钥」配置千问 API 密钥（DASHSCOPE_API_KEY），再重新开启实时语音。"
         }
@@ -3718,8 +3790,8 @@ final class AppState: ObservableObject {
         if lower.contains("modelnotfound") || lower.contains("model_not_found") || lower.contains("invalid_model") {
             return "所选千问实时模型不可用，请检查模型配置。"
         }
-        if lower.contains("datainspection") || lower.contains("content_filter") {
-            return "当前内容未通过安全审核，请换一种说法重试。"
+        if lower.contains("data_inspection") || lower.contains("datainspection") || lower.contains("content_filter") || lower.contains("4422") {
+            return "当前画面或内容未通过安全审核，请切换窗口或换一种说法重试。"
         }
         if lower == "realtime_timeout" {
             return "千问实时响应超时，请稍后重试。"
@@ -3750,8 +3822,7 @@ final class AppState: ObservableObject {
             return
         }
         if usesSeedModel && !quietSessions && (status != .connected || session == nil || !arkFrameReady) {
-            if needsTarget { showSettings(.privacy) }
-            else if status != .connecting && status != .connected { connect() }
+            if status != .connecting && status != .connected { connect() }
             barDetail = "画面尚未就绪，请稍后再按住说话。"
             return
         }
@@ -3800,7 +3871,12 @@ final class AppState: ObservableObject {
             overlay.model.showError(microphoneFailureMessage(failure))
             return
         }
-        session?.endAudio()
+        guard session?.endAudio() == true else {
+            let message = tr("语音传输不完整，请重新按住说话。", "Incomplete audio. Hold to speak again.")
+            overlay.model.showError(message)
+            showProblem(message)
+            return
+        }
         overlay.model.set(state: .thinking)
     }
 
@@ -3817,7 +3893,10 @@ final class AppState: ObservableObject {
 
     @MainActor func selectMicrophoneProfile() {
         let device = resolvedMicrophone
-        micCalibration.select(micUid: device?.uid ?? "default", deviceName: device?.name ?? "")
+        let uid = device?.uid ?? "default"
+        let name = device?.name ?? ""
+        micCalibration.select(micUid: uid, deviceName: name)
+        speakerProfile.select(micUid: uid, deviceName: name)
     }
 
     /// The saved microphone when it is connected; nil = system default.
@@ -3834,9 +3913,15 @@ final class AppState: ObservableObject {
     }
 
     func showAnswer(_ text: String, question: Bool = false, options: [String] = []) {
-        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Older local brains sent authorization as a pair of clickable choices.
+        let legacyConfirmation = question && options == ["允许本次", "取消"]
+        var t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let legacyHint = "可直接说「允许」或点击下方按钮确认。"
+        if legacyConfirmation && t.hasSuffix(legacyHint) {
+            t = t.dropLast(legacyHint.count).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         guard !t.isEmpty, demo != .running, !firstLook else { return }
-        let cleanedOptions: [String] = question
+        let cleanedOptions: [String] = question && !legacyConfirmation
             ? Array(options.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.prefix(4))
             : []
         let wasAnswerQuestion = answerOwnedQuestion || !questionOptions.isEmpty
@@ -3855,7 +3940,7 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// Clickable disambiguation option selected on the island (voice-first fallback).
+    /// Clickable disambiguation option selected in the answer card (voice-first fallback).
     /// Clears immediately so duplicate clicks cannot send the choice twice.
     func chooseQuestionOption(_ option: String) {
         let chosen = option.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3865,11 +3950,20 @@ final class AppState: ObservableObject {
         answerNote = nil
         answerIsProblem = false
         progress(.thinking)
-        if live, usesSkydive, let session, status == .connected, disclosureAccepted {
+        if live, usesStarDive, let session, status == .connected, disclosureAccepted {
             _ = session.sendText(chosen, replay: false, liveProvider: nil)
         } else {
             ask(chosen)
         }
+    }
+
+    // Dismissing a notification must not clear permission, sharing or approval state.
+    func dismissProblemNotice() {
+        guard answerIsProblem else { return }
+        if barDetail == answer { barDetail = "" }
+        answerIsProblem = false
+        answer = nil
+        problemPane = nil
     }
 
     /// What went wrong, in full, in the answer card ("What happened").
@@ -3962,7 +4056,7 @@ final class AppState: ObservableObject {
         sendMemory()
     }
 
-    /// Tracks an offline Clear Memory request so the brain purges fastbrain-memory.sqlite on next connect.
+    /// Tracks an offline Clear Memory request so the brain purges stardive-memory.sqlite on next connect.
     var pendingMemoryClear = false
 
     /// The planner context for the brain: the memory when on, else "".
@@ -3994,6 +4088,14 @@ final class AppState: ObservableObject {
         return true
     }
 
+    @discardableResult
+    func updateMemoryPreference(id: String, text: String) -> Bool {
+        guard memory.updatePreference(id: id, text: text) else { return false }
+        sendMemory()
+        objectWillChange.send()
+        return true
+    }
+
     func removeMemoryPreference(id: String) {
         guard memory.removePreference(id: id) else { return }
         sendMemory()
@@ -4015,7 +4117,7 @@ final class AppState: ObservableObject {
         if t.state == "active" && !wasCurrent {
             clearTaskFeedback()
             questionOptions = []
-            if (hostedVoice || usesSkydive) && t.startedByUser && !answerIsProblem { answer = nil }
+            if (hostedVoice || usesStarDive) && t.startedByUser && !answerIsProblem { answer = nil }
             userInitiatedStop = false
             if turnProgress != .working { progress(.thinking) }
         } else if t.state == "done" && wasCurrent {
@@ -4039,12 +4141,30 @@ final class AppState: ObservableObject {
            rememberedTaskIDs.insert(t.task_id).inserted {
             remember(task: t.title)
         }
+        if t.startedByUser && !firstLook && demo != .running {
+            if t.state == "active" {
+                reportActivationFunnel("first_command_sent", mode: mode.rawValue)
+            } else if t.state == "done" && t.needs_input != true && countedCompletedTaskKeys.insert(key).inserted {
+                recordCompletedUserInteraction()
+            }
+        }
         HistoryStore.shared.save(tasks, session: brainSession)
         demoProgress(t)
     }
 
+    private func recordCompletedUserInteraction() {
+        completedUserTaskCount += 1
+        guard usesRaixis && raixisStatus.isSignedIn && testRun == nil else { return }
+        let now = creditRefreshClock()
+        if completedUserTaskCount <= 3
+            || (lastTaskCreditRefreshAt.map({ now - $0 >= Self.taskCreditRefreshInterval }) ?? true) {
+            lastTaskCreditRefreshAt = now
+            refreshRaixisAccount(showError: false)
+        }
+    }
+
     func commandDone(_ c: WireCommand, _ out: ExecOutcome) {
-        if let run = testRun, localSkydive {
+        if let run = testRun, localStarDive {
             // Never copy typing contents or free-form error messages here.
             let verb = String(c.line.prefix { $0.isLetter || $0 == "_" })
             let label = ["click": "点击", "type": "输入", "open": "打开应用", "scroll": "滚动",
@@ -4076,16 +4196,50 @@ final class AppState: ObservableObject {
 
     // MARK: - Raixis account
 
+    /// Best-effort, locally deduplicated privacy-safe activation funnel report.
+    /// Sends only the allowlisted stage name (`permissions_granted`,
+    /// `share_selected`, `first_command_sent`) and optional coarse mode.
+    func reportActivationFunnel(_ stage: String, mode: String? = nil) {
+        guard usesRaixis,
+              case .signedIn(let profile) = raixisStatus,
+              testRun == nil,
+              demo != .running
+        else { return }
+        let accountKey = (profile.email.isEmpty ? profile.label : profile.email).lowercased()
+        let dedupeKey = "raixisFunnel.\(accountKey).\(stage)"
+        guard !defaults.bool(forKey: dedupeKey),
+              inFlightFunnelStages.insert(dedupeKey).inserted
+        else { return }
+        var args = ["funnel", stage]
+        if let mode, mode == "drive" || mode == "background" {
+            args.append(contentsOf: ["--mode", mode])
+        }
+        args.append("--json")
+        _ = runRaixisCLI(args, 15) { [weak self] code, _, _, timedOut in
+            guard let self else { return }
+            self.inFlightFunnelStages.remove(dedupeKey)
+            if !timedOut && code == 0 {
+                self.defaults.set(true, forKey: dedupeKey)
+            }
+        }
+    }
+
     private func clearJevGateway() {
         let wasHosted = usesHostedJev
         defaults.removeObject(forKey: RaixisAccount.jevPreference)
         if wasHosted { applyBrainSettings() }
     }
 
+    func refreshLowCreditBalance() {
+        guard lowCreditProfile != nil else { return }
+        refreshRaixisAccount()
+    }
+
     /// Checks saved Raixis credentials via `stardive whoami --json`.
     func refreshRaixisAccount(showError: Bool = false) {
         guard raixisStatus != .signingIn, !raixisSigningOut, raixisSignOutCancel == nil else { return }
         if !showError && raixisRefreshCancel != nil { return }
+        creditRefreshFailed = false
         raixisRefreshCancel?()
         raixisRefreshCancel = nil
         let token = UUID()
@@ -4096,13 +4250,18 @@ final class AppState: ObservableObject {
             guard let self, self.raixisOpToken == token else { return }
             self.raixisRefreshCancel = nil
             if let profile = RaixisAccount.Profile.parse(stdout) {
-                let previous = (self.hostedSkydive, self.usesHostedJev)
+                let previous = (self.hostedStarDive, self.usesHostedJev)
                 self.raixisStatus = .signedIn(profile)
                 self.defaults.set(profile.jevAvailable, forKey: RaixisAccount.jevPreference)
-                if previous != (self.hostedSkydive, self.usesHostedJev) { self.applyBrainSettings() }
+                if previous != (self.hostedStarDive, self.usesHostedJev) { self.applyBrainSettings() }
                 return
             }
             let err = RaixisAccount.parseError(stdout) ?? RaixisAccount.parseError(stderr)
+            if self.lowCreditProfile != nil && (timedOut || !RaixisAccount.isNotSignedInError(err)) {
+                // A failed balance lookup does not establish a sign-out or a successful top-up.
+                self.creditRefreshFailed = true
+                return
+            }
             if timedOut {
                 if showError {
                     self.raixisStatus = .failed(tr("查询锐识账号超时，请重试。", "Checking Raixis account timed out. Please try again."))
@@ -4134,6 +4293,7 @@ final class AppState: ObservableObject {
         raixisRefreshCancel = nil
         let token = UUID()
         raixisOpToken = token
+        creditRefreshFailed = false
         raixisStatus = .signingIn
         var finished = false
         let cancel = runRaixisCLI(["login", "--json"], 310) { [weak self] _, stdout, stderr, timedOut in
@@ -4153,6 +4313,9 @@ final class AppState: ObservableObject {
                 if self.onboarded && self.disclosureAccepted && !self.quietSessions
                     && self.session == nil && !self.brainIsRunning() {
                     self.connect()
+                }
+                if self.testRun == nil {
+                    self.activateAfterRaixisSignIn()
                 }
                 return
             }
@@ -4186,6 +4349,31 @@ final class AppState: ObservableObject {
         raixisRefreshCancel = nil
     }
 
+    /// Requests a short-lived one-time web handoff URL via `stardive recharge-url --json`
+    /// so the user lands directly on the StarDive recharge page already signed in; falls
+    /// back silently to `fallback` on any error or timeout.
+    func openRaixisRecharge(fallback: URL) {
+        guard !raixisSigningOut, raixisRechargeCancel == nil else { return }
+        let safeFallback = RaixisAccount.validatedRechargeURL(fallback.absoluteString)
+        var finished = false
+        let cancel = runRaixisCLI(
+            ["recharge-url", "--json", "--fallback-url", safeFallback.absoluteString],
+            5
+        ) { [weak self] code, stdout, _, timedOut in
+            finished = true
+            guard let self else { return }
+            self.raixisRechargeCancel = nil
+            guard !self.raixisSigningOut else { return }
+            let target = (!timedOut && code == 0)
+                ? RaixisAccount.parseRechargeURL(stdout, fallback: safeFallback)
+                : safeFallback
+            _ = self.openExternalURL(target)
+        }
+        if !finished {
+            raixisRechargeCancel = cancel
+        }
+    }
+
     /// Signs out via `stardive logout --json` and stops any active Raixis brain/session/reconnect.
     func signOutRaixis() {
         guard !raixisSigningOut else { return }
@@ -4193,6 +4381,8 @@ final class AppState: ObservableObject {
         raixisSignInCancel = nil
         raixisRefreshCancel?()
         raixisRefreshCancel = nil
+        raixisRechargeCancel?()
+        raixisRechargeCancel = nil
         let token = UUID()
         raixisOpToken = token
         raixisSigningOut = true
@@ -4643,21 +4833,41 @@ final class PermissionsModel: ObservableObject {
             grants = current
         }
     }
-    /// This app's grants as `InputReadiness` reads them (no prompt).
-    static var current: InputReadiness.Permissions {
-        let mic: InputReadiness.Microphone = switch AVCaptureDevice.authorizationStatus(for: .audio) {
+    static func evaluate(
+        screenRecording: Bool,
+        axTrusted: Bool,
+        canPostEvents: Bool,
+        microphone: AVAuthorizationStatus
+    ) -> InputReadiness.Permissions {
+        let mic: InputReadiness.Microphone = switch microphone {
         case .authorized: .allowed
         case .denied: .denied
         case .restricted: .restricted
         default: .notAsked
         }
-        return InputReadiness.Permissions(screenRecording: CGPreflightScreenCaptureAccess(),
-                                          accessibility: AXIsProcessTrusted(), microphone: mic)
+        return InputReadiness.Permissions(
+            screenRecording: screenRecording,
+            accessibility: axTrusted && canPostEvents,
+            microphone: mic
+        )
+    }
+
+    static func isAllGranted(_ permissions: InputReadiness.Permissions) -> Bool {
+        permissions.accessibility && permissions.screenRecording && permissions.microphone == .allowed
+    }
+
+    /// This app's grants as `InputReadiness` reads them (no prompt).
+    static var current: InputReadiness.Permissions {
+        evaluate(
+            screenRecording: CGPreflightScreenCaptureAccess(),
+            axTrusted: AXIsProcessTrusted(),
+            canPostEvents: CGEventPoster.canPost,
+            microphone: AVCaptureDevice.authorizationStatus(for: .audio)
+        )
     }
     /// Accessibility, Screen Recording and Microphone are all allowed (no prompt).
     static var allGranted: Bool {
-        AXIsProcessTrusted() && CGPreflightScreenCaptureAccess()
-            && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+        isAllGranted(current)
     }
     /// A recent frame can spare a repeat prompt. It never changes the reported grant.
     static func shouldRequestScreenRecording(preflight: Bool, lastFrame: Date?, now: Date = Date()) -> Bool {

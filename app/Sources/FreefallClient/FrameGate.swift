@@ -59,15 +59,23 @@ public struct FrameGate {
         grid.withUnsafeBufferPointer { curBuf in
             prev.withUnsafeBufferPointer { prevBuf in
                 guard let cur = curBuf.baseAddress, let old = prevBuf.baseAddress else { return }
-                for i in 0..<grid.count {
-                    let delta = Int(cur[i]) - Int(old[i])
-                    if delta > limit || delta < -limit {
-                        let r = (i / cols) % rows, c = i % cols
-                        if c < minC { minC = c }
-                        if c > maxC { maxC = c }
-                        if r < minR { minR = r }
-                        if r > maxR { maxR = r }
-                    }
+                // The bounding box only needs each row's outermost changes.
+                // Color planes repeat the same row coordinates.
+                for start in stride(from: 0, to: grid.count, by: cols) {
+                    let count = min(cols, grid.count - start)
+                    let a = cur + start, b = old + start
+                    if limit >= 0 && memcmp(a, b, count) == 0 { continue }
+                    var first = 0
+                    while first < count && abs(Int(a[first]) - Int(b[first])) <= limit { first += 1 }
+                    if first == count { continue }
+                    var last = count - 1
+                    while last > first && abs(Int(a[last]) - Int(b[last])) <= limit { last -= 1 }
+                    let r = (start / cols) % rows
+                    minC = min(minC, first)
+                    maxC = max(maxC, last)
+                    minR = min(minR, r)
+                    maxR = max(maxR, r)
+                    if minR == 0 && maxR == rows - 1 && minC == 0 && maxC == cols - 1 { break }
                 }
             }
         }
@@ -95,7 +103,7 @@ public struct FrameGate {
     public mutating func reset() { last = nil }
 }
 
-/// Pure pacing state machine for Skydive 30 fps local sampling.
+/// Pure pacing state machine for StarDive 30 fps local sampling.
 /// Inspects every sampled frame cheaply and decides whether to encode/send now,
 /// record a trailing recapture intent until `minInterval` elapses, or skip.
 public struct FramePacer: Sendable {
@@ -120,10 +128,25 @@ public struct FramePacer: Sendable {
     }
 
     public var minInterval: Double
+    /// Minimum spacing between successive changed frames during post-action
+    /// verification so multi-stage UI transitions upload immediately without
+    /// waiting for cruise `minInterval` (250 ms) while still capping burst rate.
+    /// Kept above backend settle-step (45 ms) so continuous spinners do not
+    /// stretch post-action settle drain to its full cap.
+    public var verificationMinInterval: Double = 0.06
+    /// Maximum duration (seconds) post-action verification stays armed before
+    /// auto-expiring back to cruise pacing if a turn stalls or disconnects.
+    public var verificationWindow: Double = 3.5
     private var changeBoundary: Boundary?
     private var actionBoundary: Boundary?
+    /// Armed when a real action completes and kept active across unchanged quiet
+    /// proof frames so the real UI repaint immediately emits `.sendNow`.
+    private var verificationBoundary: Boundary?
+    private var verificationExpiresAt: Double?
+    private var lastVerificationChangeAt: Double = -1
     public private(set) var hasPending = false
     public var hasActionBoundary: Bool { actionBoundary != nil }
+    public var hasVerificationBoundary: Bool { verificationBoundary != nil }
 
     public func actionBoundarySatisfied(by time: Double?) -> Bool {
         actionBoundary?.satisfied(by: time) == true
@@ -133,15 +156,33 @@ public struct FramePacer: Sendable {
         self.minInterval = max(0, minInterval)
     }
 
+    /// Arm post-action verification change capture without requesting a quiet fallback frame.
+    public mutating func noteVerification(after: Double?) {
+        verificationBoundary = Boundary(after: Self.later(verificationBoundary?.after, after))
+        verificationExpiresAt = nil
+        lastVerificationChangeAt = -1
+    }
+
+    /// Exit post-action verification mode (new action started, stopped, or returned to idle).
+    public mutating func endVerification() {
+        verificationBoundary = nil
+        verificationExpiresAt = nil
+        lastVerificationChangeAt = -1
+    }
+
     /// Record an action or voice/user boundary. Returns true when an already
     /// pending changed intent satisfies the boundary and should flush now.
     public mutating func noteBoundary(after: Double? = nil, allowUnchanged: Bool = false,
+                                      armVerification: Bool = false,
                                       pendingCaptured: Double? = nil) -> Bool {
         let incoming = Boundary(after: after)
         // A pending recapture is not a delivered frame. Its change may
         // disappear before the snapshot, but we still owe the action a frame.
         if allowUnchanged {
             actionBoundary = Boundary(after: Self.later(actionBoundary?.after, after))
+        }
+        if armVerification {
+            noteVerification(after: after)
         }
         if hasPending, incoming.satisfied(by: pendingCaptured) {
             if changeBoundary?.satisfied(by: pendingCaptured) == true { changeBoundary = nil }
@@ -160,15 +201,40 @@ public struct FramePacer: Sendable {
         if afterHold {
             changeBoundary = nil
             actionBoundary = nil
+            verificationBoundary = nil
+            verificationExpiresAt = nil
+            lastVerificationChangeAt = -1
             hasPending = false
             return .sendNow
+        }
+        if verificationBoundary != nil {
+            if let expires = verificationExpiresAt {
+                if now >= expires { endVerification() }
+            } else {
+                verificationExpiresAt = now + max(0, verificationWindow)
+            }
         }
         let hitAction = actionBoundary?.satisfied(by: captured) == true
         let hitChange = changed && (changeBoundary?.satisfied(by: captured) == true)
         if hitAction || hitChange {
             clearSatisfiedBoundaries(by: captured)
+            if changed && verificationBoundary?.satisfied(by: captured) == true {
+                lastVerificationChangeAt = now
+            }
             hasPending = false
             return .sendNow
+        }
+        if changed, verificationBoundary?.satisfied(by: captured) == true {
+            let floor = min(minInterval, verificationMinInterval)
+            let elapsed = lastVerificationChangeAt < 0 ? Double.infinity : max(0, now - lastVerificationChangeAt)
+            if elapsed >= floor {
+                clearSatisfiedBoundaries(by: captured)
+                lastVerificationChangeAt = now
+                hasPending = false
+                return .sendNow
+            }
+            hasPending = true
+            return .deferUntil(delay: max(0.001, floor - elapsed))
         }
         let sentElapsed = lastSent < 0 ? Double.infinity : max(0, now - lastSent)
         let recentAttempt = max(lastSent, lastAttempt)
@@ -193,8 +259,11 @@ public struct FramePacer: Sendable {
     }
 
     /// Clear any armed boundary already satisfied by a frame sent via a direct flush.
-    public mutating func noteSent(captured: Double?) {
+    public mutating func noteSent(captured: Double?, changedAt: Double? = nil) {
         clearSatisfiedBoundaries(by: captured)
+        if let changedAt, verificationBoundary?.satisfied(by: captured) == true {
+            lastVerificationChangeAt = changedAt
+        }
         hasPending = false
     }
 
@@ -216,6 +285,8 @@ public struct FramePacer: Sendable {
     public mutating func reset() {
         changeBoundary = nil
         actionBoundary = nil
+        verificationBoundary = nil
+        lastVerificationChangeAt = -1
         hasPending = false
     }
 

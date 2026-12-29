@@ -12,10 +12,8 @@ from freefall.instant import match
 from freefall.live.agent import LiveAgent
 from freefall.live.fake import FakeLiveBackend
 from freefall.live.resolve import Ambiguous, Resolver, match_ax
-from freefall.providers.fake import FakeProvider
-from freefall.server.session import HISTORY_START, HISTORY_TTL_S, MEMORY_START
+from freefall.server.session import MEMORY_START
 
-from brain_host import as_brain_host
 from test_server import client, send
 
 
@@ -73,7 +71,7 @@ def test_seed_realtime_agent_receives_live_context(tmp_path):
             self.response_id = ""
 
     async def run():
-        async with client("background", platform="macos", target_app="Mail") as (ws, s):
+        async with client("background", platform="macos") as (ws, s):
             s.cfg.data_dir = str(tmp_path)
             AppNotes.in_data_dir(tmp_path).add("Mail", "Use Chinese greeting")
             await send(ws, "memory.set", text="Stated preferences: 我习惯简洁回答")

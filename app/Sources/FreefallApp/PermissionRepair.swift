@@ -45,7 +45,7 @@ extension AppState {
     func canReconnectCapture(_ grants: InputReadiness.Permissions) -> Bool {
         grants.screenRecording && grants.accessibility && !grants.screenFramesSeen
             && (status == .connected || (status == .off && needsScreenPermissionHelp))
-            && arkCaptureIssue != nil && !canStop && !needsTarget && !needsRaixisSignIn
+            && arkCaptureIssue != nil && !canStop && !needsRaixisSignIn
             && !resettingPermission && disclosureAccepted
     }
 
@@ -64,7 +64,21 @@ extension AppState {
         open(request, permissionFrame)
     }
 
-    /// Only the permission panel can explicitly retry a refused capture.
+    /// A user gesture, never polling, retries only the capture connection.
+    func recheckScreenAccess() {
+        guard needsScreenPermissionHelp, !resettingPermission, !canStop else { return }
+        let grants = currentPermissions()
+        if canReconnectCapture(grants) {
+            reconnectAfterPermissionCheck()
+        } else if !grants.screenRecording {
+            clearScreenCaptureRefusalIfPreflightCleared(grants)
+            showProblem(Self.screenPermissionMessage, pane: .privacy)
+            arkCaptureIssue = ScreenCapturer.needsScreenRecording
+        } else {
+            showSettings(.privacy)
+        }
+    }
+
     func reconnectAfterPermissionCheck() {
         guard canReconnectCapture(currentPermissions()) else { return }
         defaults.removeObject(forKey: PermissionRepair.refusedKey)

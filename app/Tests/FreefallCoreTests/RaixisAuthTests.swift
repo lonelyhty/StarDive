@@ -3,7 +3,7 @@ import Testing
 @testable import FreefallCore
 
 @Suite struct RaixisAuthTests {
-    @Test func raixisSkydiveRequiresAnExactStringArray() throws {
+    @Test func raixisStarDiveRequiresAnExactStringArray() throws {
         let model = "qwen3.8-omni-flash-realtime"
         func status(_ models: String, legacy: String = "false") throws -> RaixisAccount.Status {
             let data = Data("""
@@ -14,14 +14,14 @@ import Testing
             return .signedIn(profile)
         }
         let valid = #"["other","\#(model)"]"#
-        #expect(try status(valid).realtimeProvider == LiveProviders.raixisSkydive)
-        #expect(try status(valid, legacy: "1").realtimeProvider == LiveProviders.raixisSkydive)
+        #expect(try status(valid).realtimeProvider == LiveProviders.raixisStarDive)
+        #expect(try status(valid, legacy: "1").realtimeProvider == LiveProviders.raixisStarDive)
         for bad in ["null", "{}", "[]", #""\#(model)""#, #"["\#(model)",1]"#, #"["\#(model) "]"#] {
             #expect(try status(bad).realtimeProvider == nil)
             #expect(try status(bad, legacy: "true").realtimeProvider == LiveProviders.raixisRealtime)
         }
-        #expect(Disclosure.recipient(spec: LiveProviders.raixisSkydive) == Disclosure.raixisSkydiveRecipient)
-        #expect(!LiveProviders.isSeedStream(LiveProviders.raixisSkydive))
+        #expect(Disclosure.recipient(spec: LiveProviders.raixisStarDive) == Disclosure.raixisStarDiveRecipient)
+        #expect(!LiveProviders.isSeedStream(LiveProviders.raixisStarDive))
     }
 
     @Test func raixisProviderDefinitionAndOpenRouterCompatibility() {
@@ -294,6 +294,96 @@ import Testing
         #expect(!RaixisAccount.Status.signingIn.isSignedIn)
         #expect(!RaixisAccount.Status.failed("boom").isSignedIn)
         #expect(RaixisAccount.Status.signedIn(profile).isSignedIn)
+    }
+
+    @Test func profileParsesTimedCreditsAndOnboardingUnlockSafely() throws {
+        let json = """
+        {
+          "ok": true,
+          "authenticated": true,
+          "email": "new@example.com",
+          "display_name": "NewUser",
+          "credits": 50,
+          "timed_credits": 30,
+          "timed_credits_expires_at": "2027-01-02T00:00:00Z",
+          "onboarding_unlock": {
+            "status": "active",
+            "total_unlockable": 70,
+            "unlocked_credits": 20,
+            "remaining_credits": 50,
+            "unlocked_stage": 1,
+            "total_stages": 4,
+            "active_days": 1,
+            "total_valid_calls": 2,
+            "next_stage": 2,
+            "next_reward_credits": 15,
+            "next_requirement": "再累计 1 个使用日",
+            "expires_at": "2027-01-09T00:00:00Z"
+          }
+        }
+        """
+        let profile = try #require(RaixisAccount.Profile.parse(Data(json.utf8)))
+        #expect(profile.timedCredits == 30)
+        #expect(profile.timedCreditsExpiresAt == "2027-01-02T00:00:00Z")
+        let unlock = try #require(profile.onboardingUnlock)
+        #expect(unlock.isActive)
+        #expect(unlock.totalUnlockable == 70)
+        #expect(unlock.unlockedCredits == 20)
+        #expect(unlock.remainingCredits == 50)
+        #expect(unlock.nextStage == 2)
+        #expect(unlock.nextRewardCredits == 15)
+
+        // Malformed optional unlock fields must never invalidate login.
+        let malformed = Data(#"{"ok":true,"authenticated":true,"credits":10,"timed_credits":"bad","onboarding_unlock":123}"#.utf8)
+        let parsed = try #require(RaixisAccount.Profile.parse(malformed))
+        #expect(parsed.credits == 10)
+        #expect(parsed.timedCredits == 0)
+        #expect(parsed.onboardingUnlock == nil)
+    }
+
+    @Test func profileParsesFractionalAndStringCreditsAndDebtAndSwitchesRechargeURL() throws {
+        // Fractional credits in (0, 1) must NOT be treated as zero / low credits.
+        let fracCreditsJSON = #"{"ok": true, "authenticated": true, "email": "a@example.com", "credits": 0.5, "credit_debt": 0}"#
+        let fracCredits = try #require(RaixisAccount.Profile.parse(Data(fracCreditsJSON.utf8)))
+        #expect(fracCredits.creditsExact == 0.5)
+        #expect(!fracCredits.hasLowCredits)
+        #expect(!fracCredits.hasCreditDebt)
+        #expect(fracCredits.formattedCredits == "0.5")
+
+        // Fractional debt in (0, 1) must NOT be truncated to 0 and slip past debt warning.
+        let fracDebtJSON = #"{"ok": true, "authenticated": true, "email": "b@example.com", "credits": 10, "credit_debt": 0.25}"#
+        let fracDebt = try #require(RaixisAccount.Profile.parse(Data(fracDebtJSON.utf8)))
+        #expect(fracDebt.creditDebtExact == 0.25)
+        #expect(fracDebt.hasCreditDebt)
+        #expect(fracDebt.hasLowCredits)
+        #expect(fracDebt.formattedCreditDebt == "0.25")
+
+        // Numeric strings must parse cleanly without returning nil.
+        let strJSON = #"{"ok": true, "authenticated": true, "email": "c@example.com", "credits": "88.9", "credit_debt": "0.0"}"#
+        let strProfile = try #require(RaixisAccount.Profile.parse(Data(strJSON.utf8)))
+        #expect(strProfile.credits == 88)
+        #expect(strProfile.creditsExact == 88.9)
+        #expect(strProfile.formattedCredits == "88.9")
+        #expect(!strProfile.hasLowCredits)
+
+        // defaultRechargeURL / validatedRechargeURL switch domain for testGateway.
+        #expect(RaixisAccount.defaultRechargeURL(testGateway: false).host == "www.raixis.com")
+        #expect(RaixisAccount.defaultRechargeURL(testGateway: true).host == "test.raixis.com")
+        #expect(RaixisAccount.validatedRechargeURL(nil, testGateway: true).host == "test.raixis.com")
+        #expect(RaixisAccount.validatedRechargeURL("https://evil.example/recharge", testGateway: true).host == "test.raixis.com")
+
+        // parseRechargeURL preserves one-time #handoff fragment and falls back to custom URL on errors or untrusted hosts.
+        let customFallback = URL(string: "https://staging.raixis.com/recharge?tab=credits&from=stardive")!
+        let handoffJSON = #"{"ok": true, "url": "https://www.raixis.com/recharge?tab=credits&from=stardive#handoff=SwiftTicket_0123456789"}"#
+        let parsedHandoff = RaixisAccount.parseRechargeURL(Data(handoffJSON.utf8), fallback: customFallback)
+        #expect(parsedHandoff.absoluteString == "https://www.raixis.com/recharge?tab=credits&from=stardive#handoff=SwiftTicket_0123456789")
+        #expect(parsedHandoff.fragment == "handoff=SwiftTicket_0123456789")
+
+        let badHostJSON = #"{"ok": true, "url": "https://evil.example/recharge#handoff=abc"}"#
+        #expect(RaixisAccount.parseRechargeURL(Data(badHostJSON.utf8), fallback: customFallback) == customFallback)
+        let errorJSON = #"{"ok": false, "url": "https://www.raixis.com/recharge#handoff=abc"}"#
+        #expect(RaixisAccount.parseRechargeURL(Data(errorJSON.utf8), fallback: customFallback) == customFallback)
+        #expect(RaixisAccount.parseRechargeURL(Data(), fallback: customFallback) == customFallback)
     }
 }
 

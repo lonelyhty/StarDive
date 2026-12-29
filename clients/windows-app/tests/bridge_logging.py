@@ -1,6 +1,7 @@
 """Offline tests for Windows bridge logging, rotation, redaction, cleanup, and background focus guard."""
 
 import io
+import json
 import os
 import sys
 import tempfile
@@ -187,7 +188,7 @@ def test_native_wake_tray_bound_never_steals_focus_in_background_mode():
         "time": __import__("time"),
         "sp": mock.MagicMock(),
         "Path": Path,
-        "c": types.SimpleNamespace(WINFUNCTYPE=lambda *_a: (lambda fn: fn)),
+        "c": types.SimpleNamespace(WINFUNCTYPE=lambda *_a: lambda fn: fn),
         "w": types.SimpleNamespace(BOOL=int, HWND=lambda x: x, LPARAM=int),
         "u": mock.MagicMock(),
         "_SW_SHOWNOACTIVATE": 4,
@@ -331,7 +332,9 @@ def test_breakaway_spawn_and_fallback_in_bridge_and_native():
     with (
         mock.patch.object(bridge.sys, "platform", "win32"),
         mock.patch.object(bridge.sp, "CREATE_NO_WINDOW", create_no_window, create=True),
-        mock.patch.object(bridge.sp, "Popen", side_effect=lambda args, **kw: captured.append((args, kw["creationflags"]))),
+        mock.patch.object(
+            bridge.sp, "Popen", side_effect=lambda args, **kw: captured.append((args, kw["creationflags"]))
+        ),
     ):
         assert bridge._open_external_url("https://www.raixis.com/recharge?tab=credits") is True
     assert len(captured) == 1
@@ -356,7 +359,7 @@ def test_breakaway_spawn_and_fallback_in_bridge_and_native():
         "time": __import__("time"),
         "sp": types.SimpleNamespace(CREATE_NO_WINDOW=create_no_window, DEVNULL=-3, Popen=native_popen),
         "Path": mock.MagicMock(),
-        "c": types.SimpleNamespace(WINFUNCTYPE=lambda *_a: (lambda fn: fn)),
+        "c": types.SimpleNamespace(WINFUNCTYPE=lambda *_a: lambda fn: fn),
         "w": types.SimpleNamespace(BOOL=int, HWND=lambda x: x, LPARAM=int),
         "u": mock.MagicMock(),
         "_SW_SHOWNOACTIVATE": 4,
@@ -390,9 +393,142 @@ def test_breakaway_spawn_and_fallback_in_bridge_and_native():
     ]
 
 
+def test_diagnostic_report_includes_and_redacts_resident_brain_logs():
+    access_tok = "".join(("rx_brain_", "access_secret_987654"))
+    refresh_tok = "".join(("rx_brain_", "refresh_secret_123456"))
+    api_key = "".join(("sk", "-brain-synthetic-key-abcdef123456"))
+    fake_session = RaixisSession(
+        access_token=access_tok,
+        refresh_token=refresh_tok,
+        expires_at=9_999_999_999.0,
+    )
+    fake_store = mock.MagicMock()
+    fake_store.load.return_value = fake_session
+
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        mock.patch.object(Path, "home", return_value=Path(tmp)),
+        mock.patch.object(bridge, "saved_key", side_effect=lambda p: api_key if p == "openai" else None),
+        mock.patch("freefall.raixis_auth.default_store", return_value=fake_store),
+    ):
+        log_dir = Path(tmp) / ".stardive" / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        (log_dir / "stardive-brain.log").write_text(
+            f"ERROR stardive brain_ws_failure token={access_tok} path={tmp}/cache\n",
+            encoding="utf-8",
+        )
+        (log_dir / "stardive-brain.1.log").write_text(
+            f"WARNING stardive brain_restart refresh={refresh_tok} key={api_key}\n",
+            encoding="utf-8",
+        )
+
+        names = [name for name, _ in bridge._service_logs_for_report()]
+        assert "stardive-brain.log" in names
+        assert "stardive-brain.1.log" in names
+
+        report = bridge.build_diagnostic_report({"mode": "drive", "provider": "raixis"})["report"]
+        assert "--- stardive-brain.log:" in report
+        assert "--- stardive-brain.1.log:" in report
+        assert "brain_ws_failure" in report
+        assert "brain_restart" in report
+        assert access_tok not in report
+        assert refresh_tok not in report
+        assert api_key not in report
+        assert tmp not in report
+        assert "[redacted]" in report
+
+
+def test_emit_uses_async_writer_and_flush_drains_in_order():
+    """[W-1] emit() must never block caller on slow stdout; flush_emit() drains all queued lines cleanly."""
+    import threading
+    import time
+
+    write_started = threading.Event()
+    allow_write = threading.Event()
+    written: list[bytes] = []
+
+    class _SlowStdout:
+        def write(self, data: str) -> int:
+            if not write_started.is_set():
+                write_started.set()
+                allow_write.wait(timeout=2.0)
+            written.append(data)
+            return len(data)
+
+        def flush(self) -> None:
+            return None
+
+    fake_stdout = _SlowStdout()
+    bridge.flush_emit(timeout=1.0)
+    with mock.patch.object(bridge.sys, "stdout", fake_stdout):
+        t0 = time.monotonic()
+        bridge.emit("progress", n=1)
+        assert write_started.wait(timeout=1.0)
+        # While writer thread is blocked on first line, subsequent emit() must return immediately.
+        bridge.emit("progress", n=2)
+        bridge.emit("result", ok=True)
+        assert time.monotonic() - t0 < 0.3
+        allow_write.set()
+        bridge.flush_emit(timeout=2.0)
+
+    lines_out = [json.loads(line) for line in "".join(written).splitlines() if line.strip()]
+    assert [m.get("event") for m in lines_out] == ["progress", "progress", "result"]
+    assert lines_out[0]["n"] == 1 and lines_out[1]["n"] == 2 and lines_out[2]["ok"] is True
+
+
+def test_task_record_writes_disk_and_retries_outside_trace_lock():
+    """[W-1] Task.record() must copy snapshot under trace_lock and perform disk I/O + sleep retries lock-free."""
+    with tempfile.TemporaryDirectory() as tmp, mock.patch.object(Path, "home", return_value=Path(tmp)):
+        task = bridge.Task()
+        lock_held_on_replace: list[bool] = []
+        lock_held_on_sleep: list[bool] = []
+        orig_replace = Path.replace
+        calls = [0]
+
+        def spy_replace(self_path, target):
+            calls[0] += 1
+            locked = not task.trace_lock.acquire(blocking=False)
+            if not locked:
+                task.trace_lock.release()
+            lock_held_on_replace.append(locked)
+            if calls[0] == 1:
+                raise PermissionError("transient lock")
+            return orig_replace(self_path, target)
+
+        def spy_sleep(_sec):
+            locked = not task.trace_lock.acquire(blocking=False)
+            if not locked:
+                task.trace_lock.release()
+            lock_held_on_sleep.append(locked)
+
+        with (
+            mock.patch.object(Path, "replace", spy_replace),
+            mock.patch.object(bridge.time, "sleep", side_effect=spy_sleep),
+        ):
+            task.record("running")
+
+        assert calls[0] == 2
+        assert lock_held_on_replace == [False, False]
+        assert lock_held_on_sleep == [False]
+        dest = Path(tmp) / ".stardive" / "desktop-last.json"
+        data = json.loads(dest.read_text(encoding="ascii"))
+        assert len(data) == 1 and data[0][1] == "running"
+
+
+def load_tests(loader, tests, pattern):
+    import unittest
+
+    suite = unittest.TestSuite()
+    for name, fn in list(globals().items()):
+        if name.startswith("test_") and callable(fn):
+            suite.addTest(unittest.FunctionTestCase(fn))
+    return suite
+
+
 if __name__ == "__main__":
     test_client_log_rotation_and_symlink_refusal()
     test_diagnostic_report_includes_bridge_and_client_logs_and_redacts_raixis_tokens()
+    test_diagnostic_report_includes_and_redacts_resident_brain_logs()
     test_top_level_exception_traceback_is_logged_redacted_and_passes_filter()
     test_commands_finally_still_kills_service_and_client_after_broken_pipe()
     test_native_wake_tray_bound_never_steals_focus_in_background_mode()
@@ -400,6 +536,8 @@ if __name__ == "__main__":
     test_redact_traceback_longest_first_and_min_length_eight()
     test_service_logs_for_report_reads_tail_only()
     test_breakaway_spawn_and_fallback_in_bridge_and_native()
+    test_emit_uses_async_writer_and_flush_drains_in_order()
+    test_task_record_writes_disk_and_retries_outside_trace_lock()
     print(
-        "PASS bridge_logging: rotation fallback, Raixis redaction, tail seek, breakaway spawn, finally cleanup, and background wake guard"
+        "PASS bridge_logging: rotation fallback, Raixis redaction, tail seek, breakaway spawn, finally cleanup, async emit, unlocked record, and background wake guard"
     )

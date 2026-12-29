@@ -136,6 +136,45 @@ def test_local_chooser_scores_numbered_controls_against_the_target():
     asyncio.run(run())
 
 
+def test_local_chooser_scores_visible_names_not_element_values():
+    async def run():
+        from freefall.decide.local import LocalDecider
+        from freefall.live.resolve import Resolver
+
+        controls = [
+            dict(role="AXButton", title="Store", value="Send", x=40, y=30, w=80, h=24),
+            dict(role="AXButton", title="Discard", value="Keep", x=40, y=80, w=80, h=24),
+        ]
+        resolver = Resolver(AsyncMock(return_value=controls), None, lambda: None, chooser=LocalDecider())
+        # "send" is only the Store button's current value, not a visible name.
+        assert await resolver.lookup("blue send file", wait_s=0) is None
+        picked = await resolver.lookup("blue discard file", wait_s=0)
+        assert picked is not None and picked.label == "AXButton 'Discard'" and picked.via == "ax+choice"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("title", [None, "Client's copy"])
+@pytest.mark.parametrize("unnamed_y", [30, 80])
+def test_local_chooser_never_scores_an_unnamed_or_quoted_field_by_its_value(title, unnamed_y):
+    async def run():
+        from freefall.decide.local import LocalDecider
+        from freefall.live.resolve import Resolver
+
+        notes_y = 80 if unnamed_y == 30 else 30
+        notes = dict(role="AXTextField", title="Notes", x=40, y=notes_y, w=80, h=24)
+        other = dict(role="AXTextField", value="Draft", x=40, y=unnamed_y, w=80, h=24)
+        if title is not None:
+            other["title"] = title
+        for controls in ([notes, other], [other, notes]):
+            resolver = Resolver(AsyncMock(return_value=controls), None, lambda: None, chooser=LocalDecider())
+            # A value-only field and a name with an apostrophe are still just
+            # options without a visible name match; neither may win by value.
+            assert await resolver.lookup("blue draft file", wait_s=0) is None
+
+    asyncio.run(run())
+
+
 def test_an_ordinary_miss_can_still_retry_then_use_choice_or_vision(monkeypatch):
     monkeypatch.setattr("freefall.live.resolve.AX_POLL_S", 0)
 
@@ -226,11 +265,51 @@ def test_positional_result_request_does_not_authorize_a_fuzzy_action(query, cont
 
 
 def test_a_numbered_result_list_can_mix_words_digits_and_numeric_suffixes():
-    titles = ["Result 1", "Second result", "3rd result", *(f"{i}th result" for i in range(4, 11))]
+    titles = ["Result 1", "Second result", "3rd result", *(f"{i}th result" for i in range(4, 13))]
     rows = [button(t, y=i * 20) for i, t in enumerate(titles, 1)]
     assert match_ax("second result", rows)[0] is rows[1]
     assert match_ax("2nd result", rows)[0] is rows[1]
+    assert match_ax("11th result", rows)[0] is rows[10]
+    assert match_ax("12th result", rows)[0] is rows[11]
     assert match_ax("last result", rows)[0] is rows[-1]
+
+
+@pytest.mark.parametrize(
+    "query, controls",
+    [
+        (
+            "11th result",
+            [button("View result", y=i * 20) for i in range(10)] + [button("Remove result", y=200)],
+        ),
+        (
+            "eleventh result",
+            [button("View result", y=i * 20) for i in range(10)] + [button("Remove result", y=200)],
+        ),
+        (
+            "twenty first result",
+            [dict(button(f"Result {i}", y=i * 20), role="AXLink") for i in range(1, 21)]
+            + [dict(button("Remove result", y=420), role="AXLink")],
+        ),
+        (
+            "not the 11th, the 12th result",
+            [dict(button(f"Result {i}", y=i * 20), role="AXLink") for i in range(1, 41)],
+        ),
+        (
+            "11th or 12th result",
+            [dict(button(f"Result {i}", y=i * 20), role="AXLink") for i in range(1, 41)],
+        ),
+    ],
+)
+def test_conflicting_or_mixed_action_ordinals_clarify_without_input(query, controls):
+    async def run():
+        agent = make_agent(controls)
+        assert (await agent.tool_find(query))["clarify"]
+        assert (await agent.tool_act(f'click @"{query}"'))["clarify"]
+        assert not agent.refs and not agent.decider.calls
+        agent.resolver.grounder.locate.assert_not_awaited()
+        agent.s.live_act.assert_not_awaited()
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize(

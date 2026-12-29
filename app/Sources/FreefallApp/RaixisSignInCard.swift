@@ -3,6 +3,50 @@ import FreefallClient
 import FreefallCore
 import SwiftUI
 
+/// Shared by the settings overview and the account card. Opening the browser
+/// does not imply that the payment has settled.
+struct RaixisCreditWarning: View {
+    @ObservedObject var state: AppState
+    let warning: String
+    let rechargeURL: URL
+    @Environment(\.onboardingStatic) private var isStatic
+
+    var body: some View {
+        SeedCard(padding: 12, fill: P.warning, border: P.hold.opacity(0.32)) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Label(warning, systemImage: "exclamationmark.triangle.fill")
+                        .font(T.headline)
+                        .foregroundStyle(P.hold)
+                        .obLabel(warning)
+                    if state.creditRefreshFailed {
+                        Text(tr("刷新失败，显示上次余额。请检查网络后重试。",
+                                "Couldn't refresh. Showing the last balance. Check your connection and retry."))
+                            .font(T.caption)
+                            .foregroundStyle(P.hold)
+                    }
+                }
+                Spacer(minLength: 8)
+                Button(state.refreshingRaixisAccount ? tr("刷新中…", "Refreshing…") : tr("刷新余额", "Refresh balance")) {
+                    state.refreshLowCreditBalance()
+                }
+                .buttonStyle(SeedActionLink())
+                .disabled(state.refreshingRaixisAccount || state.raixisSigningOut)
+                Button(tr("立即充值", "Top up now")) {
+                    state.openRaixisRecharge(fallback: rechargeURL)
+                }
+                .buttonStyle(SeedPrimaryButton())
+                .disabled(state.raixisSigningOut || state.openingRaixisRecharge)
+                .obControl(tr("立即充值积分", "Top up credits now"),
+                           hint: tr("在浏览器中打开锐识积分充值页面。", "Open the Raixis credits recharge page in your browser."))
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            if !isStatic { state.refreshLowCreditBalance() }
+        }
+    }
+}
+
 /// Native Raixis account card shared by Onboarding and Settings.
 /// Uses `AppState.raixisStatus` and invokes `stardive whoami/login/logout --json`.
 struct RaixisSignInCard: View {
@@ -144,7 +188,7 @@ struct RaixisSignInCard: View {
             }
 
         case .signedIn(let profile):
-            let lowCredits = profile.credits <= 0 || profile.creditDebt > 0
+            let lowCredits = state.lowCreditProfile != nil
             VStack(alignment: .leading, spacing: 12) {
                 SeedCard(padding: 12, fill: P.surfaceSunken) {
                     HStack(spacing: 12) {
@@ -163,36 +207,25 @@ struct RaixisSignInCard: View {
                         .accessibilityElement(children: .combine)
                         Spacer(minLength: 8)
                         StatusTag(
-                            text: tr("积分 \(profile.credits)", "\(profile.credits) credits"),
+                            text: tr("积分 \(profile.formattedCredits)", "\(profile.formattedCredits) credits"),
                             color: lowCredits ? P.hold : P.accent,
                             symbol: "sparkles",
                             pillFill: lowCredits ? P.warning : P.tint
                         )
                         .accessibilityElement(children: .ignore)
-                        .obLabel(tr("剩余积分 \(profile.credits)", "\(profile.credits) credits remaining"))
+                        .obLabel(tr("剩余积分 \(profile.formattedCredits)", "\(profile.formattedCredits) credits remaining"))
                     }
                 }
 
+                if profile.timedCredits > 0 || profile.onboardingUnlock?.isActive == true {
+                    onboardingCreditsCard(profile)
+                }
+
                 if lowCredits {
-                    let warning = profile.creditDebt > 0
-                        ? tr("当前欠费 \(profile.creditDebt) 积分", "Owes \(profile.creditDebt) credits")
+                    let warning = profile.hasCreditDebt
+                        ? tr("当前欠费 \(profile.formattedCreditDebt) 积分", "Owes \(profile.formattedCreditDebt) credits")
                         : tr("积分余额不足", "Out of credits")
-                    SeedCard(padding: 12, fill: P.warning, border: P.hold.opacity(0.32)) {
-                        HStack(spacing: 12) {
-                            Label(warning, systemImage: "exclamationmark.triangle.fill")
-                                .font(T.headline)
-                                .foregroundStyle(P.hold)
-                                .obLabel(warning)
-                            Spacer(minLength: 8)
-                            Button(tr("立即充值", "Top up now")) {
-                                NSWorkspace.shared.open(profile.rechargeURL)
-                            }
-                            .buttonStyle(SeedPrimaryButton())
-                            .disabled(state.raixisSigningOut)
-                            .obControl(tr("立即充值积分", "Top up credits now"),
-                                       hint: tr("在浏览器中打开锐识积分充值页面。", "Open the Raixis credits recharge page in your browser."))
-                        }
-                    }
+                    RaixisCreditWarning(state: state, warning: warning, rechargeURL: profile.rechargeURL)
                 }
 
                 HStack(spacing: 12) {
@@ -205,20 +238,20 @@ struct RaixisSignInCard: View {
                         .obControl(tr("使用锐识模型", "Use Raixis"),
                                    hint: tr("切换到星图锐识服务。", "Switch to Raixis."))
                     }
-                    Button(tr("刷新", "Refresh")) {
-                        state.refreshRaixisAccount(showError: true)
-                    }
-                    .buttonStyle(SeedActionLink())
-                    .disabled(state.raixisSigningOut)
-                    .obControl(tr("刷新积分", "Refresh credits"),
-                               hint: tr("重新获取锐识账号信息与积分余额。", "Refresh your Raixis account profile and credit balance."))
-
                     if !lowCredits {
-                        Button(tr("充值积分", "Top up credits")) {
-                            NSWorkspace.shared.open(profile.rechargeURL)
+                        Button(tr("刷新", "Refresh")) {
+                            state.refreshRaixisAccount(showError: true)
                         }
                         .buttonStyle(SeedActionLink())
                         .disabled(state.raixisSigningOut)
+                        .obControl(tr("刷新积分", "Refresh credits"),
+                                   hint: tr("重新获取锐识账号信息与积分余额。", "Refresh your Raixis account profile and credit balance."))
+
+                        Button(tr("充值积分", "Top up credits")) {
+                            state.openRaixisRecharge(fallback: profile.rechargeURL)
+                        }
+                        .buttonStyle(SeedActionLink())
+                        .disabled(state.raixisSigningOut || state.openingRaixisRecharge)
                         .obControl(tr("充值积分", "Top up credits"),
                                    hint: tr("在浏览器中打开锐识积分充值页面。", "Open the Raixis credits recharge page in your browser."))
                     }
@@ -270,5 +303,70 @@ struct RaixisSignInCard: View {
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private func onboardingCreditsCard(_ profile: RaixisAccount.Profile) -> some View {
+        let unlock = profile.onboardingUnlock
+        SeedCard(padding: 12, fill: P.tint, border: P.accent.opacity(0.24)) {
+            VStack(alignment: .leading, spacing: 8) {
+                if profile.timedCredits > 0 {
+                    HStack(spacing: 6) {
+                        Image(systemName: "clock")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(P.accent)
+                        let expirySuffix = Self.shortDateLabel(profile.timedCreditsExpiresAt)
+                            .map { tr("（\($0) 到期）", " (expires \($0))") } ?? ""
+                        Text(tr("含 \(profile.timedCredits) 限时体验分\(expirySuffix)",
+                                "Includes \(profile.timedCredits) timed trial credits\(expirySuffix)"))
+                            .font(T.callout.weight(.medium))
+                            .foregroundStyle(P.ink)
+                        Spacer(minLength: 0)
+                    }
+                }
+                if let unlock, unlock.isActive {
+                    HStack(spacing: 8) {
+                        Text(tr("待解锁永久分 \(unlock.remainingCredits)",
+                                "\(unlock.remainingCredits) permanent credits to unlock"))
+                            .font(T.headline)
+                            .foregroundStyle(P.ink)
+                        Spacer(minLength: 4)
+                        Text(tr("已解锁 \(unlock.unlockedCredits)/\(unlock.totalUnlockable)",
+                                "\(unlock.unlockedCredits)/\(unlock.totalUnlockable) unlocked"))
+                            .font(T.caption)
+                            .foregroundStyle(P.ink2)
+                    }
+                    ProgressView(value: Double(min(unlock.unlockedCredits, unlock.totalUnlockable)),
+                                 total: Double(max(1, unlock.totalUnlockable)))
+                        .progressViewStyle(.linear)
+                        .tint(P.accent)
+                    if unlock.nextRewardCredits > 0 {
+                        let nextHint: String = if unlock.nextStage == 1 {
+                            tr("首次有效使用满 2 次即可解锁 +\(unlock.nextRewardCredits) 永久分",
+                               "Complete 2 valid uses today to unlock +\(unlock.nextRewardCredits) permanent credits")
+                        } else {
+                            tr("下一个使用日完成 1 次有效使用即可解锁 +\(unlock.nextRewardCredits) 永久分",
+                               "Complete 1 valid use on your next active day to unlock +\(unlock.nextRewardCredits) permanent credits")
+                        }
+                        Text(nextHint)
+                            .font(T.caption)
+                            .foregroundStyle(P.ink2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+        }
+    }
+
+    private static func shortDateLabel(_ raw: String?) -> String? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        let isoFrac = ISO8601DateFormatter()
+        isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let isoPlain = ISO8601DateFormatter()
+        isoPlain.formatOptions = [.withInternetDateTime]
+        guard let date = isoFrac.date(from: raw) ?? isoPlain.date(from: raw) else { return nil }
+        let fmt = DateFormatter()
+        fmt.dateFormat = "M/d"
+        return fmt.string(from: date)
     }
 }

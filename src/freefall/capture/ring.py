@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 from collections import deque
+from collections.abc import Callable
 
 from ..types import Frame
 
@@ -35,6 +36,25 @@ class FrameRing:
             waiters = self._take_waiters()
         self._wake(waiters)
         return frame
+
+    def pop_seq(self, seq: int) -> Frame | None:
+        """Remove and return the frame with `seq`, preserving the monotonic `_seq` high-water mark."""
+        with self._lock:
+            removed: Frame | None = None
+            for f in self._frames:
+                if f.seq == seq:
+                    removed = f
+                    self._frames.remove(f)
+                    break
+            if removed is None:
+                return None
+            if removed.changed:
+                if self.changes > 0:
+                    self.changes -= 1
+                self.last_changed_t = next((f.t for f in reversed(self._frames) if f.changed), None)
+            waiters = self._take_waiters()
+        self._wake(waiters)
+        return removed
 
     def notify(self) -> None:
         """Wake readers after a kept frame changed in place (its metadata arrived
@@ -108,11 +128,47 @@ class FrameRing:
                 with self._lock:
                     self._waiters.discard((loop, ready))
 
+    async def wait_condition(self, condition: Callable[[], bool], timeout: float) -> bool:
+        """Wait until `condition()` is truthy, waking on any push/pop/notify (even if ring is empty)."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while True:
+            with self._lock:
+                if condition():
+                    return True
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    return False
+                ready = asyncio.Event()
+                self._waiters.add((loop, ready))
+            try:
+                async with asyncio.timeout_at(deadline):
+                    await ready.wait()
+            except TimeoutError:
+                continue
+            finally:
+                with self._lock:
+                    self._waiters.discard((loop, ready))
+
     async def wait_first(self, timeout: float = 5.0) -> Frame | None:
         return await self.wait_for(lambda f: True, timeout)
 
     async def wait_change_after(self, t: float, timeout: float, client_t: float | None = None) -> Frame | None:
-        """First frame marked changed that shows the screen after an action.
+        """First frame marked changed that shows the screen after an action."""
+        return await self.wait_observation_after(t, timeout, client_t)
+
+    async def wait_observation_after(
+        self,
+        t: float,
+        timeout: float,
+        client_t: float | None = None,
+        *,
+        after_seq: int | None = None,
+        accept_quiet: Callable[[Frame], bool] | None = None,
+    ) -> Frame | None:
+        """Wait past `after_seq` for a change or a quiet frame proven by `accept_quiet`.
+
+        Only changed frames can fall back to arrival time after the metadata grace.
 
         `t` is session time (for a client, when its acknowledgement arrived).
         With `client_t`, when the client posted the input on its own clock, a
@@ -131,11 +187,16 @@ class FrameRing:
         timers: dict[int, asyncio.TimerHandle] = {}
 
         def wake(key: int) -> None:
+            # A coarse loop clock can wake early. Let the rescan rearm the same deadline.
             timers.pop(key, None)
             self.notify()
 
         def shows(f: Frame) -> bool:
-            if not (f.changed and shows_after(f, t, client_t)):
+            if after_seq is not None and f.seq <= after_seq:
+                return False
+            if not f.changed:
+                return accept_quiet is not None and accept_quiet(f)
+            if not shows_after(f, t, client_t):
                 return False
             if client_t is None or "captured" in f.meta or f.meta.get("meta_received"):
                 return True

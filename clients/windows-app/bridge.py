@@ -2,7 +2,10 @@
 
 import base64
 import asyncio
+from collections import deque
+import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -19,7 +22,7 @@ import urllib.request
 from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from native import apps, dismissible_dialog, focus_bound_app, prepare_bound_app, screens, u
+from native import apps, dismissible_dialog, screens, u
 from freefall.windows_timing import Timeline
 from freefall.config import ARK_SEED, DEFAULT_BASE_URLS, RAIXIS_SEED, _is_loopback, check_base_url
 from freefall.raixis_auth import _windows_session_bytes, is_official_build
@@ -87,6 +90,50 @@ _ROUTED_COMPANIES = {
 }
 MODES = {"drive": "前台控制", "background": "后台操作"}
 send_lock = threading.Lock()
+_EMIT_MAX_PENDING = 2048
+_EMIT_COND = threading.Condition()
+_EMIT_PENDING: deque[tuple[str, str, object]] = deque()
+_EMIT_IN_FLIGHT = False
+_EMIT_THREAD: threading.Thread | None = None
+
+
+def _emit_worker():
+    global _EMIT_IN_FLIGHT
+    while True:
+        with _EMIT_COND:
+            while not _EMIT_PENDING:
+                _EMIT_COND.wait()
+            _event, line, stream = _EMIT_PENDING.popleft()
+            _EMIT_IN_FLIGHT = True
+        try:
+            with send_lock:
+                print(line, file=stream, flush=True)
+        except (OSError, ValueError):
+            pass
+        finally:
+            with _EMIT_COND:
+                _EMIT_IN_FLIGHT = False
+                if not _EMIT_PENDING:
+                    _EMIT_COND.notify_all()
+
+
+def _ensure_emit_worker_locked():
+    global _EMIT_THREAD
+    if _EMIT_THREAD is None or not _EMIT_THREAD.is_alive():
+        _EMIT_THREAD = threading.Thread(target=_emit_worker, name="stardive-bridge-stdout", daemon=True)
+        _EMIT_THREAD.start()
+
+
+def flush_emit(timeout=5.0):
+    """Wait until all queued stdout JSON lines have been flushed before os._exit()."""
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    with _EMIT_COND:
+        while _EMIT_PENDING or _EMIT_IN_FLIGHT:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            _EMIT_COND.wait(remaining)
+    return True
 
 
 class Failure(Exception):
@@ -184,8 +231,22 @@ def _open_client_log(max_bytes=CLIENT_LOG_MAX_BYTES, backups=CLIENT_LOG_BACKUPS)
 
 
 def emit(event, **fields):
-    with send_lock:
-        print(json.dumps(dict(event=event, **fields), ensure_ascii=True), flush=True)
+    line = json.dumps(dict(event=event, **fields), ensure_ascii=True)
+    stream = sys.stdout
+    with _EMIT_COND:
+        if len(_EMIT_PENDING) >= _EMIT_MAX_PENDING:
+            # Drop oldest non-terminal entry so control/result/failure lines never stall the reader.
+            dropped = False
+            for idx, (ev, _, _) in enumerate(_EMIT_PENDING):
+                if ev not in ("result", "failure", "draw"):
+                    del _EMIT_PENDING[idx]
+                    dropped = True
+                    break
+            if not dropped:
+                _EMIT_PENDING.popleft()
+        _EMIT_PENDING.append((event, line, stream))
+        _ensure_emit_worker_locked()
+        _EMIT_COND.notify()
 
 
 def private_row(row):
@@ -208,11 +269,18 @@ def confirm(title, text, seconds=60):
     return u.MessageBoxTimeoutW(None, text, title, 0x40000 | 0x100 | 0x30 | 4, 0, int(seconds * 1000)) == 6
 
 
+def confirmation_limit(req):
+    if req.get("op") == "live":
+        return 30
+    seconds = req.get("confirmTimeout")
+    return min(10, max(1, seconds)) if type(seconds) is int else 3
+
+
 def operation_prompt(scope_note, summary, seconds):
     """Distinguish an explicit No, expiry and a failed native dialog."""
     if seconds <= 0:
         return "approval_timeout"
-    note = f"{scope_note}\n\n本步操作\n{summary}\n\n仅允许这一步？约 {int(seconds)} 秒内有效，默认否。"
+    note = f"{scope_note}\n\n本步操作\n{summary}\n\n仅允许这一步？约 {math.ceil(seconds)} 秒内有效，默认否。"
     result = u.MessageBoxTimeoutW(
         None, note, "确认本次敏感操作", 0x40000 | 0x100 | 0x30 | 4, 0, max(1, int(seconds * 1000))
     )
@@ -271,6 +339,7 @@ def watch_voice(timeout, extra):
                 return
             pending.extend(chunk)
         emit("failure", text="语音转写超时，请重试。")
+        flush_emit(timeout=1.5)
     finally:
         os._exit(2)
 
@@ -298,6 +367,20 @@ def _browser_login(extra):
     return _profile(profile)
 
 
+def _parse_amount(val) -> float:
+    if isinstance(val, bool) or val is None:
+        return 0.0
+    if isinstance(val, (int, float)):
+        return float(val) if math.isfinite(val) else 0.0
+    if isinstance(val, str):
+        try:
+            parsed = float(val.strip())
+            return parsed if math.isfinite(parsed) else 0.0
+        except ValueError:
+            return 0.0
+    return 0.0
+
+
 def _profile(data):
     models = data.get("realtime_models")
     qwen = (
@@ -305,15 +388,66 @@ def _profile(data):
         and all(isinstance(model, str) for model in models)
         and "qwen3.8-omni-flash-realtime" in models
     )
+    unlock = data.get("onboarding_unlock")
     return dict(
         signed=True,
+        funnelKey=_funnel_key(data.get("email"), data.get("user_id")),
         name=data.get("display_name") or data.get("email") or "锐识",
         email=data.get("email") or "",
         realtime=qwen or data.get("realtime_available") is True,
         qwenRealtime=qwen,
-        credits=int(data.get("credits") or 0),
-        debt=int(data.get("credit_debt") or 0),
+        credits=_parse_amount(data.get("credits")),
+        debt=_parse_amount(data.get("credit_debt")),
+        timedCredits=_parse_amount(data.get("timed_credits")),
+        timedCreditsExpiresAt=str(data.get("timed_credits_expires_at") or ""),
+        onboardingUnlock=unlock if isinstance(unlock, dict) else None,
     )
+
+
+def _funnel_key(email, user_id):
+    # Bind async work to the account that generated the event. Never persist a raw identifier.
+    identity = str(user_id or "").strip() or str(email or "").strip().lower()
+    return hashlib.sha256(identity.encode()).hexdigest() if identity else ""
+
+
+def _report_activation_funnel(req):
+    """Run in the native host's dedicated one-shot process, never in the task/stop slot."""
+    from freefall import raixis_auth
+
+    stage, mode = req.get("stage"), req.get("mode")
+    if not isinstance(stage, str) or stage not in raixis_auth.ACTIVATION_FUNNEL_STAGES:
+        raise Failure("无效的激活漏斗阶段。")
+    if mode is not None and (not isinstance(mode, str) or mode not in raixis_auth.ACTIVATION_FUNNEL_MODES):
+        raise Failure("无效的操作模式。")
+    try:
+        store = raixis_auth.default_store()
+        session = store.load()
+        if not session:
+            return dict(ok=False)
+        key = _funnel_key(session.email, session.user_id)
+        if not key or key != req.get("accountKey"):
+            return dict(ok=False)
+        # One marker per step avoids lost updates from concurrent short-lived processes.
+        marker = Path.home() / ".stardive" / "funnel" / key / stage
+        if not marker.is_file():
+            token = raixis_auth.get_access_token(store=store, use_env_token=False, timeout=5.0)
+            current = store.load()
+            if (
+                not token
+                or not current
+                or token != current.access_token
+                or key != _funnel_key(current.email, current.user_id)
+            ):
+                return dict(ok=False)
+            result = raixis_auth.report_activation_funnel(stage, mode=mode, access_token=token, timeout=5.0)
+            if not result["ok"] or result["stage"] != stage:
+                return dict(ok=False)
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.touch()
+        return dict(ok=True, stage=stage, reported=True)
+    except Exception:
+        # A later occurrence may retry. Do not expose service or credential errors to the UI.
+        return dict(ok=False)
 
 
 def account(action, extra=b""):
@@ -485,17 +619,22 @@ def check_custom_base_url(provider, raw_url):
     return url.rstrip("/")
 
 
-def _catalog_base_url(provider, custom_base_url=None):
+def _catalog_url(provider, custom_base_url=None):
     base = custom_base_url
     if not base:
         if provider == "bailian":
             base = BAILIAN_DEFAULT_BASE_URL
         else:
             base = DEFAULT_BASE_URLS.get(provider, "")
-    base = base.strip().rstrip("/")
-    if base.lower().endswith("/chat/completions"):
-        base = base[: -len("/chat/completions")].rstrip("/")
-    return base
+    base = base.strip()
+    if not base:
+        return ""
+    # Only the path identifies the endpoint. Gateway query values can also end in slashes.
+    parts = urlsplit(base)
+    path = parts.path.rstrip("/")
+    if path.lower().endswith("/chat/completions"):
+        path = path[: -len("/chat/completions")].rstrip("/")
+    return parts._replace(path=path + "/models").geturl()
 
 
 def _catalog_headers(provider, key):
@@ -546,14 +685,14 @@ def check_catalog(provider, key, *, model=None, base_url=None):
     else:
         key = None
     custom_url = check_custom_base_url(provider, base_url)
-    target_base = _catalog_base_url(provider, custom_url)
-    if not target_base:
+    catalog_url = _catalog_url(provider, custom_url)
+    if not catalog_url:
         raise Failure(f"请先填写 {label} 的接口地址。")
     target_model = (model or "").strip() or default_spec.split(":", 1)[1]
-    is_loopback = _is_loopback(urlsplit(target_base).hostname)
+    is_loopback = _is_loopback(urlsplit(catalog_url).hostname)
     try:
         with httpx.Client(trust_env=not is_loopback, follow_redirects=False, timeout=12) as client:
-            resp = client.get(target_base + "/models", headers=_catalog_headers(provider, key))
+            resp = client.get(catalog_url, headers=_catalog_headers(provider, key))
         status = resp.status_code
         if status != 200:
             code = ""
@@ -682,7 +821,9 @@ def problem(message, provider="raixis"):
     if provider == "ark":
         if re.search(r"\bArk HTTP 401\b", message):
             return "方舟鉴权失败（401）。请在「模型与语音」验证密钥。"
-        if re.search(r"\bArk HTTP (403|404)\b", message):
+        if re.search(r"\bArk HTTP 404\b", message):
+            return "方舟请求失败（404）。请在「模型与语音」核对模型或推理接入点 ID、接口地址和账号权限。"
+        if re.search(r"\bArk HTTP 403\b", message):
             return "请检查方舟模型或推理接入点是否可用，以及账号的模型权限。"
         return "方舟请求未完成，请检查网络、接口地址和模型服务。"
     if provider in DIRECT:
@@ -805,6 +946,8 @@ def first_key_refused(phases):
 def task_args(mode, app, text, *, island=False):
     if mode not in MODES or not text.strip() or len(text) > 2000 or "\0" in text:
         raise Failure("请检查操作模式和指令。")
+    if app:
+        raise Failure("仅支持共享一个屏幕，请重新选择共享范围。")
     if island and any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in text):
         raise Failure("请使用单行指令。")
     if not island and mode == "drive":
@@ -812,27 +955,24 @@ def task_args(mode, app, text, *, island=False):
     args = []
     if island:
         args.append("--island-task")
-    elif not app and mode == "background":
+    elif mode == "background":
         args.append("--desktop-background")
-    if app:
-        args += ["--private", app]
-    cli_mode = "drive" if (island or (not app and mode == "background")) else mode
+    cli_mode = "drive" if (island or mode == "background") else mode
     return args + ["--mode", cli_mode, "--seconds", "150", "--yes"] + ([] if island else ["--text", text])
 
 
 def scope(req):
-    key = req["target"]
-    if req["scope"] == "app":
-        for item in apps():
-            if item["key"] == key:
-                exec_name = item.get("exec") or item["label"]
-                display = item.get("display_name") or item["label"]
-                return exec_name, "仅共享应用 " + display + " 的窗口", {"STARDIVE_BOUND_INSTANCE": key}
-        raise Failure("所选应用已关闭或重启，请重新选择。")
-    if req["scope"] == "screen":
-        for item in screens():
-            if item["pointer"] if key == "pointer" else item["key"] == key:
-                return None, item["label"] + " 上所有可见内容（可跨应用）", {"STARDIVE_DISPLAY": item["key"]}
+    if req.get("scope") != "screen":
+        raise Failure("仅支持共享一个屏幕，请重新选择共享范围。")
+    raw_target = req.get("target")
+    key = "pointer" if raw_target is None else raw_target
+    all_screens = screens()
+    for item in all_screens:
+        if item["pointer"] if key == "pointer" else item["key"] == key:
+            return None, "共享一个屏幕（" + item["label"] + "）", {"STARDIVE_DISPLAY": item["key"]}
+    if key == "pointer" and all_screens:
+        item = all_screens[0]
+        return None, "共享一个屏幕（" + item["label"] + "）", {"STARDIVE_DISPLAY": item["key"]}
     raise Failure("请重新选择共享范围。")
 
 
@@ -1024,11 +1164,13 @@ class Task:
         self.trace = []
         self.problem_code = None
         self.approval_error = None
+        self.confirm_limit = confirmation_limit({})
         self.prompt_lock = threading.Lock()
         self.pending_prompt = None
         self.needs_input = False
         self.question_options = []
         self.trace_lock = threading.Lock()
+        self._trace_write_seq = 0
         self.timeline = None
         self.first_pcm = True
         self.partial_received = False
@@ -1051,23 +1193,39 @@ class Task:
             if self.timeline is not None:
                 self.timeline.add(phase, legacy=self.trace[-120:])
                 return
-            try:
-                dest = Path.home() / ".stardive" / "desktop-last.json"
-                dest.parent.mkdir(exist_ok=True)
-                tmp = dest.with_suffix(".tmp")
-                tmp.write_text(json.dumps(self.trace[-120:]), encoding="ascii")
-                # A Windows log viewer can briefly deny rename. Keep the
-                # last receipt visible even if it was reading planner_done.
-                for delay in (0, 0.015, 0.04, 0.08, 0.16):
-                    if delay:
-                        time.sleep(delay)
-                    try:
-                        tmp.replace(dest)
-                        break
-                    except PermissionError:
-                        continue
-            except OSError:
-                pass
+            self._trace_write_seq += 1
+            write_seq = self._trace_write_seq
+            snapshot = list(self.trace[-120:])
+        # Perform temp-file write and retry sleeps outside `self.trace_lock` so
+        # concurrent stdin/event threads never block behind Windows file-rename retries.
+        tmp = None
+        replaced = False
+        try:
+            dest = Path.home() / ".stardive" / "desktop-last.json"
+            dest.parent.mkdir(exist_ok=True)
+            tmp = dest.with_name(f"{dest.name}.{threading.get_ident()}.{write_seq}.tmp")
+            tmp.write_text(json.dumps(snapshot), encoding="ascii")
+            # A Windows log viewer can briefly deny rename. Keep the
+            # last receipt visible even if it was reading planner_done.
+            for delay in (0, 0.015, 0.04, 0.08, 0.16):
+                if delay:
+                    time.sleep(delay)
+                if self._trace_write_seq != write_seq:
+                    return
+                try:
+                    tmp.replace(dest)
+                    replaced = True
+                    break
+                except PermissionError:
+                    continue
+        except OSError:
+            pass
+        finally:
+            if tmp is not None and not replaced:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def finish(self, output, code, expired=False):
         for line in output.splitlines():
@@ -1081,7 +1239,7 @@ class Task:
         state = "timeout" if expired else terminal(output, code)
         if self.live_id and "SD live_limit" in output.splitlines() and state == "done":
             self.record("live_limit")
-            return dict(text="本次通话已满 5 分钟，已停止共享。请核对最后一步。", limit=True)
+            return dict(text="本次通话已达到设定时限，已停止共享。请核对最后一步。", limit=True)
         if self.live_id and self.live_ended_cleanly and state in ("pipe", "done"):
             self.record("live_muted_done")
             return dict(text="\n".join(self.answers) or "已暂停聆听，停止语音和画面共享。", muted=True)
@@ -1254,7 +1412,11 @@ class Task:
     def begin_prompt(self, ident, msg):
         # Never run a modal message loop on the voice/event reader. The
         # server still owns the deadline, request ID and post-approval check.
-        deadline = time.monotonic() + min(60, float(msg["seconds"]))
+        seconds = float(msg["seconds"])
+        if not math.isfinite(seconds) or seconds <= 0:
+            self.reply(ident, False)
+            return
+        deadline = time.monotonic() + min(self.confirm_limit, seconds)
         cancel = threading.Event()
         with self.prompt_lock:
             pending = self.pending_prompt
@@ -1275,7 +1437,8 @@ class Task:
 
     def wait_for_prompt(self, ident, cancel, deadline, summary):
         # Preserve the preview delay, counting it against the original timeout.
-        if cancel.wait(max(0, min(0.9, deadline - time.monotonic()))) or self.cancelled.is_set():
+        remaining = max(0, deadline - time.monotonic())
+        if cancel.wait(min(0.9, remaining / 2)) or self.cancelled.is_set():
             return
         try:
             with dismissible_dialog(cancel):
@@ -1466,7 +1629,9 @@ class Task:
                         self.refusal = None
                         self.failure = ""
                         self.problem_code = None
-                        emit("live", stream=self.live_id, kind="user_turn")
+                        emit(
+                            "live", stream=self.live_id, kind="user_turn", manual_input=msg.get("manual_input") is True
+                        )
             elif event == "status" and self.live_id:
                 label = msg.get("label")
                 if label in ("Listening", "Working"):
@@ -1681,6 +1846,7 @@ class Task:
                 emit("answer", text=text, **extra)
 
     def run(self, req):
+        self.confirm_limit = confirmation_limit(req)
         self.pointer = req.get("pointer") is True
         self.timeline = Timeline("live" if req.get("op") == "live" else "task")
         if os.environ.get("STARDIVE_JOURNAL") == "1":
@@ -1705,13 +1871,11 @@ class Task:
             if (
                 not island
                 or route[0] != "raixis"
-                or route[1] not in ("raixis-live", "local-live")
+                or route[1] != "raixis-live"
                 or req.get("mode") not in ("drive", "background")
                 or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", str(req.get("stream")))
             ):
                 raise Failure("StarDive 仅支持通过锐识网关使用连续语音，请从小岛使用前台或后台模式。")
-            if req["speech"] == "local-live":
-                local_model(req)
             self.live_id = req["stream"]
             self.reply_voice = False
             req = dict(req, provider="raixis", text="Raixis-Live")
@@ -1765,6 +1929,7 @@ class Task:
                 raise
             self.record("account_ready")
             if self.live_id:
+                emit("live_account", signed=True, funnelKey=profile.get("funnelKey", ""))
                 text = live_route(req["speech"], profile)
                 hosted = text in ("Raixis-Qwen", "Raixis-Realtime")
                 emit("live", stream=self.live_id, kind="route", hosted=hosted)
@@ -1778,30 +1943,8 @@ class Task:
         if self.live_id:
             self.record("live_connect")
         self.record(mode)
-        foreground = island and mode == "drive"
-        focus = app
-        if foreground and self.binding and self.binding != (focus, pin.get("STARDIVE_BOUND_INSTANCE")):
-            raise Failure("重新定位时目标已变化，未重试。")
-        if foreground and focus:
-            if self.cancelled.is_set():
-                raise Failure("已停止。")
-            self.binding = (focus, pin["STARDIVE_BOUND_INSTANCE"])
-            state = focus_bound_app(*self.binding, pin.get("STARDIVE_DISPLAY"))
-            self.record(state)
-            if state == "target_other_display":
-                raise Failure("目标窗口不在所选显示器，未发送键鼠操作。")
-            if state not in ("target_ready", "target_focused"):
-                raise Failure("所选窗口已变化或无法切到前台，未执行任何操作。")
-        elif focus:
-            if self.cancelled.is_set():
-                raise Failure("已停止。")
-            state = prepare_bound_app(
-                focus, pin["STARDIVE_BOUND_INSTANCE"], mode=mode, display=pin.get("STARDIVE_DISPLAY")
-            )
-            if state in ("target_restored", "target_woken"):
-                self.record(state)
-            elif state == "target_other_display":
-                raise Failure("目标窗口不在所选显示器，未发送键鼠操作。")
+        if self.cancelled.is_set():
+            raise Failure("已停止。")
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             port = str(s.getsockname()[1])
@@ -1818,7 +1961,6 @@ class Task:
             STARDIVE_SPEAKER="off",
             STARDIVE_GATEWAY_MIC="1" if self.live_id and self.provider == "raixis" else "0",
             STARDIVE_TIMELINE="1",
-            STARDIVE_FILTER_MIC="1" if self.live_id else "0",
             STARDIVE_SPEECH_LANGUAGE=speech_language(req),
             FREEFALL_EXIT_WITH_APP="1",
             STARDIVE_CONFIRM_RISKY="1" if ask else "0",
@@ -1841,14 +1983,14 @@ class Task:
                 env[f"FREEFALL_{self.provider.upper().replace('-', '_')}_BASE_URL"] = base_url
                 env["FREEFALL_APP_BASE_URLS"] = self.provider
         if self.live_id and self.provider == "raixis":
+            from freefall.audio.speaker_profile import default_windows_profile_path
+
             speaker = req.get("speaker", "session")
             if speaker not in ("off", "session", "saved"):
                 raise Failure("请重新选择说话人校验模式。")
-            if speaker == "saved" and not (Path.home() / ".stardive" / "speaker-cam-v1.bin").is_file():
+            if speaker == "saved" and not default_windows_profile_path().is_file():
                 raise Failure("请先在语音设置里录入声纹，或改为仅本次通话。")
             env["STARDIVE_SPEAKER"] = speaker
-            if req.get("speech") == "local-live":
-                env["STARDIVE_WINDOWS_ASR"] = local_model(req)
         options = dict(creationflags=sp.CREATE_NO_WINDOW, stdout=sp.PIPE, stdin=sp.PIPE, stderr=sp.DEVNULL)
         emit("status", text="正在连接本机服务")
         previous = None
@@ -2041,10 +2183,10 @@ def run(req, extra=b""):
     if op == "recharge":
         from freefall import raixis_auth
 
-        # Do not accept a URL from the WebView. Use the Mac account page and
-        # its HTTPS Raixis host restriction for server-provided links.
-        profile = raixis_auth.fetch_account()
-        url = profile.get("recharge_url")
+        # Do not accept a URL from the WebView. Request a short-lived single-use
+        # handoff URL from Raixis (with silent fallback to the standard recharge page)
+        # and enforce the HTTPS Raixis host restriction before opening the browser.
+        url = raixis_auth.request_recharge_url()
         if not isinstance(url, str) or not re.fullmatch(
             r"https://(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)*raixis\.com(?:\:443)?(?:/[^\s\\]*)?", url, re.I | re.ASCII
         ):
@@ -2053,6 +2195,8 @@ def run(req, extra=b""):
             raise Failure("无法打开锐识充值页面，请检查默认浏览器。")
         return {}
     if op == "asr_model":
+        if is_official_build():
+            raise Failure("官方发行版不提供本机离线语音模型。")
         from freefall.audio import windows_asr as asr
 
         spec = req.get("asrModel")
@@ -2076,8 +2220,6 @@ def run(req, extra=b""):
         except OSError:
             raise Failure("模型文件读写失败，请检查磁盘空间和文件权限。") from None
     if op == "speaker":
-        from freefall.audio.windows_speaker import enroll, profile_path
-
         try:
             action = req.get("action")
             if action == "enroll":
@@ -2085,48 +2227,40 @@ def run(req, extra=b""):
                 if not isinstance(audio, str) or len(audio) > 960000:
                     raise ValueError
                 pcm_bytes = base64.b64decode(audio, validate=True)
-                enroll(pcm_bytes)
+                _enroll_voice_profile(pcm_bytes, enabled=True)
             elif action == "remove":
-                profile_path().unlink(missing_ok=True)
+                _delete_voice_profile()
             elif action != "read":
                 raise ValueError
-            return dict(saved=profile_path().is_file())
+            return dict(saved=_voice_profile_status()["enrolled"])
+        except Failure:
+            raise
         except (OSError, ValueError, RuntimeError):
-            raise Failure("声纹操作失败。录入时请单独连续说话至少 3 秒，并检查本机模型。") from None
+            raise Failure("声纹操作失败。录入时请单独连续说话至少 4 秒，并检查本机模型。") from None
+    if op == "mic_profile":
+        return _mic_profile(req)
     if op == "voice_profile":
-        from freefall.audio.windows_frontend import AudioError, profile
-        from freefall.audio.windows_speaker import enroll as speaker_enroll
-        from freefall.audio.windows_speaker import profile_path as speaker_profile_path
-
         try:
             action = req.get("action")
             raw = req.get("pcm", "")
             if not isinstance(raw, str) or len(raw) > 960000:
-                raise AudioError("声纹录音长度无效。")
+                raise Failure("声纹录音长度无效。")
             pcm_bytes = base64.b64decode(raw, validate=True) if raw else b""
+            if action == "status":
+                return dict(_voice_profile_status(), modelReady=_windows_voice_models_ready())
+            if action == "prepare":
+                _ensure_windows_voice_models()
+                return dict(_voice_profile_status(), modelReady=True)
             if action == "enroll":
-                # Unify 10-second enrollment across single-shot and continuous speech:
-                # always prepare local models on demand if needed, then write both templates.
-                try:
-                    profile("prepare")
-                except Exception:
-                    pass
-                result = profile("enroll", pcm_bytes, req.get("enabled"))
-                try:
-                    speaker_enroll(pcm_bytes)
-                except Exception:
-                    pass
-                if req.get("enabled") is True and result.get("enrolled"):
-                    result = profile("toggle", b"", True)
-                result["speakerSaved"] = speaker_profile_path().is_file()
-                return result
+                enabled = True if req.get("enabled") is None else bool(req.get("enabled"))
+                return _enroll_voice_profile(pcm_bytes, enabled=enabled)
+            if action == "toggle":
+                return _toggle_voice_profile(bool(req.get("enabled")))
             if action == "delete":
-                speaker_profile_path().unlink(missing_ok=True)
-            result = profile(action, pcm_bytes, req.get("enabled"))
-            result["speakerSaved"] = speaker_profile_path().is_file()
-            return result
-        except AudioError as exc:
-            raise Failure(str(exc)) from None
+                return _delete_voice_profile()
+            raise Failure("未知声纹操作。")
+        except Failure:
+            raise
         except Exception:
             raise Failure("无法准备本地声纹，请检查网络、模型及本机存储权限。") from None
     if op in KEY_OPS:
@@ -2134,11 +2268,13 @@ def run(req, extra=b""):
             raise Failure("当前版本不支持此 API 密钥。")
         return key_settings(req)
     if op == "notes":
+        if is_official_build():
+            raise Failure("官方发行版不支持应用备注。")
         from freefall.app_notes import AppNotes
         from freefall.server.windows_memory import clean
 
         notes = AppNotes.in_data_dir(Path.home() / ".stardive")
-        action, name, text = req.get("action"), req.get("app"), req.get("text")
+        action, name, text, index = req.get("action"), req.get("app"), req.get("text"), req.get("index")
         try:
             current = apps()
             valid_names = (
@@ -2146,8 +2282,12 @@ def run(req, extra=b""):
                 | {a["label"] for a in current}
                 | {a.get("display_name") or a["label"] for a in current}
             )
-            if action == "add" and name in valid_names and clean(text) == text.strip():
+            if action == "add" and name in valid_names and isinstance(text, str) and clean(text) == text.strip():
                 notes.add(name, text)
+            elif action == "update" and isinstance(name, str) and isinstance(text, str) and clean(text) == text.strip():
+                notes.update_line(name, index, text)
+            elif action == "remove_line" and isinstance(name, str):
+                notes.remove_line(name, index)
             elif action == "remove":
                 notes.remove(name)
             elif action != "read":
@@ -2164,28 +2304,36 @@ def run(req, extra=b""):
         if provider not in ("raixis", "ark"):
             raise Failure("当前模型服务没有本机记忆。")
         try:
-            return Memory(provider).update(req)
-        except (OSError, ValueError):
-            raise Failure("未能更新本机记忆，请检查内容是否为空或包含敏感信息，以及本机存储权限。") from None
+            store = Memory(provider, recover=req.get("action") == "read")
+        except PermissionError:
+            raise Failure("没有权限访问本机记忆，请检查存储权限。") from None
+        except (OSError, ValueError, RecursionError):
+            raise Failure("本机记忆读取或解密失败，已保留原文件。") from None
+        try:
+            return store.snapshot() if req.get("action") == "read" else store.update(req)
+        except (OSError, RecursionError):
+            raise Failure("本机记忆保存失败，请检查存储权限后重试。") from None
+        except ValueError:
+            raise Failure("记忆内容无效、包含敏感信息或已有变动，请刷新后重试。") from None
     if op == "version_info":
         from freefall import __version__, hotfix
 
         st = hotfix.runtime_status(brain_dir=ROOT / "brain")
+        shell = st["bundled_version"] or __version__
         return dict(
-            version=st["effective_version"] or __version__,
-            bundled_version=st["bundled_version"] or __version__,
-            patch_version=st["patch_version"],
-            patch_healthy=st["patch_healthy"],
+            version=shell,
+            bundled_version=shell,
+            patch_version=None,
+            patch_healthy=False,
         )
     if op == "update_check":
         from freefall import __version__, hotfix, update
 
         st = hotfix.runtime_status(brain_dir=ROOT / "brain")
-        current = st["effective_version"] or __version__
         shell = st["bundled_version"] or __version__
         try:
             out = update._pick_combined_update(
-                current,
+                shell,
                 "windows-x64",
                 shell_version=shell,
                 deps_sha256=st["deps_sha256"],
@@ -2198,7 +2346,7 @@ def run(req, extra=b""):
         return dict(
             status=out.get("status", "error"),
             kind=out.get("kind", "installer"),
-            current=out.get("current", current),
+            current=out.get("current", shell),
             version=out.get("version"),
             size=asset.get("size"),
             source=out.get("source"),
@@ -2207,32 +2355,15 @@ def run(req, extra=b""):
             message=out.get("message") or "",
         )
     if op == "update_apply":
-        from freefall import __version__, hotfix, update
-
-        st = hotfix.runtime_status(brain_dir=ROOT / "brain")
-        current = st["effective_version"] or __version__
-        shell = st["bundled_version"] or __version__
-        try:
-            out = hotfix.download_and_apply(
-                current,
-                shell_version=shell,
-                deps_sha256=st["deps_sha256"],
-                platform="windows-x64",
-            )
-        except update.UpdateError as exc:
-            raise Failure(f"热更新失败：{exc}") from None
-        return dict(
-            status=out.get("status", "applied"),
-            version=out.get("version"),
-            current=current,
-            files=out.get("files", 0),
-        )
+        raise Failure("Windows 桌面版请通过完整安装包更新，请先点击「检查更新」下载新版安装包。")
     if op == "update_download":
         return download_windows_installer(req)
     if op == "history":
         return handle_history(req)
     if op == "diagnostic_report":
         return build_diagnostic_report(req)
+    if op == "funnel":
+        return _report_activation_funnel(req)
     if op == "feedback_qr":
         return fetch_feedback_qr(req)
     if op == "screens":
@@ -2261,12 +2392,42 @@ def run(req, extra=b""):
     if op == "live":
         return Task(extra).run(req)
     if op == "voice":
+        from freefall.providers.base import ProviderError
+        from freefall.raixis_auth import RaixisAuthError
+
         timeline = Timeline("voice")
         if os.environ.get("STARDIVE_JOURNAL") == "1":
             timeline.observer = private_row
         try:
             timeline.add("recording_received")
             return transcribe_voice(req, timeline)
+        except RaixisAuthError as exc:
+            timeline.add("failed")
+            if exc.status_code == 402:
+                raise Failure("锐识积分不足，请充值后重试。") from None
+            if exc.status_code in (401, 403):
+                raise Failure("锐识登录已过期，请重新登录。") from None
+            raise Failure("锐识语音服务暂不可用，请检查网络和登录状态后重试。") from None
+        except ProviderError as exc:
+            timeline.add("failed")
+            is_raixis = req.get("speech") == "raixis" or getattr(exc, "vendor", None) == "raixis"
+            if exc.status == 402:
+                raise Failure(
+                    "锐识积分不足，请充值后重试。" if is_raixis else "语音服务余额不足（402），请检查账号余额。"
+                ) from None
+            if exc.status == 401:
+                raise Failure(
+                    "锐识登录已过期，请重新登录。" if is_raixis else "语音服务鉴权失败（401），请检查 API 密钥。"
+                ) from None
+            if exc.status == 403:
+                raise Failure(
+                    "锐识账号暂无语音权限，请检查账号状态。"
+                    if is_raixis
+                    else "语音服务拒绝访问（403），请检查账号权限。"
+                ) from None
+            if exc.status == 429:
+                raise Failure("语音请求过于频繁，请稍后重试。") from None
+            raise Failure("语音转写请求未完成，请检查网络和服务状态后重试。") from None
         except Exception:
             timeline.add("failed")
             raise
@@ -2277,143 +2438,149 @@ def run(req, extra=b""):
 
 WINDOWS_INSTALLER_NAME = "StarDive-windows-x64.exe"
 WINDOWS_PUBLISHER = "Beijing Starixs Technology Co., Ltd"
-HISTORY_LIMIT = 60
+HISTORY_LIMIT = 200
 
 
 def _history_path():
     return Path.home() / ".stardive" / "task-history.json"
 
 
-def _acquire_history_lock(fh):
-    deadline = time.monotonic() + 2.0
-    if sys.platform == "win32":
-        import msvcrt
-
-        while True:
-            try:
-                fh.seek(0)
-                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-                return
-            except OSError:
-                if time.monotonic() >= deadline:
-                    return
-                time.sleep(0.02)
-    else:
-        import fcntl
-
-        while True:
-            try:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                return
-            except OSError:
-                if time.monotonic() >= deadline:
-                    return
-                time.sleep(0.02)
+def _history_entry(item):
+    if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not isinstance(item.get("title"), str):
+        raise ValueError("invalid history entry")
+    timestamp = item.get("startedAt", 0)
+    if type(timestamp) is not int or not 0 <= timestamp < 2**64:
+        raise ValueError("invalid history timestamp")
+    return item
 
 
-def _release_history_lock(fh):
-    try:
-        if sys.platform == "win32":
-            import msvcrt
-
-            fh.seek(0)
-            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-    except OSError:
-        pass
-
-
-class _HistoryLock:
-    def __init__(self):
-        self.fh = None
-
-    def __enter__(self):
-        lock_path = _history_path().with_suffix(".lock")
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            self.fh = lock_path.open("a+b")
-            _acquire_history_lock(self.fh)
-        except OSError:
-            self.fh = None
-        return self
-
-    def __exit__(self, *_):
-        if self.fh is not None:
-            _release_history_lock(self.fh)
-            try:
-                self.fh.close()
-            except OSError:
-                pass
-            self.fh = None
-
-
-def _load_history():
-    path = _history_path()
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, list) else []
-    except (OSError, ValueError):
+def _load_history(raw):
+    if raw is None:
         return []
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, list):
+        raise ValueError("invalid history")
+    return [_history_entry(item) for item in data]
 
 
-def _save_history(entries):
+def _save_history(entries, expected=None):
+    from freefall.server import windows_storage as storage
+
+    storage.replace(
+        _history_path(), json.dumps(entries[:HISTORY_LIMIT], ensure_ascii=False, indent=2).encode(), expected
+    )
+
+
+def _pending_history(directory):
+    # Old random names have no ordering information. Replay those first.
+    legacy, ordered = [], []
+    for file in directory.iterdir():
+        if file.name.startswith(".task-pending-") and file.suffix == ".json":
+            (ordered if file.name.startswith(".task-pending-v2-") else legacy).append(file)
+    return sorted(legacy, key=lambda p: p.name) + sorted(ordered, key=lambda p: p.name)
+
+
+def _stage_history(entry):
+    from freefall.server import windows_storage as storage
+
+    directory = _history_path().parent
+    storage.prepare(directory)
+    files = _pending_history(directory)
+    seq = 1
+    if files and files[-1].name.startswith(".task-pending-v2-"):
+        seq += int(files[-1].name.split("-")[3])
+    pending = directory / f".task-pending-v2-{seq:020}-{entry['id']}.json"
+    storage.replace(pending, json.dumps(entry, ensure_ascii=False).encode())
+
+
+def _history_transaction(action, new=None):
+    from freefall.server import windows_storage as storage
+
     path = _history_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=path.parent, prefix=".task-history-", suffix=".tmp", delete=False
-        ) as fh:
-            tmp = Path(fh.name)
-            fh.write(json.dumps(entries[:HISTORY_LIMIT], ensure_ascii=False, indent=2))
-        os.replace(tmp, path)
-    finally:
-        if tmp is not None:
-            tmp.unlink(missing_ok=True)
+    with storage.locked(path) as snapshot:
+        items = _load_history(snapshot)
+        files = _pending_history(path.parent)
+        if action == "clear":
+            if files:
+                raise Failure("有待恢复的任务记录，请先刷新，核对后再清空。")
+            _save_history([], snapshot)
+            return []
+        by_id = {item["id"]: item for item in items}
+        additions = []
+        pending = []
+        for file in files:
+            raw = storage.read_existing(file)
+            if raw is None:
+                raise OSError("missing pending history")
+            item = _history_entry(json.loads(raw.decode("utf-8")))
+            # Use a stable alternate id if the payload differs. A crash after
+            # commit but before cleanup must not insert the same delta twice.
+            alternate = f"{item['id']}~{file.stem}"
+            if alternate in by_id or (item["id"] in by_id and by_id[item["id"]] != item):
+                item["id"] = alternate
+            if item["id"] not in by_id:
+                additions.append(item)
+                by_id[item["id"]] = item
+            elif by_id[item["id"]] != item:
+                raise ValueError("conflicting recovered history")
+            pending.append((file, raw))
+        if new is not None:
+            additions.append(new)
+        if additions:
+            # The file itself is newest-first. Wall time is for display only.
+            items = (additions[::-1] + items)[:HISTORY_LIMIT]
+            _save_history(items, snapshot)
+        for file, raw in pending:
+            if storage.read_existing(file) == raw:
+                file.unlink()
+        return items
 
 
 def record_history_entry(req, *, status, result, started):
-    try:
-        from freefall.redact import redact
+    import uuid
 
-        title = redact(str(req.get("text") or "").strip())[:200]
-        if not title:
-            return
-        entry = dict(
-            id=f"{int(started * 1000)}-{os.getpid()}",
-            title=title,
-            status=status,
-            mode=str(req.get("mode") or "drive"),
-            provider=str(req.get("provider") or "raixis"),
-            scope=str(req.get("label") or req.get("scope") or ""),
-            result=redact(str(result or "").strip())[:600],
-            startedAt=int(started * 1000),
-            durationMs=max(0, int((time.time() - started) * 1000)),
-        )
-        with _HistoryLock():
-            items = _load_history()
-            items.insert(0, entry)
-            _save_history(items)
-    except Exception:
-        pass
+    from freefall.redact import redact
+
+    title = redact(str(req.get("text") or "").strip())[:200]
+    if not title:
+        return
+    entry = dict(
+        id=uuid.uuid4().hex,
+        title=title,
+        status=status,
+        mode=str(req.get("mode") or "drive"),
+        provider=str(req.get("provider") or "raixis"),
+        scope=str(req.get("label") or req.get("scope") or ""),
+        result=redact(str(result or "").strip())[:600],
+        startedAt=int(started * 1000),
+        durationMs=max(0, int((time.time() - started) * 1000)),
+    )
+    try:
+        _history_transaction("append", entry)
+    except (OSError, ValueError, RecursionError):
+        # This bridge exits after each task. Preserve only the delta for retry.
+        try:
+            _stage_history(entry)
+        except (OSError, ValueError):
+            emit("status", text="任务记录未保存，请检查存储权限。")
+        else:
+            emit("status", text="任务记录已暂存，恢复访问后请刷新任务记录。")
 
 
 def handle_history(req):
     action = req.get("action") or "list"
-    if action == "clear":
-        try:
-            with _HistoryLock():
-                _save_history([])
-        except OSError:
-            raise Failure("无法清空任务记录，请检查本机存储权限。") from None
-        return dict(items=[])
-    if action == "list":
-        with _HistoryLock():
-            return dict(items=_load_history())
-    raise Failure("不支持的任务记录操作。")
+    if action not in ("list", "clear"):
+        raise Failure("不支持的任务记录操作。")
+    try:
+        return dict(items=_history_transaction(action))
+    except PermissionError:
+        raise Failure("没有权限访问任务记录，请检查本机存储权限后刷新。") from None
+    except TimeoutError:
+        raise Failure("任务记录正在使用中，请稍后刷新。") from None
+    except (ValueError, RecursionError):
+        raise Failure("任务记录格式异常，已保留原文件。") from None
+    except OSError:
+        raise Failure("任务记录读写失败，请稍后刷新。") from None
 
 
 def _verify_windows_installer(file_path, expected_version):
@@ -2448,7 +2615,7 @@ def download_windows_installer(req):
     from freefall import __version__, hotfix, update
 
     st = hotfix.runtime_status(brain_dir=ROOT / "brain")
-    current = st["effective_version"] or __version__
+    current = st["bundled_version"] or __version__
     cur4 = hotfix.parse_version4(current)
     base_current_3 = f"{cur4[0]}.{cur4[1]}.{cur4[2]}"
     expected = str(req.get("version") or "").strip()
@@ -2589,6 +2756,8 @@ def _service_logs_for_report(max_bytes=128 * 1024):
     log_dir = Path.home() / ".stardive" / "logs"
     out = []
     for name in (
+        "stardive-brain.log",
+        "stardive-brain.1.log",
         "desktop-service.log",
         "desktop-service.1.log",
         "desktop-bridge.log",
@@ -2669,7 +2838,7 @@ def validate_feedback_qr_url(raw):
     if port not in (None, 443):
         return None
     host_raw = parsed.hostname
-    netloc_host = (parsed.netloc.split(":", 1)[0] if parsed.netloc else "")
+    netloc_host = parsed.netloc.split(":", 1)[0] if parsed.netloc else ""
     if not host_raw or "%" in netloc_host:
         return None
     stripped = host_raw[:-1] if host_raw.endswith(".") else host_raw
@@ -2678,7 +2847,10 @@ def validate_feedback_qr_url(raw):
     host = stripped.lower()
     labels = host.split(".")
     if not labels or any(
-        not lb or lb.startswith("-") or lb.endswith("-") or not all("a" <= c <= "z" or "0" <= c <= "9" or c == "-" for c in lb)
+        not lb
+        or lb.startswith("-")
+        or lb.endswith("-")
+        or not all("a" <= c <= "z" or "0" <= c <= "9" or c == "-" for c in lb)
         for lb in labels
     ):
         return None
@@ -2787,7 +2959,187 @@ def fetch_feedback_qr(req, *, cache_path=None, fetcher=None):
     return dict(ok=True, source="bundled", dataUrl="")
 
 
+def _mic_uid(req):
+    uid = req.get("micProfile", "default")
+    if not isinstance(uid, str) or not re.fullmatch(r"default|[0-9a-f]{64}", uid):
+        raise Failure("麦克风标识无效，请重新选择设备。")
+    return uid
+
+
+def _mic_profile(req):
+    """Local capture only. Never forward samples to a provider or the runtime journal."""
+    from freefall.audio.mic_calibration import MicProfileStore, analyze_calibration
+
+    uid = _mic_uid(req)
+    store = MicProfileStore()
+    action = req.get("action")
+    if action == "set-mode":
+        mode = req.get("mode")
+        if mode not in ("auto", "quiet", "nearfield"):
+            raise Failure("请选择有效的收音灵敏度。")
+        store.set_mode(uid, mode)
+    elif action == "delete":
+        store.delete_profile(uid)
+    elif action == "calibrate":
+        from freefall.audio.silero import SileroDetector
+        from freefall.live.base import resample_pcm16
+
+        raw = req.get("pcm")
+        if not isinstance(raw, str) or len(raw) != 13 * 48000 * 4 // 3:
+            raise Failure("录音不完整，请重新校准。")
+        try:
+            pcm = base64.b64decode(raw, validate=True)
+            if len(pcm) != 13 * 48000:
+                raise ValueError
+        except ValueError:
+            raise Failure("校准录音无效，请重试。") from None
+        speech = pcm[3 * 48000 :]
+        try:
+            vad = SileroDetector(require_firered=True)
+            if not vad.available or vad.backend != "firered":
+                raise Failure("语音检测模型未就绪，请先准备模型。")
+            analysis = analyze_calibration(
+                resample_pcm16(pcm[: 3 * 48000], 24000, 16000),
+                resample_pcm16(speech, 24000, 16000),
+                vad=vad,
+            )
+        except ValueError:
+            raise Failure("有效人声不足，请靠近麦克风自然朗读。") from None
+        except RuntimeError:
+            raise Failure("语音检测失败，请检查本机语音模型。") from None
+        store.save_calibration(uid, "", analysis)
+        if req.get("updateSpeaker") is True:
+            # Only use already installed models. Updating a template never opts the user in.
+            if not _windows_voice_models_ready():
+                raise Failure("麦克风已校准。请先下载声纹模型，再更新个人声纹。")
+            try:
+                _enroll_voice_profile(speech, enabled=_voice_profile_status()["enabled"])
+            except Failure as exc:
+                raise Failure(f"麦克风已校准，声纹未更新。{exc}") from None
+    elif action != "status":
+        raise Failure("未知麦克风设置操作。")
+    return store.status_payload(uid)
+
+
+def _voice_profile_store():
+    from freefall.audio.speaker_profile import DpapiProfileBackend, SpeakerProfileStore
+
+    return SpeakerProfileStore(DpapiProfileBackend())
+
+
+def _voice_profile_status():
+    from freefall.audio import speaker_embedding as speaker
+    from freefall.audio.speaker_profile import SpeakerProfileError, has_legacy_windows_profile
+
+    store = _voice_profile_store()
+    try:
+        record = store.load(expected_model_sha256=speaker.MODEL_SHA256)
+    except SpeakerProfileError:
+        return dict(enrolled=False, enabled=False, broken=True, migrated=False)
+    if record is not None:
+        return dict(enrolled=True, enabled=bool(record.enabled), broken=False, migrated=False)
+    return dict(enrolled=False, enabled=False, broken=False, migrated=has_legacy_windows_profile())
+
+
+def _windows_voice_models_ready() -> bool:
+    from freefall.audio import speaker_embedding as speaker
+
+    root = speaker.default_speaker_models_root()
+    try:
+        speaker.checked(root, speaker.SPEAKER)
+    except speaker.SpeakerModelUnavailableError:
+        return False
+    return speaker.firered_dir(root) is not None
+
+
+def _ensure_windows_voice_models():
+    from freefall.audio import speaker_embedding as speaker
+
+    root = speaker.default_speaker_models_root()
+    if speaker.firered_dir(root) is not None:
+        names = (speaker.SPEAKER,)
+    else:
+        names = (speaker.SPEAKER, speaker.FIRERED, speaker.CMVN)
+
+    def report(name, received, total):
+        # The ERes2NetV2 release is pinned by SHA-256. Some mirrors omit Content-Length.
+        if not total and name == speaker.SPEAKER:
+            total = 71_441_527
+        emit("voice_model_progress", received=received, total=total, speaker=name == speaker.SPEAKER)
+
+    try:
+        speaker.prepare_models(root, names=names, on_download=report)
+    except speaker.SpeakerModelUnavailableError:
+        raise Failure("声纹模型下载或校验失败，请检查网络后重试。") from None
+    return root
+
+
+def _enroll_voice_profile(pcm_bytes: bytes, *, enabled: bool = True):
+    from freefall.audio import speaker_embedding as speaker
+    from freefall.audio.speaker_profile import cleanup_legacy_windows_profiles
+    from freefall.live.base import resample_pcm16
+
+    if not 4 * 48000 <= len(pcm_bytes) <= 15 * 48000 or len(pcm_bytes) % 2:
+        raise Failure("声纹录音长度无效，请独自连续朗读 10 秒。")
+    root = _ensure_windows_voice_models()
+    pcm16k = resample_pcm16(pcm_bytes, 24000, 16000)
+    try:
+        vector = speaker.SpeakerEncoder(root).enroll_16k(pcm16k)
+    except ValueError:
+        raise Failure("未录到足够清晰的人声，请保持安静环境独自朗读 10 秒。") from None
+    except speaker.SpeakerModelUnavailableError:
+        raise Failure("本机声纹模型未就绪，请检查安装环境或重新准备模型。") from None
+    store = _voice_profile_store()
+    store.save_enrollment(vector, model_sha256=speaker.MODEL_SHA256, enabled=bool(enabled))
+    cleanup_legacy_windows_profiles()
+    return _voice_profile_status()
+
+
+def _toggle_voice_profile(enabled: bool):
+    from freefall.audio import speaker_embedding as speaker
+    from freefall.audio.speaker_profile import SpeakerProfileError
+
+    store = _voice_profile_store()
+    try:
+        store.set_enabled(bool(enabled), expected_model_sha256=speaker.MODEL_SHA256)
+    except SpeakerProfileError:
+        raise Failure("请先录制个人声纹后再开启过滤。") from None
+    return _voice_profile_status()
+
+
+def _delete_voice_profile():
+    from freefall.audio.speaker_profile import cleanup_legacy_windows_profiles
+
+    _voice_profile_store().delete()
+    cleanup_legacy_windows_profiles()
+    return _voice_profile_status()
+
+
+def filter_voice_pcm(pcm: bytes) -> bytes:
+    """Filter single-shot 24 kHz PCM16 audio with strict FireRedVAD + optional ERes2NetV2 owner check."""
+    from freefall.audio import speaker_embedding as speaker
+    from freefall.audio.speaker_profile import SpeakerProfileError, WindowsVoiceFilter
+
+    store = _voice_profile_store()
+    try:
+        profile = store.load(expected_model_sha256=speaker.MODEL_SHA256)
+    except SpeakerProfileError:
+        raise Failure("本机声纹无法读取，请前往「设置 → 语音」删除并重新录制。") from None
+    encoder = None
+    if profile is not None and profile.enabled:
+        root = speaker.default_speaker_models_root()
+        if not speaker.models_ready(root):
+            raise Failure("本机个人声纹模型未就绪，请前往「设置 → 语音」修复或关闭个人声纹。")
+        encoder = speaker.SpeakerEncoder(root)
+    try:
+        return WindowsVoiceFilter(profile=profile, encoder=encoder).process(pcm)
+    except SpeakerProfileError as exc:
+        raise Failure(str(exc)) from None
+
+
 def speech_language(req):
+    if is_official_build():
+        return ""
     code = req.get("speechLanguage")
     return code if code in ("zh", "yue", "en", "ja", "ko") else ""
 
@@ -2797,15 +3149,17 @@ def transcribe_voice(req, timeline):
     from freefall.audio.utterance import clean_transcript
     from freefall.server.windows_ui import transcribe
 
+    if is_official_build() and req.get("speech") != "raixis":
+        raise Failure("官方发行版仅支持星图锐识云端语音服务。")
     pcm = base64.b64decode(req["pcm"], validate=True)
     if not 9600 <= len(pcm) <= 1440000 or len(pcm) % 2 or max(map(abs, memoryview(pcm).cast("h"))) < 100:
         raise Failure("录音太短或声音太轻，请重试。")
-    from freefall.audio.windows_frontend import Microphone
-
     try:
         timeline.add("filter_start")
-        pcm = Microphone().process(pcm)
+        pcm = filter_voice_pcm(pcm)
         timeline.add("filter_end")
+    except Failure:
+        raise
     except Exception:
         raise Failure("本机语音过滤不可用，请检查模型与声纹设置。") from None
     if not pcm:
@@ -2828,7 +3182,38 @@ def transcribe_voice(req, timeline):
             text = clean_transcript(asyncio.run(recognizer(model).transcribe(pcm, 24000)))
         else:
             text = clean_transcript(asyncio.run(transcribe(model, pcm)))
-    except Exception:
+    except Exception as exc:
+        from freefall.providers.base import ProviderError
+        from freefall.raixis_auth import RaixisAuthError
+
+        if isinstance(exc, RaixisAuthError):
+            if exc.status_code == 402:
+                raise Failure("锐识积分不足，请充值后重试。") from None
+            if exc.status_code in (401, 403):
+                raise Failure("锐识登录已过期，请重新登录。") from None
+            raise Failure("锐识语音服务暂不可用，请检查网络和登录状态后重试。") from None
+        if isinstance(exc, ProviderError):
+            if exc.status == 402:
+                raise Failure(
+                    "锐识积分不足，请充值后重试。"
+                    if model == RAIXIS_SEED
+                    else "语音服务余额不足（402），请检查账号余额。"
+                ) from None
+            if exc.status == 401:
+                raise Failure(
+                    "锐识登录已过期，请重新登录。"
+                    if model == RAIXIS_SEED
+                    else "语音服务鉴权失败（401），请检查 API 密钥。"
+                ) from None
+            if exc.status == 403:
+                raise Failure(
+                    "锐识账号暂无语音权限，请检查账号状态。"
+                    if model == RAIXIS_SEED
+                    else "语音服务拒绝访问（403），请检查账号权限。"
+                ) from None
+            if exc.status == 429:
+                raise Failure("语音请求过于频繁，请稍后重试。") from None
+            raise Failure("语音转写请求未完成，请检查网络和服务状态后重试。") from None
         if model == "whisper-local":
             raise Failure("本机 Whisper 转写失败，请检查 127.0.0.1:8178 上的语音服务。") from None
         raise
@@ -2854,12 +3239,9 @@ if __name__ == "__main__":
             private_row(
                 dict(
                     event="route",
-                    speech=route
-                    if route in ("local", "local-live", "whisper-local", "raixis", "raixis-live")
-                    else None,
+                    speech=route if route in ("local", "whisper-local", "raixis", "raixis-live") else None,
                     model=model
-                    if route in ("local", "local-live")
-                    and model in ("sensevoice:small", "qwen3-asr:0.6b", "qwen3-asr:1.7b")
+                    if route == "local" and model in ("sensevoice:small", "qwen3-asr:0.6b", "qwen3-asr:1.7b")
                     else None,
                 )
             )
@@ -2877,5 +3259,7 @@ if __name__ == "__main__":
             emit("failure", text=f"语音服务异常（{detail}），请重试。")
         else:
             emit("failure", text="本机操作失败，请检查运行环境和权限。")
+    # Drain queued stdout lines (especially the terminal result/failure) before os._exit(0).
+    flush_emit()
     # A daemon may be blocked in stdin.readline at interpreter shutdown.
     os._exit(0)

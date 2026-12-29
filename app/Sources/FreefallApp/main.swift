@@ -23,6 +23,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var statusItem: NSStatusItem?
     private lazy var island = IslandSession(state: state)
     private lazy var islandPanel = IslandPanel(session: island)
+    private lazy var pinnedSurfaces = PinnedSurfaceController(store: state.surfaceStore)
     private var permissionGuide: PermissionGuideController?
     var windows: [String: NSWindow] = [:]
     var hotkey: Hotkey?
@@ -32,6 +33,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var taskHotkey: Hotkey?
     private let shortcutTap = GlobalShortcutTap()
     private var shortcutActivationObserver: NSObjectProtocol?
+    private var guideCloseObserver: NSObjectProtocol?
     private var indicatorObserver: AnyCancellable?
     private var sleepLockMonitor: SystemSleepLockMonitor?
     /// Built-in updates (design: src/freefall/update.py): nothing is asked until the user clicks
@@ -46,6 +48,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let appItem = NSMenuItem()
         let appMenu = NSMenu(title: "StarDive")
         appMenu.addItem(withTitle: tr("唤起 Agent Island", "Show Agent Island"), action: #selector(wakeIsland), keyEquivalent: "").target = self
+        appMenu.addItem(withTitle: tr("使用指南…", "Quick Guide…"), action: #selector(openGuideWindow), keyEquivalent: "").target = self
         appMenu.addItem(withTitle: tr("设置…", "Settings…"), action: #selector(openSettingsWindow), keyEquivalent: ",").target = self
         appMenu.addItem(.separator())
         updateItem.target = updates
@@ -69,7 +72,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.mainMenu = main
     }
 
+    private var previousApplication: NSRunningApplication?
+    private var foregroundObserver: NSObjectProtocol?
+
+    func applicationWillFinishLaunching(_ n: Notification) {
+        app.setActivationPolicy(.prohibited)
+        let workspace = NSWorkspace.shared
+        previousApplication = workspace.frontmostApplication
+        foregroundObserver = workspace.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let other = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  other.processIdentifier != getpid() else { return }
+            self?.previousApplication = other
+        }
+    }
+
     func applicationDidFinishLaunching(_ n: Notification) {
+        // Restore the Dock and menu before creating any windows.
+        app.setActivationPolicy(.regular)
         if AppInstallLifecycle.prepareLaunch(onMoveFailed: { [weak self] in self?.finishLaunch() }) == .terminateNow { return }
         finishLaunch()
     }
@@ -79,6 +100,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         try? FileManager.default.createDirectory(at: UpdateController.profile, withIntermediateDirectories: true)
         SecureFieldMask.manualStateFile = UpdateController.profile.appendingPathComponent("manual-accessibility.json")
         SecureFieldMask.restoreAfterCrash()
+        PeriodSubstitutionGuard.shared.recoverIfNeeded()
         let u = UpdateController(state: state)
         u.changed = { [weak self] in self?.refreshUpdateItem() }
         state.openUpdate = { [weak self, weak u] in
@@ -108,6 +130,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         _ = islandPanel
+        _ = pinnedSurfaces
         state.overlay.islandMode = true
         state.overlay.model.visible = state.showBuddy
         state.overlay.model.followPointer = state.followCursor
@@ -132,6 +155,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.show("settings")
         }
         state.showHistory = { [weak self] in self?.show("history") }
+        state.showGuide = { [weak self] in self?.show("guide") }
         state.showFeedback = { [weak self] context in
             guard let self else { return }
             self.state.feedbackContext = context
@@ -147,6 +171,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state.dismissPermissionGuide = { [weak guide] in guide?.dismiss() }
         state.quitApp = { NSApp.terminate(nil) }
         state.runOnboarding = { [weak self] in self?.rerunOnboarding() }
+        state.activateAfterRaixisSignIn = { [weak self] in self?.bringSignInWindowToFront() }
         state.shortcutsChanged = { [weak self] in self?.registerShortcuts() }
         registerShortcuts()
         shortcutActivationObserver = NotificationCenter.default.addObserver(
@@ -220,10 +245,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         show("onboarding", resumePermissions: resumePermissions)
     }
 
-    /// Opening StarDive again (Dock, Finder, Spotlight) opens the command box,
-    /// so it is reachable even when the menu-bar icon hides behind the notch.
+    /// Returns focus to StarDive after browser OAuth sign-in completes.
+    func bringSignInWindowToFront() {
+        let tracked = ["onboarding", "settings", "feedback"].compactMap { windows[$0] }
+        if let front = NSApp.orderedWindows.first(where: { w in w.isVisible && tracked.contains(where: { $0 === w }) }) {
+            front.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        if let mini = tracked.first(where: { $0.isMiniaturized }) {
+            mini.deminiaturize(nil)
+            mini.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        if let w = NSApp.orderedWindows.first(where: { $0.canBecomeKey && $0.isVisible && $0.level == .normal })
+            ?? NSApp.windows.first(where: { $0.canBecomeKey && $0.isMiniaturized && $0.level == .normal }) {
+            if w.isMiniaturized { w.deminiaturize(nil) }
+            w.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        if !state.onboarded {
+            show("onboarding")
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
+    /// Reopening from Dock or Spotlight may activate us before the delegate
+    /// callback. Show the island passively and leave typing to an explicit edit.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !state.onboarded { show("onboarding") } else { openCommandBox() }
+        if !state.onboarded {
+            show("onboarding")
+        } else {
+            // AppKit may finish activation *after* this callback. Yield only
+            // while we still own focus. Never pull it back from a third app.
+            DispatchQueue.main.async { [weak self] in
+                guard sender.isActive, NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid(),
+                      let previous = self?.previousApplication, previous.processIdentifier != getpid(),
+                      !previous.isTerminated, sender.modalWindow == nil else { return }
+                sender.yieldActivation(to: previous)
+                previous.activate()
+            }
+            island.invite()
+        }
         return false
     }
 
@@ -378,12 +444,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         if !tapBindings.isEmpty {
-            shortcutTap.onLazyModifierDown = { [weak self] in
-                self?.state.session?.noteExemptModifierPrefixDown()
-            }
-            shortcutTap.onSwallowedModifierRelease = { [weak self] in
-                self?.state.session?.noteExemptModifierReleased()
-            }
             shortcutTap.setBindings(tapBindings)
             if !shortcutTap.start() {
                 let permNote = tr("需要开启「辅助功能」权限，左 Shift 全局快捷键才能生效。",
@@ -459,6 +519,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ n: Notification) {
         shortcutTap.stop()
+        if let foregroundObserver { NSWorkspace.shared.notificationCenter.removeObserver(foregroundObserver) }
         if let obs = shortcutActivationObserver {
             NotificationCenter.default.removeObserver(obs)
             shortcutActivationObserver = nil
@@ -587,6 +648,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let tuner = m.addItem(withTitle: tr("调试岛屿动效…", "Tune Island Motion…"), action: #selector(tuneMotion), keyEquivalent: "")
         tuner.target = self
         #endif
+        let guideItem = NSMenuItem(title: tr("使用指南…", "Quick Guide…"), action: #selector(openGuideWindow), keyEquivalent: "")
+        guideItem.image = NSImage(systemSymbolName: "book", accessibilityDescription: nil)
+        guideItem.target = self
+        m.addItem(guideItem)
         let feedback = NSMenuItem(title: tr("反馈与报障…", "Send Feedback…"), action: #selector(openFeedbackWindow), keyEquivalent: "")
         feedback.image = NSImage(systemSymbolName: "bubble.left.and.exclamationmark.bubble.right", accessibilityDescription: nil)
         feedback.target = self
@@ -614,6 +679,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func stopIsland() { island.send(.stop) }
 
     @objc func openHistoryWindow() { show("history") }
+    @objc func openGuideWindow() { show("guide") }
     @objc func openSettingsWindow() { show("settings") }
     @objc func openFeedbackWindow() { state.showFeedback(UserFeedback.Context(source: .menuBar)) }
 
@@ -628,6 +694,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state.cancelLiveStart()
         if !state.canStop { island.send(.dismiss) }
         if !resumePermissions, let w = windows[name] {
+            if w.isMiniaturized { w.deminiaturize(nil) }
             w.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             return
@@ -637,6 +704,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if name == "onboarding" {
                 self?.state.connect()
                 self?.showInvitation()
+            } else if name == "disclosure", let self, self.state.onboarded,
+                      !self.state.canStop, !self.state.needsDisclosure {
+                // Passive wake never starts the mic or submits a draft after review.
+                if !self.state.draft.isEmpty { self.island.send(.edit) }
+                else { self.island.invite() }
             }
         }
         w.isReleasedWhenClosed = false
@@ -649,6 +721,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 MainActor.assumeIsolated {
                     guard let self, !self.state.disclosureAccepted else { return }
                     self.state.wantsLive = false
+                }
+            }
+        } else if name == "guide" {
+            if let obs = guideCloseObserver {
+                NotificationCenter.default.removeObserver(obs)
+                guideCloseObserver = nil
+            }
+            guideCloseObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.willCloseNotification, object: w, queue: .main
+            ) { [weak self, weak w] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if let obs = self.guideCloseObserver {
+                        NotificationCenter.default.removeObserver(obs)
+                        self.guideCloseObserver = nil
+                    }
+                    if let w, self.windows["guide"] === w {
+                        self.windows["guide"] = nil
+                    }
                 }
             }
         }
@@ -685,6 +776,13 @@ enum AppWindows {
         case "history":
             view = AnyView(HistoryView(state: state))
             title = tr("任务记录", "History")
+            style.insert(.fullSizeContentView)
+        case "guide":
+            view = AnyView(QuickGuideWindowView(state: state, dismiss: onboardingDone) {
+                onboardingDone()
+                state.showSettings(.shortcuts)
+            })
+            title = tr("使用指南", "Quick guide")
             style.insert(.fullSizeContentView)
         case "feedback":
             view = AnyView(FeedbackView(state: state, context: state.feedbackContext, dismiss: onboardingDone))
@@ -812,6 +910,7 @@ if let i = argv.firstIndex(of: "--render-catalog"), i + 1 < argv.count {
 } else {
     let delegate = AppDelegate()
     app.delegate = delegate
-    app.setActivationPolicy(.regular)
+    // Suppress AppKit’s automatic activation during finishLaunching.
+    app.setActivationPolicy(.prohibited)
     withExtendedLifetime(delegate) { app.run() }
 }

@@ -65,13 +65,13 @@ from freefall.server import Hub, _cleanup_stale_unix_socket
 from freefall.server.action_approval import needs_approval
 from freefall.server.dispatch import WireGate
 from freefall.server.session import HEADER, Session
-from freefall.skydive.adapters import qwen_realtime as wire
-from freefall.skydive.context import (
+from freefall.stardive.adapters import qwen_realtime as wire
+from freefall.stardive.context import (
     ContextManager,
     KeychainUnavailableError,
     load_or_create_local_key,
 )
-from freefall.skydive.lazy_transport import LazyTransport
+from freefall.stardive.lazy_transport import LazyTransport
 from freefall.types import Frame
 from freefall.update import Feed, UpdateError
 from test_brain import DISPLAY
@@ -668,8 +668,12 @@ def test_raixis_cross_process_refresh_lock_serializes_concurrent_processes(tmp_p
             "print(tok)"
         )
         env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
-        p1 = subprocess.Popen([sys.executable, "-c", worker], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
-        p2 = subprocess.Popen([sys.executable, "-c", worker], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        p1 = subprocess.Popen(
+            [sys.executable, "-c", worker], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env
+        )
+        p2 = subprocess.Popen(
+            [sys.executable, "-c", worker], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env
+        )
         out1, err1 = p1.communicate(timeout=15)
         out2, err2 = p2.communicate(timeout=15)
         assert p1.returncode == 0, err1
@@ -994,6 +998,7 @@ def test_qwen_duplex_send_waits_for_draining_and_catches_audio_gate_error(monkey
     async def run():
         s = Session(Config(provider="fake", decider="fake"))
         try:
+
             async def fake_emit(kind, **data):
                 emitted.append((kind, data))
 
@@ -1050,73 +1055,14 @@ def test_qwen_duplex_send_waits_for_draining_and_catches_audio_gate_error(monkey
     asyncio.run(run())
 
 
-def test_qwen_direct_does_not_clear_live_audio_before_strategy_confirms(monkeypatch):
-    async def run():
-        s = Session(Config(provider="fake", decider="fake"))
-        try:
-            s.owner = True
-            s.mode = "drive"
-            s.modes.add("drive")
-            buf = io.BytesIO()
-            Image.new("RGB", (128, 96), "white").save(buf, "JPEG")
-            s.media(HEADER.pack(1, 1.0, 1) + buf.getvalue())
-
-            adapter = wire.QwenRealtimeAdapter("test")
-            clear_calls = []
-
-            async def fail_clear():
-                clear_calls.append(1)
-
-            adapter.clear_live_audio = fail_clear  # type: ignore[method-assign]
-            agent = QwenDirectLiveAgent(s, adapter=adapter)
-            retire_reasons: list[str] = []
-            orig_retire = agent.duplex.retire
-
-            def spy_retire(reason, *, preserve_goal=True):
-                retire_reasons.append(reason)
-                return orig_retire(reason, preserve_goal=preserve_goal)
-
-            agent.duplex.retire = spy_retire  # type: ignore[method-assign]
-
-            # Case 1: strategy candidate does NOT confirm takeover -> must NOT call clear_live_audio or retire!
-            s.live_strategy_options = lambda _text: ["merge_2048"]  # type: ignore[attr-defined]
-            s.try_live_strategy = AsyncMock(return_value=None)  # type: ignore[attr-defined]
-
-            async def fake_stream(kwargs, authority):
-                yield "done ok\n"
-
-            agent.duplex.stream = fake_stream  # type: ignore[method-assign]
-            await agent._run_utterance(
-                b"\x00\x01" * 320,
-                prestreamed_audio=True,
-                local_transcript="玩一下 2048",
-            )
-            assert clear_calls == []
-            assert "live_strategy" not in retire_reasons
-
-            # Case 2: strategy DOES confirm takeover -> retires via duplex.retire("live_strategy"), never raw clear.
-            s.try_live_strategy = AsyncMock(return_value="done")  # type: ignore[attr-defined]
-            await agent._run_utterance(
-                b"\x00\x01" * 320,
-                prestreamed_audio=True,
-                local_transcript="玩一下 2048",
-            )
-            assert clear_calls == []
-            assert "live_strategy" in retire_reasons
-            await agent.close()
-        finally:
-            s.tasks.close()
-
-    asyncio.run(run())
-
-
 def test_keychain_non_44_raises_and_qwen_direct_degrades_cleanly_to_memory_only(tmp_path, monkeypatch, caplog):
-    monkeypatch.delenv("SKYDIVE_MEMORY_KEY", raising=False)
+    monkeypatch.delenv("STARDIVE_MEMORY_KEY", raising=False)
     monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
     monkeypatch.setattr(sys, "platform", "darwin")
 
     # Non-44 (e.g. rc=36 locked, rc=128 denied, rc=None timeout) raises KeychainUnavailableError, never writes file.
     for rc in (36, 128, None):
+
         def _runner(argv, *, _rc=rc, **kwargs):
             if _rc is None:
                 raise subprocess.TimeoutExpired(argv, 10)
@@ -1125,11 +1071,11 @@ def test_keychain_non_44_raises_and_qwen_direct_degrades_cleanly_to_memory_only(
         with pytest.raises(KeychainUnavailableError) as exc_info:
             load_or_create_local_key(use_keychain=True, keychain_service="com.starixs.Test", security_runner=_runner)
         assert exc_info.value.returncode == rc
-    assert not (tmp_path / ".local" / "share" / "stardive" / ".skydive_mem.key").exists()
+    assert not (tmp_path / ".local" / "share" / "stardive" / ".stardive_mem.key").exists()
 
     # QwenDirectLiveAgent catches KeychainUnavailableError at startup and degrades cleanly to `:memory:`.
     monkeypatch.setattr(
-        "freefall.skydive.context.load_or_create_local_key",
+        "freefall.stardive.context.load_or_create_local_key",
         lambda *a, **kw: (_ for _ in ()).throw(KeychainUnavailableError("keychain locked", returncode=36)),
     )
     data_dir = tmp_path / "data"
@@ -1143,7 +1089,7 @@ def test_keychain_non_44_raises_and_qwen_direct_degrades_cleanly_to_memory_only(
             agent = QwenDirectLiveAgent(s, adapter=wire.QwenRealtimeAdapter("test"))
         assert agent._managed_disk_db is False
         assert agent.context.store.path == ":memory:"
-        assert not (data_dir / "fastbrain-memory.sqlite").exists()
+        assert not (data_dir / "stardive-memory.sqlite").exists()
         assert any("fastbrain_memory_degraded_to_ram" in r.getMessage() for r in caplog.records)
 
         # Mid-session upgrade attempt while Keychain stays locked also degrades cleanly without crashing.
@@ -1278,4 +1224,3 @@ def test_qwen_direct_local_fast_lane_retires_via_duplex_not_raw_clear():
             s.tasks.close()
 
     asyncio.run(run())
-

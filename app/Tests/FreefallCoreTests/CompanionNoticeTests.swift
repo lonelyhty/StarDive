@@ -81,6 +81,44 @@ import Testing
         #expect(CompanionNotice.error(code: "error", message: quoted).full.hasSuffix(tr("请检查网络或代理设置后重试。", "Check your connection or proxy, then try again.")))
     }
 
+    @Test func screenHoldNoticesFitAndDoNotClaimThatAnUnknownFieldIsAPassword() {
+        let focus = "frame held: the focused element may be a password field and could not be checked"
+        let page = "frame held: the focused field in a web page could not be checked"
+        let prefix = "Task failed: the app stopped sending the screen: "
+        let n = CompanionNotice.error(code: "error", message: prefix + focus)
+        #expect(n.short == tr("焦点无法核实，已暂停共享", "Sharing paused. Can't verify focus."))
+        #expect(n.full.contains(tr("无法判断", "couldn't check whether")))
+        let cases = [focus, page, "frame held: focused password field has no bounds",
+                     "frame held: Accessibility is off, so password fields cannot be hidden",
+                     "frame held: the web page is too large to check for password fields",
+                     "frame held: the web page shows no content to Accessibility",
+                     "waiting for a fresh frame after capture resumed"]
+        let labels = cases.map { CompanionNotice.error(code: "error", message: prefix + $0).short }
+        #expect(Set(labels).count == cases.count)
+        #expect(labels.allSatisfy { !$0.isEmpty && $0.count <= CompanionNotice.limit && !$0.contains("…") })
+        #expect(labels.last == tr("暂停已解除，尚未收到新画面", "No fresh frame after sharing resumed."))
+    }
+
+    @Test func screenHoldEnvelopesDoNotEchoOrClassifyUntrustedFocusText() {
+        let unknown = "frame held: sensitive-marker HTTP 401"
+        let cases = [
+            ("error", "Task failed: the app stopped sending the screen: \(unknown)"),
+            ("stopped", "Task stopped: the app stopped sending the screen: \(unknown)"),
+            ("instant", "Nothing was done: the app stopped sending the screen (\(unknown))."),
+            ("unverified", "Task ended without verification: model said done but the app held the screen until the deadline (\(unknown)), so it was not checked")
+        ]
+        for (code, message) in cases {
+            let n = CompanionNotice.error(code: code, message: message)
+            #expect(n.short == tr("屏幕共享已暂停", "Screen sharing paused."))
+            #expect(!n.full.contains("sensitive-marker") && !n.full.contains("401"))
+        }
+        let quoted = "Model call failed (fixture): HTTP 401. " + cases[0].1
+        #expect(CompanionNotice.error(code: "error", message: quoted).short
+                == tr("模型拒绝了当前密钥", "The model refused the key"))
+        #expect(CompanionNotice.error(code: "audio", message: cases[0].1).short
+                == tr("未能识别语音", "I could not hear that"))
+    }
+
     @Test func aShortErrorIsShownAsItIs() {
         let n = CompanionNotice.error(code: "audio_empty", message: "No audio: hold the talk keys")
         #expect(n.short == tr("未能识别语音", "No audio: hold the talk keys") && n.full == n.short)
@@ -175,5 +213,45 @@ import Testing
         let captured = [0.35, 0.82, 0.61, 0.94, 0.29]
         #expect(VoiceprintWaveMath.freeze(lastHeights: captured) == captured)
         #expect(VoiceprintWaveMath.freeze(lastHeights: []) == VoiceprintWaveMath.pausedHeights)
+    }
+
+    @Test func insufficientCredits402GetsDedicatedShortTitleAndRechargeGuidance() {
+        let http402 = CompanionNotice.error(code: "task", message: "Model call failed (raixis:doubao-seed-2-2-turbo): Raixis HTTP 402 payment required")
+        #expect(http402.short == tr("锐识积分不足", "Insufficient Raixis credits"))
+        #expect(http402.full.contains(tr("充值", "Top up")))
+
+        let byCode = CompanionNotice.error(code: "insufficient_credits", message: "insufficient_credits")
+        #expect(byCode.short == tr("锐识积分不足", "Insufficient Raixis credits"))
+        #expect(byCode.full.contains(tr("充值", "Top up")))
+
+        let zhAlready = CompanionNotice.error(code: "insufficient_credits", message: "锐识积分不足，请充值后恢复监听。")
+        #expect(zhAlready.full.contains("充值"))
+        #expect(zhAlready.full.components(separatedBy: "充值").count == 2)
+    }
+
+    @Test func accountCodesWithoutAMessageUseTheLocalizedTitleAndStep() {
+        let credits = tr("锐识积分不足", "Insufficient Raixis credits")
+        let expired = tr("锐识登录已过期", "Raixis session expired")
+        for (code, title, step) in [
+            ("insufficient_credits", credits, tr("充值", "Top up")),
+            ("auth_expired", expired, tr("重新登录", "Sign in"))
+        ] {
+            for message in ["", " ", code, "  \(code)\n"] {
+                let notice = CompanionNotice.error(code: code, message: message)
+                #expect(notice.short == title)
+                #expect(notice.full.contains(title) && notice.full.contains(step))
+                #expect(!notice.full.contains(code))
+            }
+        }
+    }
+
+    @Test func accountCodesKeepSpecificProviderMessages() {
+        let creditDetail = tr("方舟余额不足，请充值。", "Top up your Ark balance.")
+        let loginDetail = tr("请重新登录工作区。", "Sign in to your workspace.")
+        for (code, text) in [("insufficient_credits", creditDetail), ("auth_expired", loginDetail)] {
+            let notice = CompanionNotice.error(code: code, message: text)
+            #expect(notice.short == text)
+            #expect(notice.full == text)
+        }
     }
 }

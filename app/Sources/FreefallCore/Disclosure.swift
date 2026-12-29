@@ -4,7 +4,7 @@ import Foundation
 /// the wording is tested and the same in onboarding, the popover and the
 /// menu bar.
 public enum Disclosure {
-    public static let raixisSkydiveRecipient = "Raixis (Alibaba Cloud Qwen)"
+    public static let raixisStarDiveRecipient = "Raixis (Alibaba Cloud Qwen)"
     public static let raixisRealtimeRecipient = "Raixis (Doubao Live A/V)"
     public static let seedRealtimeRecipient = "Doubao Voice (Seed-Realtime)"
     /// The company that receives data for a brain vendor prefix; nil when
@@ -115,7 +115,7 @@ public enum Disclosure {
     /// `baseURL`: a self-hosted vendor's address as the brain reads it.
     public static func recipient(spec: String?, baseURL: (String) -> String? = { _ in nil }) -> String? {
         guard let raw = spec?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
-        if raw == LiveProviders.raixisSkydive { return raixisSkydiveRecipient }
+        if raw == LiveProviders.raixisStarDive { return raixisStarDiveRecipient }
         if raw == unknownSpeechSpec { return "an unknown speech-to-text service" }
         let parts = raw.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
         let vendor = parts[0].trimmingCharacters(in: .whitespaces).lowercased()
@@ -376,40 +376,26 @@ public enum Disclosure {
         new.isEmpty ? nil : "New since you last agreed: \(list(new))."
     }
 
-    /// The line under it, next to the Private mode link.
-    public static let privateModeHint = "Private mode sends only the windows of one app you pick."
-
     /// The menu-bar line. While StarDive works on something (a task, push to
-    /// talk, Live): "Screen → OpenAI", "Safari → OpenAI, Google". While idle
-    /// frames stay with the brain on this Mac until you ask: "Shared with
-    /// OpenAI when you ask".
-    public static func menuBarTitle(capture: CaptureMode, targetApp: String?, recipients: [String], active: Bool = true) -> String {
-        let app = targetApp.flatMap { $0.isEmpty ? nil : $0 }
-        if capture == .app && app == nil { return "Private: no app picked" }
+    /// talk, Live): "Screen → OpenAI". While idle frames stay with the brain on
+    /// this Mac until you ask: "Shared with OpenAI when you ask".
+    public static func menuBarTitle(recipients: [String], active: Bool = true) -> String {
         if recipients.isEmpty { return "Stays on this Mac" }
         guard active else { return "Shared with \(list(recipients)) when you ask" }
-        return "\(capture == .screen ? "Screen" : app ?? "") → \(recipients.joined(separator: ", "))"
+        return "Screen → \(recipients.joined(separator: ", "))"
     }
 
     /// The indicator sentence (tooltip, popover, Settings): what is sent, and
     /// to whom; while idle, that it is shared only when you ask.
-    public static func indicator(capture: CaptureMode, targetApp: String?, recipients: [String], active: Bool = true,
+    public static func indicator(recipients: [String], active: Bool = true,
                                  voiceLocal: Bool = false) -> String {
         let stays = voiceLocal ? voiceStays : ""
-        switch capture {
-        case .screen:
-            if recipients.isEmpty { return "Your screen, voice and app text stay on this Mac" }
-            if voiceLocal {
-                return active ? "Sending your screen and app text to \(list(recipients))\(stays)"
-                    : "Shared with \(list(recipients)) when you ask: your screen and app text\(stays)"
-            }
-            return active ? "Sending your screen, voice and app text to \(list(recipients))"
-                : "Shared with \(list(recipients)) when you ask: your screen, voice and app text"
-        case .app:
-            guard let app = targetApp, !app.isEmpty else { return "Private mode: pick an app to share in Settings" }
-            if recipients.isEmpty { return "Private: only \(app), and it stays on this Mac" }
-            return active ? "Private: sending only \(app) to \(list(recipients))\(stays)"
-                : "Private: \(app) only, shared with \(list(recipients)) when you ask\(stays)"
+        if recipients.isEmpty { return "Your screen, voice and app text stay on this Mac" }
+        if voiceLocal {
+            return active ? "Sending your screen and app text to \(list(recipients))\(stays)"
+                : "Shared with \(list(recipients)) when you ask: your screen and app text\(stays)"
         }
+        return active ? "Sending your screen, voice and app text to \(list(recipients))"
+            : "Shared with \(list(recipients)) when you ask: your screen, voice and app text"
     }
 }

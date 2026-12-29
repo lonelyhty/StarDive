@@ -9,7 +9,7 @@ import struct
 from pathlib import Path
 from typing import Callable
 
-# Same release as audio/windows_speaker.py, without importing the Windows runtime.
+# Pinned Silero v5 SHA-256 matching audio/speaker_embedding.py.
 SHA256 = "2623a2953f6ff3d2c1e61740c6cdb7168133479b267dfef114a4a3cc5bdd788f"
 
 
@@ -93,7 +93,7 @@ class SileroDetector:
             from .speaker_embedding import VAD, bundled_vad_dirs, default_speaker_models_root, model_dir
 
             directory = model_dir(default_speaker_models_root())
-            override = os.getenv("SKYDIVE_FIRERED_VAD_DIR")
+            override = os.getenv("STARDIVE_FIRERED_VAD_DIR")
             raw_candidates = [
                 *([Path(override)] if override else []),
                 *bundled_vad_dirs(),
@@ -114,7 +114,7 @@ class SileroDetector:
                 self.reason = ", ".join(errors) or "FireRedVAD unavailable"
                 return
             paths = [directory / VAD, Path.home() / ".local/share/stardive" / VAD]
-            if override := os.getenv("SKYDIVE_SILERO_ONNX"):
+            if override := os.getenv("STARDIVE_SILERO_ONNX"):
                 paths.insert(0, Path(override))
         elif require_firered:
             from .firered_vad import FireRedVAD

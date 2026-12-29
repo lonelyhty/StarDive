@@ -812,7 +812,7 @@ def pointer_check(cfg: Config, probe=None) -> tuple[str, str | None]:
     line = f"{url} ok, {status}"
     if cleartext_remote(url):
         line += " (WARNING: ws:// to another host sends app frames unencrypted; use wss:// or an SSH tunnel)"
-    return line + ". Frames flow only from a client with a target app.", None
+    return line + ". Pointer lane is inactive in single-screen sessions.", None
 
 
 LOCAL_STT_START = (
@@ -831,6 +831,8 @@ def voice_check(cfg: Config, probe=None) -> tuple[str, str | None]:
         return f"{cfg.stt} (scripted, no audio is sent anywhere){lang}", None
     if vendor == "off":
         # Not a problem to fix: typing works, and no audio goes anywhere.
+        if raixis_auth.is_official_build():
+            return "off (official release uses Raixis realtime voice)", None
         return (
             "off (use --stt sensevoice:small for local speech recognition or choose a service in Settings > Voice)",
             None,
@@ -846,8 +848,12 @@ def voice_check(cfg: Config, probe=None) -> tuple[str, str | None]:
             missing = not _vendor_has_key(cfg, cfg.stt)
             line = f"{cfg.stt}, audio is {where}{lang}" + (" (not signed in)" if missing else "")
             fix = (
-                f"Voice uses {cfg.stt}, which needs a Raixis login. Run `stardive login`, or keep "
-                "the voice on this Mac with a local Whisper server: --stt whisper-local (README: Voice that stays on your Mac)."
+                (
+                    f"Voice uses {cfg.stt}, which needs a Raixis login. Run `stardive login`."
+                    if raixis_auth.is_official_build()
+                    else f"Voice uses {cfg.stt}, which needs a Raixis login. Run `stardive login`, or keep "
+                    "the voice on this Mac with a local Whisper server: --stt whisper-local (README: Voice that stays on your Mac)."
+                )
                 if missing
                 else None
             )
@@ -1697,7 +1703,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--voice-file", help="use a 16-bit WAV file as the microphone")
     r.add_argument(
         "--stt",
-        help=f"{RAIXIS_SEED} or on-device sensevoice:small / whisper-local / off"
+        help=f"{RAIXIS_SEED} or off"
         if official
         else "speech-to-text spec, e.g. sensevoice:small, whisper-local, openai:gpt-4o-mini-transcribe or off",
     )
@@ -1724,7 +1730,12 @@ def build_parser() -> argparse.ArgumentParser:
         else "send tiny requests to available providers (charges may apply)",
     )
     d.add_argument("--ping-spec", action="append", help="model spec to ping (repeatable)")
-    d.add_argument("--stt", help="check this speech-to-text spec instead of the configured one (e.g. sensevoice:small)")
+    d.add_argument(
+        "--stt",
+        help=f"check this speech-to-text spec instead of the configured one ({RAIXIS_SEED} or off)"
+        if official
+        else "check this speech-to-text spec instead of the configured one (e.g. sensevoice:small)",
+    )
     d.add_argument("--stt-language", metavar="CODE", help=STT_LANGUAGE_HELP)
     d.set_defaults(func=cmd_doctor)
 
@@ -1828,9 +1839,14 @@ def build_parser() -> argparse.ArgumentParser:
     speaker.set_defaults(func=cmd_speaker_profile)
     actions = speaker.add_subparsers(dest="action", required=True)
     for action in ("status", "prepare", "delete"):
-        actions.add_parser(action)
-    actions.add_parser("toggle").add_argument("value", choices=("on", "off"))
-    actions.add_parser("enroll").add_argument("--rate", type=int, choices=(24000, 16000), default=24000)
+        sub_cmd = actions.add_parser(action)
+        sub_cmd.add_argument("--mic-uid", default=None)
+    toggle_cmd = actions.add_parser("toggle")
+    toggle_cmd.add_argument("value", choices=("on", "off"))
+    toggle_cmd.add_argument("--mic-uid", default=None)
+    enroll_cmd = actions.add_parser("enroll")
+    enroll_cmd.add_argument("--rate", type=int, choices=(24000, 16000), default=24000)
+    enroll_cmd.add_argument("--mic-uid", default=None)
 
     speech = sub.add_parser("speech-model", help="on-device speech-to-text: download, check or remove the model")
     speech.add_argument("action", choices=["install", "status", "remove"])
@@ -1856,6 +1872,13 @@ def build_parser() -> argparse.ArgumentParser:
     na = nsub.add_parser("add", help='add a note for an app: stardive notes add Mail "Sign emails with Best, Sam"')
     na.add_argument("app")
     na.add_argument("text")
+    nu = nsub.add_parser("update", help="replace one note for an app by 0-based index")
+    nu.add_argument("app")
+    nu.add_argument("index", type=int)
+    nu.add_argument("text")
+    nrl = nsub.add_parser("remove-line", help="forget one note for an app by 0-based index")
+    nrl.add_argument("app")
+    nrl.add_argument("index", type=int)
     nr = nsub.add_parser("remove", help="forget every note for an app")
     nr.add_argument("app")
     nsub.add_parser("clear", help="forget all notes for all apps")
@@ -1874,6 +1897,14 @@ def build_parser() -> argparse.ArgumentParser:
     whoami.add_argument("--json", action="store_true", help="machine-readable JSON output")
     whoami.set_defaults(func=cmd_whoami)
 
+    recharge_url_p = sub.add_parser(
+        "recharge-url",
+        help="request a short-lived one-time web handoff URL for StarDive credits recharge",
+    )
+    recharge_url_p.add_argument("--fallback-url", default=None, help="optional validated fallback recharge URL")
+    recharge_url_p.add_argument("--json", action="store_true", help="machine-readable JSON output")
+    recharge_url_p.set_defaults(func=cmd_recharge_url)
+
     feedback = sub.add_parser("feedback", help="submit feedback to Raixis (reads JSON payload from stdin with --stdin)")
     feedback.add_argument("--stdin", action="store_true", help="read a JSON payload object from stdin")
     feedback.add_argument("--category", default="functional", help="feedback category")
@@ -1883,6 +1914,12 @@ def build_parser() -> argparse.ArgumentParser:
     feedback.add_argument("--image", action="append", default=[], help="optional PNG/JPEG/WebP screenshot path")
     feedback.add_argument("--json", action="store_true", help="machine-readable JSON output")
     feedback.set_defaults(func=cmd_feedback)
+
+    funnel = sub.add_parser("funnel", help="report a privacy-safe desktop activation funnel step to Raixis")
+    funnel.add_argument("stage", choices=["first_command_sent", "permissions_granted", "share_selected"])
+    funnel.add_argument("--mode", choices=["drive", "background"], default=None, help="optional coarse execution mode")
+    funnel.add_argument("--json", action="store_true", help="machine-readable JSON output")
+    funnel.set_defaults(func=cmd_funnel)
     return p
 
 
@@ -1929,6 +1966,12 @@ def cmd_notes(args) -> int:
                         f'so these will not be used. Add them under it: stardive notes add "{shown}" "..."',
                         file=sys.stderr,
                     )
+            case "update":
+                app, lines = store.update_line(args.app, args.index, args.text)
+                print(f"{app}: updated note #{args.index + 1} ({len(lines)} of {MAX_LINES})")
+            case "remove-line":
+                app, lines = store.remove_line(args.app, args.index)
+                print(f"{app}: {len(lines)} of {MAX_LINES} notes remaining")
             case "remove":
                 app = store.remove(args.app)
                 if app is None:
@@ -1973,6 +2016,10 @@ def _notes_json(args, cfg, store) -> int:
         match args.notes_cmd or "list":
             case "add":
                 out["app"], _ = store.add(args.app, args.text)
+            case "update":
+                out["app"], _ = store.update_line(args.app, args.index, args.text)
+            case "remove-line":
+                out["app"], _ = store.remove_line(args.app, args.index)
             case "remove":
                 out["app"] = store.remove(args.app)
                 if out["app"] is None:
@@ -2114,6 +2161,62 @@ def interpreter_line(executable: str | None = None, prefix: str | None = None, b
     return f"brain python: {exe} (Python {platform.python_version()}, {origin})"
 
 
+def _watch_windows_stdin_pipe() -> bool:
+    """Drain a Windows stdin pipe via non-blocking PeekNamedPipe until EOF.
+
+    Returns True if stdin was a Windows pipe (and has now closed), or False
+    when stdin is not a pipe (caller falls back to regular blocking read).
+    A blocking synchronous ReadFile/os.read on an open Windows anonymous pipe
+    holds the kernel synchronous file-object lock, which deadlocks DLL
+    initializers (e.g. NumPy/OpenBLAS calling GetFileType(stdin) during import).
+    """
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    FILE_TYPE_PIPE = 3
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.GetFileType.argtypes = [wintypes.HANDLE]
+    k32.GetFileType.restype = wintypes.DWORD
+    k32.PeekNamedPipe.argtypes = [
+        wintypes.HANDLE,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    k32.PeekNamedPipe.restype = wintypes.BOOL
+    k32.ReadFile.argtypes = [
+        wintypes.HANDLE,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        wintypes.LPVOID,
+    ]
+    k32.ReadFile.restype = wintypes.BOOL
+
+    try:
+        handle = wintypes.HANDLE(msvcrt.get_osfhandle(sys.stdin.fileno()))
+    except (OSError, ValueError):
+        return False
+    if k32.GetFileType(handle) != FILE_TYPE_PIPE:
+        return False
+
+    buf = ctypes.create_string_buffer(4096)
+    avail = wintypes.DWORD(0)
+    nread = wintypes.DWORD(0)
+    while True:
+        if not k32.PeekNamedPipe(handle, None, 0, None, ctypes.byref(avail), None):
+            return True
+        if avail.value > 0:
+            to_read = min(4096, avail.value)
+            if not k32.ReadFile(handle, buf, to_read, ctypes.byref(nread), None) or nread.value == 0:
+                return True
+        else:
+            time.sleep(0.05)
+
+
 def exit_with_app(stdin=None) -> None:
     """StarDive.app keeps our stdin open; when the app goes away (even a crash
     or force quit) stdin closes and the brain it started exits with it, so a
@@ -2126,12 +2229,14 @@ def exit_with_app(stdin=None) -> None:
     # sys.stdin.buffer.read() holds the buffer's lock, and a brain that shuts
     # down cleanly then aborts with "Fatal Python error: could not acquire
     # lock for <stdin> at interpreter shutdown" (public #1931).
+    use_win_pipe = stdin is None and sys.platform == "win32"
     read = stdin.read if stdin is not None else functools.partial(os.read, sys.stdin.fileno())
 
     def watch():
         try:
-            while read(4096):
-                pass
+            if not (use_win_pipe and _watch_windows_stdin_pipe()):
+                while read(4096):
+                    pass
         except (OSError, ValueError):
             pass
         # Started here, not only by the SIGTERM handler: a loop stuck in a
@@ -2259,7 +2364,7 @@ def cmd_serve(args):
         try:
             print(
                 f"pointer lane: {cfg.pointer} at {pointer_url(cfg.pointer, cfg)} "
-                "(used only by clients with a target app)",
+                "(inactive in single-screen mode)",
                 flush=True,
             )
         except PointerError as exc:
@@ -2303,18 +2408,19 @@ def cmd_serve(args):
         return 0
 
 
-def _mic_enroll(pcm):
+def _mic_enroll(pcm, *, mic_uid: str | None = None):
     from importlib.util import find_spec
 
     from .audio import speaker_embedding as speaker
-    from .audio.speaker_profile import MacSpeakerProfileStore
+    from .audio.speaker_profile import MacSpeakerProfileStore, normalize_speaker_mic_uid
 
     try:
         root = speaker.default_speaker_models_root()
         if not find_spec("sherpa_onnx") or not speaker.models_ready(root):
             return False, "请先准备本机声纹组件和模型。"
         vector = speaker.SpeakerEncoder(root).enroll_16k(pcm)
-        store = MacSpeakerProfileStore()
+        uid = normalize_speaker_mic_uid(mic_uid)
+        store = MacSpeakerProfileStore(mic_uid=uid) if uid else MacSpeakerProfileStore()
         enabled = store.status(expected_model_sha256=speaker.MODEL_SHA256) == "enabled"
         store.save_enrollment(vector, model_sha256=speaker.MODEL_SHA256, enabled=enabled)
         return True, "个人声纹已更新，开关保持原状。"
@@ -2362,7 +2468,7 @@ def cmd_mic_calibrate(args):
                 analysis = analyze_calibration(ambient, speech)
             store.save_calibration(uid, name, analysis)
             if args.also_enroll_speaker:
-                updated, note = _mic_enroll(speech)
+                updated, note = _mic_enroll(speech, mic_uid=uid)
         payload = store.status_payload(uid, name)
         payload.update(speaker_updated=updated, speaker_note=note)
         print(json.dumps(payload, ensure_ascii=False), flush=True)
@@ -2380,7 +2486,7 @@ def cmd_speaker_profile(args):
 
     from .audio import speaker_embedding as speaker
     from .audio.sources import resample
-    from .audio.speaker_profile import MacSpeakerProfileStore, SpeakerProfileError
+    from .audio.speaker_profile import MacSpeakerProfileStore, SpeakerProfileError, normalize_speaker_mic_uid
 
     root = speaker.default_speaker_models_root()
     runtime = find_spec("sherpa_onnx") is not None
@@ -2394,6 +2500,10 @@ def cmd_speaker_profile(args):
         raise SystemExit(1)
 
     try:
+        raw_uid = getattr(args, "mic_uid", None)
+        if raw_uid is not None and not raw_uid.strip():
+            raise ValueError
+        uid = normalize_speaker_mic_uid(raw_uid)
         if args.action == "prepare":
             previous = signal.signal(signal.SIGTERM, cancel)
             try:
@@ -2405,7 +2515,7 @@ def cmd_speaker_profile(args):
             print("error 请先准备声纹模型。", flush=True)
             return 1
 
-        store = MacSpeakerProfileStore()
+        store = MacSpeakerProfileStore(mic_uid=uid) if uid else MacSpeakerProfileStore()
         if args.action == "enroll":
             limit = args.rate * 2 * 16
             pcm = sys.stdin.buffer.read(limit + 1)
@@ -2433,6 +2543,7 @@ def cmd_speaker_profile(args):
                     "enabled": state == "enabled",
                     "broken": state == "broken",
                     "error": error,
+                    "mic_uid": uid or "default",
                 },
                 ensure_ascii=False,
             ),
@@ -2459,6 +2570,10 @@ def cmd_speech_model(args):
     brain; nothing here installs Python packages."""
     import signal
     import threading
+
+    if raixis_auth.is_official_build():
+        print("error 官方发行版不提供本机离线转写模型，请使用星图锐识实时语音或开源自编译版。", flush=True)
+        return 1
 
     from .audio import local_speech
 
@@ -2630,6 +2745,17 @@ def cmd_whoami(args) -> int:
     return 0
 
 
+def cmd_recharge_url(args) -> int:
+    from freefall import raixis_auth
+
+    url = raixis_auth.request_recharge_url(fallback_url=getattr(args, "fallback_url", None))
+    if args.json:
+        print(json.dumps({"ok": True, "url": url}, ensure_ascii=True))
+        return 0
+    print(url)
+    return 0
+
+
 def cmd_logout(args) -> int:
     from . import raixis_auth
 
@@ -2715,6 +2841,30 @@ def cmd_feedback(args) -> int:
         print(json.dumps({**result, "ok": True}, ensure_ascii=True))
         return 0
     print(f"Feedback submitted (id={result['id']}): {result['message']}")
+    return 0
+
+
+def cmd_funnel(args) -> int:
+    from freefall import raixis_auth
+
+    try:
+        result = raixis_auth.report_activation_funnel(args.stage, mode=args.mode)
+    except ValueError as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=True))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except (raixis_auth.RaixisAuthError, OSError) as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=True))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 3
+    if args.json:
+        print(json.dumps({**result, "ok": True}, ensure_ascii=True))
+        return 0
+    print(f"Funnel reported: {result['stage']}")
     return 0
 
 

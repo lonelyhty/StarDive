@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use crate::backend::{Accessibility, AxAction, Backends, Capture, Frame, Input};
 use crate::plan::{Held, PlannedEvent};
-use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
+use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding};
 use crate::protocol::{AxElement, DisplayInfo, Mode};
 
 /// 1280x800 JPEG: white, a blue button-sized block in the middle.
@@ -17,11 +17,9 @@ pub const FIXTURE_SIZE: [u32; 2] = [1280, 800];
 
 pub struct FakeCapture {
     pub display: DisplayInfo,
-    pub windows: Vec<WindowInfo>,
-    /// The owner the next frames report (Private mode). None = full screen.
-    pub owner: Option<TargetBinding>,
     pub grabs: Rc<RefCell<u32>>,
     pub pending: Rc<RefCell<bool>>,
+    pub stops: Rc<RefCell<u32>>,
 }
 
 impl FakeCapture {
@@ -34,10 +32,9 @@ impl FakeCapture {
                 scale: 1.0,
                 origin: [0.0, 0.0],
             },
-            windows: Vec::new(),
-            owner: None,
             grabs: Rc::new(RefCell::new(0)),
             pending: Rc::new(RefCell::new(false)),
+            stops: Rc::new(RefCell::new(0)),
         }
     }
 }
@@ -60,24 +57,21 @@ impl Capture for FakeCapture {
             self.display.height_pt,
         ])
     }
-    fn windows(&self) -> Vec<WindowInfo> {
-        self.windows.clone()
-    }
-    fn grab(&mut self, _display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+    fn grab(&mut self, _display: u32, _plan: &CapturePlan) -> Result<Frame, String> {
         *self.grabs.borrow_mut() += 1;
         *self.pending.borrow_mut() = false;
-        // The fixture stands in for whatever the plan allows; Private-mode
-        // frames report the owner the test set.
-        let owner = if plan.keep.is_some() { self.owner } else { None };
         Ok(Frame {
             jpeg: FIXTURE_JPEG.to_vec(),
             width: FIXTURE_SIZE[0],
             height: FIXTURE_SIZE[1],
-            owner,
         })
     }
     fn has_pending_frame(&mut self) -> bool {
         *self.pending.borrow()
+    }
+    fn stop_capture(&mut self) {
+        *self.stops.borrow_mut() += 1;
+        *self.pending.borrow_mut() = false;
     }
 }
 
@@ -187,6 +181,7 @@ impl ProcessProbe for FakeProbe {
 pub struct FakeHandles {
     pub grabs: Rc<RefCell<u32>>,
     pub pending: Rc<RefCell<bool>>,
+    pub stops: Rc<RefCell<u32>>,
     pub tree: Rc<RefCell<Vec<AxNode>>>,
     pub acted: Rc<RefCell<Vec<(String, AxAction)>>>,
     pub ax_reads: Rc<RefCell<Vec<TargetBinding>>>,
@@ -198,25 +193,16 @@ pub struct FakeHandles {
     pub frontmost: Rc<RefCell<Option<Option<TargetBinding>>>>,
 }
 
-/// Fake backends. `target` makes the fake capture report frames from that
-/// app instance and lists one window for it; it is also alive in the probe.
-pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
-    let mut capture = FakeCapture::new();
+/// Fake backends for single-screen offline tests.
+pub fn backends() -> (Backends, FakeHandles) {
+    let capture = FakeCapture::new();
     let probe = FakeProbe::default();
-    if let Some(t) = target {
-        capture.owner = Some(t);
-        capture.windows.push(WindowInfo {
-            owner: t,
-            rect: [100.0, 100.0, 800.0, 500.0],
-            on_screen: true,
-        });
-        probe.alive.borrow_mut().insert(t.pid, t.start_time);
-    }
     let ax = FakeAccessibility::default();
     let input = FakeInput::default();
     let handles = FakeHandles {
         grabs: capture.grabs.clone(),
         pending: capture.pending.clone(),
+        stops: capture.stops.clone(),
         tree: ax.tree.clone(),
         acted: ax.acted.clone(),
         ax_reads: ax.reads.clone(),

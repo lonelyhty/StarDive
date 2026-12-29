@@ -730,6 +730,31 @@ def _find(feed: Feed, current: tuple[int, int, int], platform: str, keys: list[b
     return Found(m, asset, feed.download_base + f"/{feed.repo}/releases/tag/{tag}")
 
 
+def _find_direct_channel(feed: Feed, current: tuple[int, int, int], platform: str, keys: list[bytes], timeout: float):
+    """Fallback to `<direct_base>/channels/<platform>/stardive-update.json` when the root
+    manifest is a single-platform release (e.g. macOS-only) that omitted `platform`."""
+    if not feed.direct_base or platform not in PLATFORMS:
+        return None
+    chan_base = f"{feed.direct_base}/channels/{platform}"
+    try:
+        manifest_raw = fetch(feed, f"{chan_base}/{MANIFEST_NAME}", MAX_MANIFEST_BYTES, timeout=timeout)
+        sig = fetch(feed, f"{chan_base}/{SIGNATURE_NAME}", MAX_SIGNATURE_BYTES, timeout=timeout)
+    except UpdateError as exc:
+        if exc.status in (403, 404):
+            return None
+        raise
+    verify_signature(manifest_raw, sig, keys)
+    m = parse_manifest(manifest_raw)
+    if parse_version(m.version) <= current:
+        return {"status": "up_to_date", "message": "StarDive is up to date."}
+    asset = m.assets.get(platform)
+    if asset is None:
+        return None
+    if feed.scheme == "https" and m.notes_url and urlsplit(m.notes_url).scheme != "https":
+        raise UpdateError("The update's manifest is not valid, so the update was refused (notes_url).")
+    return Found(m, asset, m.notes_url or feed.releases_page)
+
+
 def _find_direct(feed: Feed, current: tuple[int, int, int], platform: str, keys: list[bytes], timeout: float):
     """Fetch and verify stardive-update.json + .sig from a direct static mirror."""
     manifest_raw = fetch(feed, feed.asset_url("", MANIFEST_NAME), MAX_MANIFEST_BYTES, timeout=timeout)
@@ -740,6 +765,9 @@ def _find_direct(feed: Feed, current: tuple[int, int, int], platform: str, keys:
         return {"status": "up_to_date", "message": "StarDive is up to date."}
     asset = m.assets.get(platform)
     if asset is None:
+        channel_found = _find_direct_channel(feed, current, platform, keys, timeout)
+        if channel_found is not None:
+            return channel_found
         return {
             "status": "no_build",
             "version": m.version,
@@ -1027,6 +1055,34 @@ def _pick_combined_update(
     status = hotfix.runtime_status(patch_root=patch_root)
     eff_shell = shell_version or status["bundled_version"] or current
     eff_deps = deps_sha256 or status["deps_sha256"]
+    if windows_desktop:
+        # Windows desktop uses an independent version sequence and its own signed
+        # EXE channel under stardive/windows/. Never mix in the root mainline
+        # brain hotfix feed or let a legacy root patch version hide a newer EXE.
+        if platform != "windows-x64" or feed is not None:
+            raise UpdateError("Unexpected Windows desktop update channel")
+        win4 = hotfix.parse_version4(eff_shell)
+        win_current = f"{win4[0]}.{win4[1]}.{win4[2]}"
+        desktop = Feed.starixs_mirror(OFFICIAL_OSS_BASE + "/windows")
+        try:
+            installer_out = check(win_current, platform, feed=desktop)
+        except UpdateError as exc:
+            if not exc.recoverable:
+                raise
+            mirror = Feed.starixs_mirror(OFFICIAL_MIRROR_BASE + "/windows")
+            installer_out = check(win_current, platform, feed=mirror)
+        if installer_out.get("status") == "available":
+            asset = installer_out.get("asset") or {}
+            if (
+                asset.get("name") != "StarDive-windows-x64.exe"
+                or asset.get("publisher") != "Beijing Starixs Technology Co., Ltd"
+            ):
+                raise UpdateError("Unexpected Windows installer or publisher")
+            return {**installer_out, "kind": "installer", "current": win_current}
+        if installer_out.get("status") == "up_to_date":
+            return {**installer_out, "current": win_current}
+        return installer_out
+
     eff_current = current
     if status["patch_version"] and hotfix.parse_version4(status["patch_version"]) > hotfix.parse_version4(eff_current):
         eff_current = status["patch_version"]
@@ -1037,28 +1093,7 @@ def _pick_combined_update(
     installer_err: UpdateError | None = None
     installer_out: dict | None = None
     try:
-        if windows_desktop:
-            # The root manifest serves the CLI MSI and brain hotfixes. Only
-            # full Windows GUI installers have their own signed EXE channel.
-            if platform != "windows-x64" or feed is not None:
-                raise UpdateError("Unexpected Windows desktop update channel")
-            desktop = Feed.starixs_mirror(OFFICIAL_OSS_BASE + "/windows")
-            try:
-                installer_out = check(base_current_3, platform, feed=desktop)
-            except UpdateError as exc:
-                if not exc.recoverable:
-                    raise
-                mirror = Feed.starixs_mirror(OFFICIAL_MIRROR_BASE + "/windows")
-                installer_out = check(base_current_3, platform, feed=mirror)
-            if installer_out.get("status") == "available":
-                asset = installer_out.get("asset") or {}
-                if (
-                    asset.get("name") != "StarDive-windows-x64.exe"
-                    or asset.get("publisher") != "Beijing Starixs Technology Co., Ltd"
-                ):
-                    raise UpdateError("Unexpected Windows installer or publisher")
-        else:
-            installer_out = check(base_current_3, platform, feed=feed)
+        installer_out = check(base_current_3, platform, feed=feed)
     except UpdateError as exc:
         if not exc.recoverable:
             raise
@@ -1169,7 +1204,11 @@ def cmd_update(args) -> int:
             if getattr(args, "clear", False):
                 out = hotfix.clear_patch(patch_root=patch_root)
             else:
-                out = hotfix.record_health(patch_root=patch_root, ok=bool(getattr(args, "ok", False)))
+                out = hotfix.record_health(
+                    patch_root=patch_root,
+                    ok=bool(getattr(args, "ok", False)),
+                    patch_version=getattr(args, "patch_version", None),
+                )
         else:
             raise UpdateError(f"Unknown update subcommand: {args.update_cmd}")
     except UpdateError as exc:
@@ -1243,4 +1282,5 @@ def add_parser(sub) -> None:
             grp.add_argument("--ok", action="store_true", help="mark active hotfix as healthy")
             grp.add_argument("--failed", action="store_true", help="record a startup failure (rolls back after 2)")
             grp.add_argument("--clear", action="store_true", help="deactivate active hotfix immediately")
+            sp.add_argument("--patch-version", default=None, help="expected hotfix patch version running in the brain")
         sp.set_defaults(func=cmd_update)

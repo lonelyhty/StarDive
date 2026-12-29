@@ -17,7 +17,6 @@ public enum EventType {
     public static let liveStart = "live.start"
     public static let liveStop = "live.stop"
     public static let axResult = "ax.result"
-    public static let axElements = "ax.elements"
     /// The user's local memory as short planner context ("" = none).
     public static let memorySet = "memory.set"
     public static let routinesSet = "routines.set"
@@ -25,6 +24,8 @@ public enum EventType {
     public static let answerInsert = "answer.insert"
     /// The user cleared, dismissed or paused drawings, or one moved (docs/draw.md).
     public static let drawEvent = "draw.event"
+    /// User interaction or timer callback emitted from an active micro-surface.
+    public static let uiAction = "ui.action"
     // brain -> client
     public static let liveState = "live.state"
     public static let liveTranscript = "live.transcript"
@@ -42,6 +43,8 @@ public enum EventType {
     public static let taskUpdated = "task.updated"
     public static let clockReport = "clock.report"
     public static let error = "error"
+    public static let uiSurface = "ui.surface"
+    public static let uiSurfaceClose = "ui.surface.close"
 }
 
 /// `{"type", "id", "session", "ts", "data"}`.
@@ -72,20 +75,6 @@ public struct Envelope: Codable, Equatable, Sendable {
 
     public func encoded() throws -> String {
         String(decoding: try Self.encoder().encode(self), as: UTF8.self)
-    }
-
-    // Full tables can contain 150 controls. Encode them directly in the v1
-    // envelope without decoding each row into JSONValue on the main queue.
-    package static func encodedElements(_ elements: AXElements, session: String?, ts: Double) throws -> String {
-        struct TableEvent: Encodable {
-            let type = EventType.axElements
-            let id = Envelope.newID()
-            let session: String?
-            let ts: Double
-            let data: AXElements
-        }
-        let event = TableEvent(session: session, ts: ts, data: elements)
-        return String(decoding: try encoder().encode(event), as: UTF8.self)
     }
 
     public static func decode(_ text: String) throws -> Envelope {
@@ -134,9 +123,6 @@ public struct SessionCreate: Codable, Equatable, Sendable {
     public var modes: [String]
     public var mode: String
     public var input_backend: String
-    public var target_app: String?
-    /// "screen" (whole display) or "app" (Private mode: only target_app's windows).
-    public var capture: String?
     /// false: the user turned confirmations off; the brain asks only before
     /// quitting an app or closing a window or tab.
     public var confirmations: Bool?
@@ -144,16 +130,14 @@ public struct SessionCreate: Codable, Equatable, Sendable {
     /// "draw" (shapes, ink and the answer card), "draw.visible" (drawings are in the frames).
     public var capabilities: [String]?
 
-    public init(client: String = StarDive.clientName, displays: [DisplayInfo], mode: InputMode = .defaultMode, inputBackend: String, targetApp: String? = nil,
-                capture: CaptureMode = .defaultMode, confirmations: Bool = true,
+    public init(client: String = StarDive.clientName, displays: [DisplayInfo], mode: InputMode = .defaultMode, inputBackend: String,
+                confirmations: Bool = true,
                 capabilities: [String]? = StarDive.capabilities) {
         self.client = client
         self.displays = displays
         self.modes = [mode.rawValue]
         self.mode = mode.rawValue
         self.input_backend = inputBackend
-        self.target_app = targetApp
-        self.capture = capture.rawValue
         self.confirmations = confirmations ? nil : false
         self.capabilities = capabilities
     }
@@ -165,13 +149,13 @@ public struct SessionCreate: Codable, Equatable, Sendable {
 /// the offline fake stay reachable from `stardive-client` for development only.
 public enum LiveProviders {
     public static let appDefault = "gemini-live:gemini-live-1"
-    static let skydiveModel = "qwen3.8-omni-flash-realtime"
-    public static let qwenDirect = "qwen-direct:\(skydiveModel)"
-    public static let raixisSkydive = "raixis-realtime:\(skydiveModel)"
+    static let stardiveModel = "qwen3.8-omni-flash-realtime"
+    public static let qwenDirect = "qwen-direct:\(stardiveModel)"
+    public static let raixisStarDive = "raixis-realtime:\(stardiveModel)"
 
-    public static func isSkydive(_ spec: String?) -> Bool {
+    public static func isStarDive(_ spec: String?) -> Bool {
         guard let spec else { return false }
-        return spec == qwenDirect || spec == raixisSkydive || spec.hasPrefix("qwen-direct:")
+        return spec == qwenDirect || spec == raixisStarDive || spec.hasPrefix("qwen-direct:")
     }
 
     public static let appVendors: Set<String> = ["gemini-live", "gemini", "gemini-duplex", "openai-realtime", "realtime", "openai", "qwen-direct"]
@@ -318,6 +302,7 @@ public struct LiveTranscript: Codable, Equatable, Sendable {
     public var final: Bool?
     public var confirm_id: String?
     public var audio_seq: UInt32?
+    public var recording_seq: UInt32?
     public var kind: String?
     public var options: [String]?
     public var after_reply: Bool?
@@ -347,7 +332,29 @@ public struct LiveActivity: Codable, Equatable, Sendable {
 
 public struct FrameRequest: Codable, Equatable, Sendable {
     public var max_edge: Int
-    public init(max_edge: Int) { self.max_edge = max_edge }
+    /// Optional `[x, y, w, h]` sub-region on the `0..1000` normalized grid of the
+    /// shared display or target app for native physical-pixel ROI capture.
+    public var region: [Int]? = nil
+    public var inspect_id: UInt32?
+    public init(max_edge: Int, region: [Int]? = nil, inspectID: UInt32? = nil) {
+        self.inspect_id = inspectID
+        self.max_edge = max_edge
+        self.region = region
+    }
+
+    public init(from decoder: Decoder) throws {
+        let data = try decoder.container(keyedBy: CodingKeys.self)
+        max_edge = try data.decode(Int.self, forKey: .max_edge)
+        region = try data.decodeIfPresent([Int].self, forKey: .region)
+        if data.contains(.inspect_id) {
+            let id = try data.decode(UInt32.self, forKey: .inspect_id)
+            guard id > 0, region != nil else {
+                throw DecodingError.dataCorruptedError(forKey: .inspect_id, in: data,
+                                                      debugDescription: "Expected a positive ID for a region request")
+            }
+            inspect_id = id
+        }
+    }
 }
 
 public struct AXQuery: Codable, Equatable, Sendable {
@@ -429,26 +436,6 @@ public struct AXResult: Codable, Equatable, Sendable {
         self.elements = elements
         self.windows = windows
         self.frame = frame
-    }
-}
-
-/// `ax.elements`: the target app's numbered element table, pushed after the
-/// frame it was read for. `unchanged: true` (no `elements`) says table
-/// `table` still holds for frame `frame_seq`.
-public struct AXElements: Codable, Equatable, Sendable {
-    public var table: String
-    public var frame_seq: UInt32
-    public var frame: [Int]  // [w, h] of the frame the rects are in
-    public var elements: [AXElementInfo]?
-    public var truncated: Bool?
-    public var unchanged: Bool?
-    public init(table: String, frameSeq: UInt32, frame: [Int], elements: [AXElementInfo]?, truncated: Bool? = nil, unchanged: Bool? = nil) {
-        self.table = table
-        frame_seq = frameSeq
-        self.frame = frame
-        self.elements = elements
-        self.truncated = truncated
-        self.unchanged = unchanged
     }
 }
 
@@ -553,19 +540,24 @@ public struct ClientState: Codable, Equatable, Sendable {
     public var frontmost_app: String?
     /// The bundle id of the app `frontmost_app` names, under the same rule.
     public var frontmost_bundle: String? = nil
-    public var pointer: Point
+    public var pointer: Point?
     public var ax_focus: Focus?
     /// While the app holds every frame (a password field it cannot hide,
     /// or no Accessibility access): the reason, and since when (session clock).
     public var frames_held: String? = nil
     public var frames_held_since: Double? = nil
-    public init(held: [String], frontmostApp: String?, pointerX: Double, pointerY: Double, axFocus: (role: String, title: String)? = nil,
+    public init(held: [String], frontmostApp: String?, pointer: Point?, axFocus: (role: String, title: String)? = nil,
                 focusContext: String? = nil, focusAfterCmd: String? = nil) {
         self.held = held
         self.frontmost_app = frontmostApp
-        self.pointer = Point(x: pointerX, y: pointerY)
+        self.pointer = pointer
         let context = focusContext.flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 }
         self.ax_focus = axFocus.map { Focus(role: $0.role, title: $0.title, context: context, after_cmd: focusAfterCmd) }
+    }
+    public init(held: [String], frontmostApp: String?, pointerX: Double, pointerY: Double, axFocus: (role: String, title: String)? = nil,
+                focusContext: String? = nil, focusAfterCmd: String? = nil) {
+        self.init(held: held, frontmostApp: frontmostApp, pointer: Point(x: pointerX, y: pointerY),
+                  axFocus: axFocus, focusContext: focusContext, focusAfterCmd: focusAfterCmd)
     }
 }
 
@@ -576,12 +568,8 @@ public struct FrameMeta: Codable, Equatable, Sendable {
     public var display: UInt32
     public var scale: Double
     public var changed_rect: [Int]?  // [x, y, w, h] in frame pixels; [] = unchanged (heartbeat)
-    /// Screen area the frame shows, `[x, y, w, h]` in global points, when it is
-    /// a crop (the target app's windows) rather than the whole display.
+    /// Screen area the frame shows, `[x, y, w, h]` in global points.
     public var region: [Double]?
-    /// Target-app capture: the number of the app's windows in the frame. A
-    /// change (a dialog or sheet opened) always matters, however small.
-    public var windows: Int?
     /// When the pixels were captured (session clock, never after the frame's
     /// ts). The brain counts a frame captured after a command's `at` as
     /// showing it, even when the frame arrives before the acknowledgement.
@@ -594,9 +582,19 @@ public struct FrameMeta: Codable, Equatable, Sendable {
     public var tile_diff_ratio: Double? = nil
     /// Fraction of 32x32 RGB tiles whose max channel delta is >= 12 from the previous emitted frame.
     public var tile_rgb_diff_ratio: Double? = nil
+    /// Sparse lossless 32x32 changed tile summaries: `[tile_idx, changed_px, max_delta, span_w, span_h]`.
+    public var diff_tiles: [[Int]]? = nil
+    /// True when more than 32 tiles changed in this frame (or on initial/resized frame).
+    public var diff_tile_overflow: Bool? = nil
+    /// Exact `[x, y, w, h]` normalized `0..1000` sub-region actually captured for an
+    /// on-demand native ROI frame; omitted on full-surface frames.
+    public var crop_region: [Double]? = nil
+    public var inspect_id: UInt32?
     public init(seq: UInt32, width: Int, height: Int, display: UInt32, scale: Double, changedRect: [Int]?, region: [Double]? = nil,
-                windows: Int? = nil, captured: Double? = nil, tileGrid: String? = nil,
-                tileDiffRatio: Double? = nil, tileRGBDiffRatio: Double? = nil) {
+                captured: Double? = nil, tileGrid: String? = nil,
+                tileDiffRatio: Double? = nil, tileRGBDiffRatio: Double? = nil,
+                diffTiles: [[Int]]? = nil, diffTileOverflow: Bool? = nil,
+                cropRegion: [Double]? = nil, inspectID: UInt32? = nil) {
         self.seq = seq
         self.width = width
         self.height = height
@@ -604,18 +602,20 @@ public struct FrameMeta: Codable, Equatable, Sendable {
         self.scale = scale
         self.changed_rect = changedRect
         self.region = region
-        self.windows = windows
         self.captured = captured
         self.tile_grid = tileGrid
         self.tile_diff_ratio = tileDiffRatio
         self.tile_rgb_diff_ratio = tileRGBDiffRatio
+        self.diff_tiles = diffTiles
+        self.diff_tile_overflow = diffTileOverflow
+        self.crop_region = cropRegion
+        self.inspect_id = inspectID
     }
 }
 
 // MARK: - Typed payloads (brain -> client)
 
 public struct SessionCreated: Codable, Equatable, Sendable {
-    public var display_segments: Bool? = nil
     public var discard_audio: Bool? = nil
     public var speech_fallback_id: Bool? = nil
     public var routines: Bool? = nil
@@ -709,10 +709,6 @@ public struct WireCommand: Codable, Equatable, Sendable {
     public var after_click: String?
     /// A verified folder row. Drive always double-clicks. Background binds only result-only requests.
     public var open_folder: ElementRef?
-    /// Only after input.single_window negotiation. Never send an unguarded replacement.
-    public var single_window: Bool?
-    /// Windows-only proof. A Mac must refuse the command if this is present.
-    public var private_click_seq: UInt32?
     public init(cmdID: String, line: String, frameSeq: UInt32? = nil, mode: String? = nil, element: ElementRef? = nil,
                 axOnly: Bool? = nil, frameTs: Double? = nil, epoch: Int? = nil, elapsedCreditMs: Double? = nil,
                 readonlyMode: Bool? = nil, sensitiveIntent: Bool? = nil,
@@ -730,34 +726,6 @@ public struct WireCommand: Codable, Equatable, Sendable {
         self.mode = mode
         self.element = element
         self.ax_only = axOnly
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        cmd_id = try c.decode(String.self, forKey: .cmd_id)
-        line = try c.decode(String.self, forKey: .line)
-        target = try c.decodeIfPresent(Target.self, forKey: .target)
-        mode = try c.decodeIfPresent(String.self, forKey: .mode)
-        image = try c.decodeIfPresent(Picture.self, forKey: .image)
-        frame_seq = try c.decodeIfPresent(UInt32.self, forKey: .frame_seq)
-        frame_ts = try c.decodeIfPresent(Double.self, forKey: .frame_ts)
-        epoch = try c.decodeIfPresent(Int.self, forKey: .epoch)
-        elapsed_credit_ms = try c.decodeIfPresent(Double.self, forKey: .elapsed_credit_ms)
-        readonly_mode = try c.decodeIfPresent(Bool.self, forKey: .readonly_mode)
-        sensitive_intent = try c.decodeIfPresent(Bool.self, forKey: .sensitive_intent)
-        confirm_handoff = try c.decodeIfPresent(Bool.self, forKey: .confirm_handoff)
-        confirm_token = try c.decodeIfPresent(String.self, forKey: .confirm_token)
-        element = try c.decodeIfPresent(ElementRef.self, forKey: .element)
-        ax_only = try c.decodeIfPresent(Bool.self, forKey: .ax_only)
-        after_click = try c.decodeIfPresent(String.self, forKey: .after_click)
-        open_folder = try c.decodeIfPresent(ElementRef.self, forKey: .open_folder)
-        // A null guard must never become an ordinary click or key press.
-        if c.contains(.private_click_seq) {
-            private_click_seq = try c.decode(UInt32.self, forKey: .private_click_seq)
-        }
-        if c.contains(.single_window) {
-            single_window = try c.decode(Bool.self, forKey: .single_window)
-        }
     }
 }
 
@@ -937,14 +905,66 @@ public struct ErrorEvent: Codable, Equatable, Sendable {
     }
 }
 
+public struct UIAction: Codable, Equatable, Sendable {
+    public var surface_id: String
+    public var action: String
+    public var epoch: Int?
+    public var context: JSONValue?
+
+    public init(surfaceID: String, action: String, epoch: Int? = nil, context: JSONValue? = nil) {
+        self.surface_id = surfaceID
+        self.action = action
+        self.epoch = epoch
+        self.context = context
+    }
+}
+
+public struct UISurface: Codable, Equatable, Sendable {
+    public var surface_id: String
+    public var op: String          // upsert | patch_data
+    public var placement: String   // island | corner_pill
+    public var lifecycle: String   // ephemeral | pinned
+    public var epoch: Int?
+    public var ttl_ms: Int?
+    public var fallback_text: String
+    public var components: [JSONValue]?
+    public var data: JSONValue?
+
+    public init(surfaceID: String, op: String = "upsert", placement: String, lifecycle: String,
+                epoch: Int? = nil, ttlMs: Int? = nil, fallbackText: String,
+                components: [JSONValue]? = nil, data: JSONValue? = nil) {
+        self.surface_id = surfaceID
+        self.op = op
+        self.placement = placement
+        self.lifecycle = lifecycle
+        self.epoch = epoch
+        self.ttl_ms = ttlMs
+        self.fallback_text = fallbackText
+        self.components = components
+        self.data = data
+    }
+}
+
+public struct UISurfaceClose: Codable, Equatable, Sendable {
+    public var surface_id: String
+    public var include_pinned: Bool?
+    public var reason: String?
+
+    public init(surfaceID: String, includePinned: Bool? = nil, reason: String? = nil) {
+        self.surface_id = surfaceID
+        self.include_pinned = includePinned
+        self.reason = reason
+    }
+}
+
 public enum StarDive {
-    public static let version = "0.0.24"
+    public static let version = "0.0.30"
     public static let clientName = "StarDive.app/0.0"
     /// Value put in kCGEventSourceUserData on every event StarDive posts, so the
     /// listen-only tap can tell agent input from user input. Same as the Python core.
     public static let eventTag: Int64 = 0x05C7_D1FE
     public static let defaultBrainURL = "ws://127.0.0.1:8765/v1/session"
-    public static let capabilities = ["ax.query", "ax.elements", "live", "voice.out"]
+    public static let capabilities = ["ax.query", "live", "voice.out"]
     /// Instant commands that need no model or key (src/freefall/instant.py).
     public static let instantExamples = ["scroll down", "next tab", "zoom in", "open Safari", "again"]
 }

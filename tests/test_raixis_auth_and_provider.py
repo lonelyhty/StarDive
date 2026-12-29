@@ -262,6 +262,39 @@ def test_windows_desktop_session_encrypted(tmp_path, monkeypatch):
     assert store.load() is None
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows user DPAPI")
+def test_windows_persistent_brain_reuses_encrypted_desktop_session(tmp_path, monkeypatch):
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.delenv("STARDIVE_RAIXIS_CREDENTIAL_FILE", raising=False)
+    monkeypatch.delenv("SEEDDIVE_RAIXIS_CREDENTIAL_FILE", raising=False)
+    monkeypatch.delenv("STARDIVE_DESKTOP_UI", raising=False)
+    monkeypatch.delenv("FREEFALL_EXIT_WITH_APP", raising=False)
+
+    # Plain CLI, Desktop UI, and Persistent Brain all unify on DPAPI-protected raixis_session.bin.
+    cli_store = raixis_auth.default_store()
+    assert isinstance(cli_store, FileCredentialStore)
+    assert cli_store.path == tmp_path / ".stardive" / "raixis_session.bin"
+    assert cli_store.protected is True
+
+    # Desktop UI (bridge.py) writes the DPAPI-protected raixis_session.bin.
+    monkeypatch.setenv("STARDIVE_DESKTOP_UI", "1")
+    ui_store = raixis_auth.default_store()
+    assert isinstance(ui_store, FileCredentialStore)
+    assert ui_store.path == tmp_path / ".stardive" / "raixis_session.bin"
+    assert ui_store.protected is True
+    session = _sample_session()
+    ui_store.save(session)
+
+    # Persistent WS Brain (brain_manager.rs) sets FREEFALL_EXIT_WITH_APP=1 without STARDIVE_DESKTOP_UI.
+    monkeypatch.delenv("STARDIVE_DESKTOP_UI", raising=False)
+    monkeypatch.setenv("FREEFALL_EXIT_WITH_APP", "1")
+    brain_store = raixis_auth.default_store()
+    assert isinstance(brain_store, FileCredentialStore)
+    assert brain_store.path == tmp_path / ".stardive" / "raixis_session.bin"
+    assert brain_store.protected is True
+    assert brain_store.load() == session
+
+
 def _store_symlink(monkeypatch, link, target):
     try:
         link.symlink_to(target, target_is_directory=target.is_dir())
@@ -1340,9 +1373,96 @@ def test_loopback_idle_hanging_client_does_not_block_callback_or_teardown(monkey
     assert resp_headers == {
         "status": "200",
         "referrer_policy": "no-referrer",
-        "csp": "default-src 'none'",
+        "csp": raixis_auth.CALLBACK_CSP,
         "cache_control": "no-store",
     }
+    assert resp_headers["csp"].startswith("default-src 'none'; style-src 'sha256-")
+    assert "'unsafe-inline'" not in resp_headers["csp"]
+    assert "script-src" not in resp_headers["csp"]
+
+
+def test_callback_pages_security_csp_i18n_and_brand_assets(monkeypatch, tmp_path):
+    from freefall.raixis_callback_page import (
+        CALLBACK_CSP,
+        CALLBACK_STYLE_SHA256,
+        choose_callback_lang,
+        render_callback_page,
+    )
+
+    # Language selection follows RFC 9110 q-values and defaults cleanly to English.
+    assert choose_callback_lang(None) == "en"
+    assert choose_callback_lang("") == "en"
+    assert choose_callback_lang("zh-CN,zh;q=0.9,en;q=0.8") == "zh"
+    assert choose_callback_lang("en-US,en;q=0.9,zh-CN;q=0.8") == "en"
+    assert choose_callback_lang("zh-Hant-TW") == "zh"
+    assert choose_callback_lang("ja-JP,zh-CN;q=0.7") == "zh"
+    assert choose_callback_lang("zh;q=0, en;q=0.5") == "en"
+    assert choose_callback_lang("zh-CN;q=0.8, en-US;q=0.8") == "zh"
+    assert choose_callback_lang("en-US;q=0.8, zh-CN;q=0.8") == "en"
+    assert choose_callback_lang("fr-FR,de;q=0.9") == "en"
+    assert choose_callback_lang("zh;q=NaN, en;q=0.5") == "en"
+    assert choose_callback_lang("zh;q=2.0, en;q=0.5") == "en"
+
+    # Strict CSP: zero JS, zero unsafe-inline, zero remote resources, SHA-256 style hash.
+    assert "default-src 'none'" in CALLBACK_CSP
+    assert f"style-src 'sha256-{CALLBACK_STYLE_SHA256}'" in CALLBACK_CSP
+    assert "img-src data:" in CALLBACK_CSP
+    assert "base-uri 'none'" in CALLBACK_CSP
+    assert "form-action 'none'" in CALLBACK_CSP
+    assert "frame-ancestors 'none'" in CALLBACK_CSP
+    assert "'unsafe-inline'" not in CALLBACK_CSP
+    assert "script-src" not in CALLBACK_CSP
+
+    for kind in ("ok", "already", "denied", "bad_state", "missing_code", "not_found"):
+        for header, expected_lang in (("zh-CN,zh;q=0.9,en;q=0.8", "zh-CN"), ("en-US,en;q=0.9", "en")):
+            html = render_callback_page(kind, accept_language=header)
+            assert f'<html lang="{expected_lang}">' in html
+            assert '<link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,' in html
+            assert '<svg class="brand-mark"' in html
+            assert "<script" not in html.lower()
+            assert "style=" not in html.lower()
+            assert "http://" not in html.replace("http://www.w3.org/2000/svg", "")
+            assert "https://" not in html
+            # Extracted <style> body hash must match the CSP header byte-for-byte.
+            style_start = html.index("<style>") + len("<style>")
+            style_end = html.index("</style>", style_start)
+            style_body = html[style_start:style_end]
+            actual_hash = base64.b64encode(hashlib.sha256(style_body.encode("utf-8")).digest()).decode("ascii")
+            assert actual_hash == CALLBACK_STYLE_SHA256
+
+    # End-to-end loopback response reflects Accept-Language without ever echoing untrusted header text.
+    store = FileCredentialStore(tmp_path / "raixis_zh.json")
+    seen: dict[str, object] = {}
+
+    def zh_opener(url: str) -> bool:
+        qs = parse_qs(urlsplit(url).query)
+        port = int(qs["port"][0])
+        state = qs["state"][0]
+
+        def drive() -> None:
+            opener_http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/callback?code=zh-secret-code&state={state}",
+                headers={"Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8,x-probe-leak"},
+            )
+            with opener_http.open(req, timeout=5) as r:
+                seen["status"] = r.status
+                seen["csp"] = r.headers.get("Content-Security-Policy", "")
+                seen["body"] = r.read().decode("utf-8")
+
+        threading.Thread(target=drive, daemon=True).start()
+        return True
+
+    monkeypatch.setattr(raixis_auth, "exchange_code", lambda code, verifier, **kw: _sample_session())
+    monkeypatch.setattr(raixis_auth, "fetch_account", lambda **kw: _sample_account())
+    account = login_via_browser(store=store, browser_opener=zh_opener, timeout_s=5.0)
+    assert account["email"] == "user@example.com"
+    assert seen["status"] == 200
+    assert seen["csp"] == CALLBACK_CSP
+    body = str(seen["body"])
+    assert "已登录 StarDive" in body
+    assert "zh-secret-code" not in body
+    assert "x-probe-leak" not in body
 
 
 def test_keychain_rejects_oversized_payload_leading_dash_and_caps_load_stdout(monkeypatch):
@@ -2996,7 +3116,7 @@ def test_cli_enforces_raixis_only_surface_and_retains_self_test(official_build, 
 
     # 2. Logged out: `run` and `serve` fail with exit code 3.
     monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: False)
-    assert cli.main(["run", "--config", str(cfg_path), "--text", "hi", "--no-tap"]) == 3
+    assert cli.main(["run", "--config", str(cfg_path), "--text", "hi"]) == 3
     assert "stardive login" in capsys.readouterr().err
     assert cli.main(["serve", "--config", str(cfg_path), "--port", "0"]) == 3
     assert "stardive login" in capsys.readouterr().err
@@ -3010,6 +3130,9 @@ def test_cli_enforces_raixis_only_surface_and_retains_self_test(official_build, 
         ["run", "--config", str(cfg_path), "--provider", "ark:coze-2-2-turbo-261215", "--text", "hi"],
         ["run", "--config", str(cfg_path), "--decider", "openai:gpt-6-luna", "--text", "hi"],
         ["run", "--config", str(cfg_path), "--stt", "openai:gpt-4o-mini-transcribe", "--text", "hi"],
+        ["run", "--config", str(cfg_path), "--stt", "whisper-local", "--text", "hi"],
+        ["run", "--config", str(cfg_path), "--stt", "sensevoice:small", "--text", "hi"],
+        ["run", "--config", str(cfg_path), "--stt", "qwen3-asr:1.7b", "--text", "hi"],
         ["run", "--config", str(cfg_path), "--key-env", "openai=OPENAI_API_KEY", "--text", "hi"],
         ["serve", "--config", str(cfg_path), "--provider", "fake:demo", "--port", "0"],
         ["serve", "--config", str(cfg_path), "--provider", "openrouter:anthropic/claude-haiku-5.5", "--port", "0"],
@@ -3020,7 +3143,10 @@ def test_cli_enforces_raixis_only_surface_and_retains_self_test(official_build, 
         assert rc == 2, (argv, rc, err)
         assert "raixis:*" in err or "stardive login" in err, (argv, err)
 
-    # 4. Internal `--self-test` still allows `fake:demo` offline without Raixis login and preserves local STT.
+    assert cli.main(["speech-model", "status"]) == 1
+    assert "官方发行版" in capsys.readouterr().out
+
+    # 4. Internal `--self-test` still allows `fake:demo` offline without Raixis login and clamps STT to off.
     monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: False)
     seen_cfgs: list[Config] = []
 
@@ -3033,6 +3159,7 @@ def test_cli_enforces_raixis_only_surface_and_retains_self_test(official_build, 
         ["serve", "--config", str(cfg_path), "--self-test", "--app-provider", "fake:demo", "--port", "0"]
     ) in (0, None)
     assert seen_cfgs[-1].provider == "fake:demo" and seen_cfgs[-1].stt == "off"
+    assert not seen_cfgs[-1].app_notes and seen_cfgs[-1].stt_language == ""
     assert cli.main(
         [
             "serve",
@@ -3043,15 +3170,21 @@ def test_cli_enforces_raixis_only_surface_and_retains_self_test(official_build, 
             "fake:demo",
             "--stt",
             "whisper-local",
+            "--stt-language",
+            "zh",
             "--port",
             "0",
         ]
     ) in (0, None)
-    assert seen_cfgs[-1].provider == "fake:demo" and seen_cfgs[-1].stt == "whisper-local"
+    assert seen_cfgs[-1].provider == "fake:demo" and seen_cfgs[-1].stt == "off"
+    assert not seen_cfgs[-1].app_notes and seen_cfgs[-1].stt_language == ""
 
-    # 5. Direct enforce_raixis_config accepts Raixis + local STT and rejects wildcard/third-party allowlists.
-    ok_cfg = raixis_auth.enforce_raixis_config(Config(stt="sensevoice:small", decider="local"))
-    assert ok_cfg.stt == "sensevoice:small"
+    # 5. Direct enforce_raixis_config accepts Raixis / off STT, rejects local STT and wildcard/third-party allowlists.
+    ok_cfg = raixis_auth.enforce_raixis_config(Config(stt="off", decider="local", app_notes=True, stt_language="zh"))
+    assert ok_cfg.stt == "off" and not ok_cfg.app_notes and ok_cfg.stt_language == ""
+    for local_stt in ("sensevoice:small", "whisper-local", "qwen3-asr:1.7b"):
+        with pytest.raises(ConfigError):
+            raixis_auth.enforce_raixis_config(Config(stt=local_stt, decider="local"))
     with pytest.raises(ConfigError):
         raixis_auth.enforce_raixis_config(Config(allowed_providers=["*"]))
     with pytest.raises(ConfigError):
@@ -3192,3 +3325,183 @@ def test_raixis_auth_and_jev_requests_send_client_platform_headers(monkeypatch):
     assert seen_jev[0].headers["x-stardive-version"] == raixis_auth.__version__
     if expected_plat is not None:
         assert seen_jev[0].headers["x-stardive-platform"] == expected_plat
+
+
+def test_recharge_url_uses_default_web_base():
+    assert raixis_auth.RECHARGE_URL == f"{raixis_auth.DEFAULT_WEB_BASE}/recharge?tab=credits&from=stardive"
+
+
+def test_macos_keychain_lock_path_is_stable_across_data_dir_and_scoped_by_service_account(monkeypatch, tmp_path):
+    monkeypatch.setattr(raixis_auth.Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setenv("FREEFALL_DATA_DIR", str(tmp_path / "drifting-dir-1"))
+    p1 = raixis_auth._refresh_lock_path(MacOSKeychainStore(service="com.starixs.StarDive", account="RAIXIS_SESSION"))
+    monkeypatch.setenv("FREEFALL_DATA_DIR", str(tmp_path / "drifting-dir-2"))
+    p2 = raixis_auth._refresh_lock_path(MacOSKeychainStore(service="com.starixs.StarDive", account="RAIXIS_SESSION"))
+    p_test = raixis_auth._refresh_lock_path(
+        MacOSKeychainStore(service="com.starixs.StarDive", account="RAIXIS_TEST_SESSION")
+    )
+    assert p1 is not None and p1 == p2
+    assert p1.parent == tmp_path / ".stardive"
+    assert "drifting-dir" not in str(p1)
+    assert p_test is not None and p_test != p1
+
+
+def test_win32_default_store_unifies_dpapi_and_migrates_legacy_plaintext(tmp_path, monkeypatch):
+    monkeypatch.setattr(raixis_auth.sys, "platform", "win32")
+    monkeypatch.delenv("STARDIVE_RAIXIS_CREDENTIAL_FILE", raising=False)
+    monkeypatch.delenv("SEEDDIVE_RAIXIS_CREDENTIAL_FILE", raising=False)
+    monkeypatch.delenv("STARDIVE_DESKTOP_UI", raising=False)
+    monkeypatch.delenv("FREEFALL_EXIT_WITH_APP", raising=False)
+    monkeypatch.setenv("FREEFALL_DATA_DIR", str(tmp_path))
+
+    def fake_dpapi(data: bytes, *, protect: bool) -> bytes:
+        prefix = b"DPAPI:"
+        if protect:
+            return prefix + data[::-1]
+        if not data.startswith(prefix):
+            raise OSError("not dpapi")
+        return data[len(prefix) :][::-1]
+
+    monkeypatch.setattr(raixis_auth, "_windows_session_bytes", fake_dpapi)
+
+    store = raixis_auth.default_store()
+    assert isinstance(store, FileCredentialStore)
+    assert store.path == tmp_path / "raixis_session.bin"
+    assert store.protected is True
+    assert store.legacy_plaintext_path == tmp_path / "raixis_session.json"
+
+    # Legacy plaintext session is smoothly read and migrated to encrypted .bin.
+    session = _sample_session(access_token="legacy-tok-1", refresh_token="legacy-ref-1")
+    FileCredentialStore(tmp_path / "raixis_session.json", protected=False).save(session)
+    assert (tmp_path / "raixis_session.json").is_file()
+    loaded = store.load()
+    assert loaded == session
+    assert (tmp_path / "raixis_session.bin").is_file()
+    assert b"legacy-tok-1" not in (tmp_path / "raixis_session.bin").read_bytes()
+    assert not (tmp_path / "raixis_session.json").exists()
+
+    # Clear removes both encrypted and any legacy plaintext file.
+    FileCredentialStore(tmp_path / "raixis_session.json", protected=False).save(session)
+    store.clear()
+    assert not (tmp_path / "raixis_session.bin").exists()
+    assert not (tmp_path / "raixis_session.json").exists()
+
+
+def test_win32_lock_timeout_never_runs_unlocked_refresh_and_reloads_peer_update(tmp_path, monkeypatch):
+    assert raixis_auth._WIN32_LOCK_TIMEOUT_S > raixis_auth.HTTP_TIMEOUT_S
+    store = FileCredentialStore(tmp_path / "raixis_session.json")
+    now = 1_700_000_000.0
+    store.save(_sample_session(access_token="old-tok", refresh_token="old-ref", expires_at=now - 10))
+
+    class AlwaysBusyMsvcrt:
+        LK_NBLCK = 2
+        LK_UNLCK = 0
+
+        @staticmethod
+        def locking(fd, mode, nbytes):
+            if mode == AlwaysBusyMsvcrt.LK_NBLCK:
+                raise OSError("locked by peer")
+
+    monkeypatch.setattr(raixis_auth.sys, "platform", "win32")
+    monkeypatch.setitem(sys.modules, "msvcrt", AlwaysBusyMsvcrt)
+    monkeypatch.setattr(raixis_auth, "_WIN32_LOCK_TIMEOUT_S", 0.0)
+    monkeypatch.setattr(raixis_auth.time, "sleep", lambda _s: None)
+
+    http_calls = []
+
+    def forbid_http(request: httpx.Request) -> httpx.Response:
+        http_calls.append(request)
+        return httpx.Response(200, json={"access_token": "x", "refresh_token": "y", "expires_in": 3600})
+
+    # Still expired after timeout -> raises explicit RaixisAuthError without making concurrent refresh HTTP call.
+    with pytest.raises(RaixisAuthError, match="lock timed out"):
+        refresh_saved_session(store=store, now=now, transport=httpx.MockTransport(forbid_http))
+    assert http_calls == []
+
+    # Peer finished refreshing while we waited -> timeout path reloads and returns peer's fresh token.
+    def sleep_and_peer_update(_s):
+        store.save(
+            _sample_session(access_token="peer-fresh-tok", refresh_token="peer-fresh-ref", expires_at=now + 3600)
+        )
+
+    monkeypatch.setattr(raixis_auth, "_WIN32_LOCK_TIMEOUT_S", 0.01)
+    ticks = iter([0.0, 0.001, 1.0])
+    monkeypatch.setattr(raixis_auth.time, "monotonic", lambda: next(ticks, 1.0))
+    monkeypatch.setattr(raixis_auth.time, "sleep", sleep_and_peer_update)
+
+    reloaded = refresh_saved_session(
+        store=store, now=now, failed_access_token="old-tok", transport=httpx.MockTransport(forbid_http)
+    )
+    assert reloaded.access_token == "peer-fresh-tok"
+    assert http_calls == []
+
+
+def test_refresh_writeback_rejects_logout_resurrection_and_account_switch_overwrite(tmp_path):
+    store = FileCredentialStore(tmp_path / "raixis_session.json")
+    now = 1_700_000_000.0
+
+    # 1. Store cleared (logout) while refresh HTTP was in flight -> never resurrect session.
+    store.save(_sample_session(access_token="tok-a1", refresh_token="ref-a1", expires_at=now - 10))
+
+    def logout_mid_refresh(request: httpx.Request) -> httpx.Response:
+        store.clear()
+        return httpx.Response(
+            200,
+            json={"access_token": "tok-a2", "refresh_token": "ref-a2", "expires_in": 3600},
+        )
+
+    with pytest.raises(RaixisAuthError, match="not signed in"):
+        refresh_saved_session(store=store, now=now, transport=httpx.MockTransport(logout_mid_refresh))
+    assert store.load() is None
+
+    # 2. Store switched to another account while refresh HTTP was in flight -> never overwrite Account B.
+    store.save(_sample_session(access_token="tok-a1", refresh_token="ref-a1", user_id="user-a", expires_at=now - 10))
+    account_b = _sample_session(access_token="tok-b1", refresh_token="ref-b1", user_id="user-b", expires_at=now + 3600)
+
+    def switch_account_mid_refresh(request: httpx.Request) -> httpx.Response:
+        store.save(account_b)
+        return httpx.Response(
+            200,
+            json={"access_token": "tok-a2", "refresh_token": "ref-a2", "expires_in": 3600},
+        )
+
+    res = refresh_saved_session(store=store, now=now, transport=httpx.MockTransport(switch_account_mid_refresh))
+    assert res == account_b
+    assert store.load() == account_b
+
+
+def test_logout_and_exchange_code_serialize_through_cross_process_lock(tmp_path, monkeypatch):
+    import contextlib
+
+    store = FileCredentialStore(tmp_path / "raixis_session.json")
+    lock_events: list[str] = []
+
+    @contextlib.contextmanager
+    def spy_lock(cred_store):
+        lock_events.append("enter")
+        try:
+            yield
+        finally:
+            lock_events.append("exit")
+
+    monkeypatch.setattr(raixis_auth, "_cross_process_refresh_lock", spy_lock)
+    exchange_code(
+        "code-1",
+        "verifier-1",
+        store=store,
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                200,
+                json={"access_token": "t1", "refresh_token": "r1", "expires_in": 3600},
+            )
+        ),
+    )
+    assert lock_events == ["enter", "exit"]
+
+    lock_events.clear()
+    logout(
+        store=store,
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json={"ok": True})),
+    )
+    assert lock_events == ["enter", "exit"]
+    assert store.load() is None

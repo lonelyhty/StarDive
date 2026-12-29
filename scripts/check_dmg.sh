@@ -40,12 +40,21 @@ while [ $# -gt 0 ]; do
 done
 DMG="${DMG:-$ROOT/dist/StarDive.dmg}"
 OUTPUT_ROOT="${FREEFALL_CHECK_OUT:-$ROOT/build/dmg/check}"
-MNT="$ROOT/build/dmg/mnt"
+MNT_BASE="$ROOT/build/dmg"
 CLEAN_PATH=/bin:/sbin
 
 fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
 [ -f "$DMG" ] || fail "no DMG at $DMG (run scripts/build_dmg.sh)"
-mkdir -p "$OUTPUT_ROOT" "$MNT"
+mkdir -p "$OUTPUT_ROOT" "$MNT_BASE"
+MNT="$(mktemp -d "$MNT_BASE/mnt.XXXXXX")"
+cleanup_mnt() {
+  trap - EXIT INT TERM
+  hdiutil detach -quiet "$MNT" 2>/dev/null || hdiutil detach -quiet -force "$MNT" 2>/dev/null || true
+  rmdir "$MNT" 2>/dev/null || true
+}
+trap 'cleanup_mnt' EXIT
+trap 'cleanup_mnt; exit 130' INT
+trap 'cleanup_mnt; exit 143' TERM
 OUT="$(mktemp -d "$OUTPUT_ROOT/run.XXXXXX")"
 CHECK_HOME="$(cd "$OUT" && pwd -P)/home"
 mkdir -m 700 "$CHECK_HOME"
@@ -53,7 +62,6 @@ echo "== self-test output: $OUT"
 
 echo "== mount $DMG (read-only)"
 hdiutil attach -quiet -nobrowse -readonly -noautoopen -mountpoint "$MNT" "$DMG"
-trap 'hdiutil detach -quiet "$MNT" 2>/dev/null || hdiutil detach -quiet -force "$MNT" 2>/dev/null || true' EXIT INT TERM
 APP="$MNT/StarDive.app"
 PY="$APP/Contents/Resources/brain/python/bin/python3"
 [ -x "$PY" ] || fail "no bundled brain at $PY"
@@ -120,6 +128,10 @@ for d in "$RUNTIME"/lib/python3*/site-packages/stardive-*.dist-info; do [ -d "$d
 [ -n "$OWN_PKG" ] || fail "no brain package (site-packages/freefall) inside the app"
 BRAIN_EDITION="$(env -i PATH="$CLEAN_PATH" HOME="$CHECK_HOME" "$PY" -I -B -c 'from freefall.edition import is_official_build; print("official" if is_official_build() else "opensource")')"
 [ "$APP_EDITION" = "$BRAIN_EDITION" ] || fail "app ($APP_EDITION) and brain ($BRAIN_EDITION) editions disagree"
+if [ "$APP_EDITION" = "official" ]; then
+  env -i PATH="$CLEAN_PATH" HOME="$CHECK_HOME" "$PY" -I -B -c 'from importlib.util import find_spec; bad = [m for m in ("mlx", "mlx_qwen3_asr", "huggingface_hub") if find_spec(m) is not None]; assert not bad, bad' \
+    || fail "official DMG must not ship MLX or HuggingFace local-ASR wheels"
+fi
 [ -n "$OWN_DIST" ] || fail "no stardive dist-info in the app's site-packages"
 LEAKS="$({
   find "$APP" -path "$RUNTIME" -prune -o -type f -exec grep -l -a -F -e "$HOME" -e "$HOME_P" {} +

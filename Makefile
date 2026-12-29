@@ -272,6 +272,7 @@ fmt: tools-python
 	$(TPY)/ruff check --fix .
 	$(TPY)/ruff format .
 	$(CARGO) fmt --manifest-path $(CLIENTS) --all
+	$(CARGO) fmt --manifest-path clients/windows-app/src-tauri/Cargo.toml --all
 
 # Lint: ruff (rules in pyproject.toml), ruff format, cargo fmt; mypy reports only.
 ci-lint: ci-style ci-types
@@ -280,6 +281,7 @@ ci-style: tools-python venv
 	$(TPY)/ruff check .
 	$(TPY)/ruff format --check .
 	$(CARGO) fmt --manifest-path $(CLIENTS) --all --check
+	$(CARGO) fmt --manifest-path clients/windows-app/src-tauri/Cargo.toml --all --check
 
 ci-types: tools-python venv
 	@n=$$($(TPY)/mypy --python-executable $(PY) 2>&1 | grep -c ': error:' || true); \
@@ -327,9 +329,11 @@ ci-swift: ci-swift-lint
 
 ci-security: ci-secrets ci-deps ci-workflows ci-leaks ci-conflicts
 
-# Secrets anywhere in the git history (.gitleaksignore lists the reviewed false positives).
+# Secrets anywhere in HEAD's git history (.gitleaksignore lists the reviewed
+# false positives). Scoped to HEAD so unrelated remote branches fetched by
+# `fetch-depth: 0` cannot fail CI on main or other branches.
 ci-secrets: tools-gitleaks
-	$(TOOLS_BIN)/gitleaks detect --source . --no-banner --redact --exit-code 1
+	$(TOOLS_BIN)/gitleaks detect --source . --no-banner --redact --exit-code 1 --log-opts="--full-history HEAD"
 
 # Known vulnerabilities: every exact Python pin (pyproject.toml, all platforms
 # and extras), the DMG's hashed brain lock, the CI tools' lock; then RustSec
@@ -343,8 +347,13 @@ ci-deps: tools-python tools-cargo-deny
 	$(TPY)/pip-audit --strict --progress-spinner off --no-deps --disable-pip $(PIP_AUDIT_IGNORES) -r .scratch/ci/pins.txt
 	@if [ -f scripts/brain-lock.txt ]; then \
 		$(TPY)/pip-audit --strict --progress-spinner off --require-hashes --disable-pip $(PIP_AUDIT_IGNORES) -r scripts/brain-lock.txt; fi
+	@if [ -f scripts/brain-lock-official.txt ]; then \
+		$(TPY)/pip-audit --strict --progress-spinner off --require-hashes --disable-pip $(PIP_AUDIT_IGNORES) -r scripts/brain-lock-official.txt; fi
+	@if [ -f scripts/brain-lock-windows.txt ]; then \
+		$(TPY)/pip-audit --strict --progress-spinner off --require-hashes --disable-pip $(PIP_AUDIT_IGNORES) -r scripts/brain-lock-windows.txt; fi
 	$(TPY)/pip-audit --strict --progress-spinner off --require-hashes --disable-pip -r scripts/ci/requirements-tools.txt
 	PATH="$(TOOLCHAIN_BIN):$$PATH" $(TOOLS_BIN)/cargo-deny --manifest-path $(CLIENTS) --locked check
+	PATH="$(TOOLCHAIN_BIN):$$PATH" $(TOOLS_BIN)/cargo-deny --config clients/deny.toml --manifest-path clients/windows-app/src-tauri/Cargo.toml --locked -t $(WINDOWS_TARGET) check advisories bans sources
 
 # Workflows: actionlint, zizmor, and our policy (no pull_request_target,
 # actions pinned by commit, read-only token by default, a timeout on every

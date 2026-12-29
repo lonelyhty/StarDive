@@ -14,9 +14,9 @@ from PIL import Image
 from freefall.config import Config
 from freefall.live.qwen_direct import QwenDirectLiveAgent, dsl_to_stardive_line
 from freefall.server.session import HEADER, Session
-from freefall.skydive.adapters.base import ModelSessionAdapter, TurnTelemetry
-from freefall.skydive.context import ColdMemoryStore
-from freefall.skydive.dsl import ActionCommand
+from freefall.stardive.adapters.base import ModelSessionAdapter, TurnTelemetry
+from freefall.stardive.context import ColdMemoryStore
+from freefall.stardive.dsl import ActionCommand
 from freefall.types import Frame
 
 
@@ -133,9 +133,9 @@ def test_qwen_direct_inside_real_stardive_session_drive_guide_and_takeover():
         assert "draw_circle X Y R LABEL" in agent.context.system_prompt.split("Operating rules:")[1]
         first, after_click, after_key = adapter.turn_texts
         assert "prev_receipt: click->dispatched_check_new_frame" in after_click
-        assert "只写该字段的值" in after_click
-        assert "消息草稿" in after_click and "原文" in after_click
-        assert "只写该字段的值" not in first + after_key
+        # Field-extraction rule lives in the static system prompt instead of repeating 110 chars after every click.
+        assert "只写该字段的值" not in after_click
+        assert "工号是 A12" not in after_click
         assert "prev_receipt: key->" in after_key
         assert any(d.get("shape") == "rect" for d in draw_msgs)
         assert any(
@@ -288,10 +288,10 @@ def test_direct_snapshot_retains_only_observed_actions_across_two_compactions():
         session = holder[0] = Session(Config(stt="none"), _FakeWS(holder))
         session.mode = "drive"
         replies = (
-            ["key Enter\ndraw_label 10 20 LABEL_R73\nwait 0\nkey unsent\n"] + ["wait 0\n"] * 18 + ["done checked\n"]
+            ["key Enter\ndraw_label 10 20 LABEL_R73\nwait 0\nkey unsent\n"] + ["wait 0\n"] * 28 + ["done checked\n"]
         )
         agent = session.live = QwenDirectLiveAgent(
-            session, adapter=_StubAdapter(replies), max_steps=20, stall_limit=0.0
+            session, adapter=_StubAdapter(replies), max_steps=32, stall_limit=0.0
         )
         await agent.start()
         try:
@@ -308,7 +308,7 @@ def test_direct_snapshot_retains_only_observed_actions_across_two_compactions():
 
 
 def test_live_rollover_keeps_explicit_tasks_and_notes(tmp_path, monkeypatch):
-    monkeypatch.setattr("freefall.skydive.context.load_or_create_local_key", lambda: bytes(32))
+    monkeypatch.setattr("freefall.stardive.context.load_or_create_local_key", lambda: bytes(32))
 
     async def run(path):
         holder = [None]
@@ -335,7 +335,7 @@ def test_live_rollover_keeps_explicit_tasks_and_notes(tmp_path, monkeypatch):
 
 def test_direct_persistent_writer_yields_during_sqlite_contention(tmp_path, monkeypatch):
     key = bytes(32)
-    monkeypatch.setattr("freefall.skydive.context.load_or_create_local_key", lambda: key)
+    monkeypatch.setattr("freefall.stardive.context.load_or_create_local_key", lambda: key)
     path = tmp_path / "memory.db"
 
     async def run():
@@ -402,7 +402,7 @@ def test_direct_persistent_writer_yields_during_sqlite_contention(tmp_path, monk
 
 
 def test_direct_note_does_not_promise_durable_save_while_sqlite_is_locked(tmp_path, monkeypatch):
-    monkeypatch.setattr("freefall.skydive.context.load_or_create_local_key", lambda: bytes(32))
+    monkeypatch.setattr("freefall.stardive.context.load_or_create_local_key", lambda: bytes(32))
     path = tmp_path / "notes.sqlite"
 
     async def run():
@@ -440,9 +440,9 @@ def test_direct_note_does_not_promise_durable_save_while_sqlite_is_locked(tmp_pa
 
 
 def test_direct_cold_recall_during_unrelated_write(tmp_path, monkeypatch):
-    from freefall.skydive.vision import scale_frame
+    from freefall.stardive.vision import scale_frame
 
-    monkeypatch.setattr("freefall.skydive.context.load_or_create_local_key", lambda: bytes(32))
+    monkeypatch.setattr("freefall.stardive.context.load_or_create_local_key", lambda: bytes(32))
     path = tmp_path / "history #1.sqlite"
 
     async def run():
@@ -494,9 +494,9 @@ def test_direct_cold_recall_during_unrelated_write(tmp_path, monkeypatch):
 def test_direct_archive_reuses_only_identical_images_without_losing_steps(tmp_path, monkeypatch):
     from dataclasses import replace
 
-    from freefall.skydive.vision import scale_frame
+    from freefall.stardive.vision import scale_frame
 
-    monkeypatch.setattr("freefall.skydive.context.load_or_create_local_key", lambda: bytes(32))
+    monkeypatch.setattr("freefall.stardive.context.load_or_create_local_key", lambda: bytes(32))
 
     async def run(path):
         holder = [None]
@@ -552,9 +552,9 @@ def test_direct_history_miss_is_not_reported_as_recalled():
 
 
 def test_scale_frame_zero_copy_and_qwen_ws_pruning():
-    from freefall.skydive.adapters.qwen_realtime import QwenRealtimeAdapter
-    from freefall.skydive.context import ContextManager
-    from freefall.skydive.vision import scale_frame
+    from freefall.stardive.adapters.qwen_realtime import QwenRealtimeAdapter
+    from freefall.stardive.context import ContextManager
+    from freefall.stardive.vision import scale_frame
 
     # 1. Zero-copy JPEG pass-through when already 32x32-aligned within budget
     raw_jpg = _jpeg(384, 448)
@@ -702,9 +702,9 @@ def test_scale_frame_zero_copy_and_qwen_ws_pruning():
 def test_p0_p1_p2_encrypted_memory_spectral_vad_roi_load_history_streaming_ink_sei_flywheel(tmp_path):
     import json
     import pytest
-    from freefall.skydive.audio import SpectralSileroVAD
-    from freefall.skydive.context import ColdMemoryStore, open_local_bytes, seal_local_bytes
-    from freefall.skydive.dsl import parse_dsl_line
+    from freefall.stardive.audio import SpectralSileroVAD
+    from freefall.stardive.context import ColdMemoryStore, open_local_bytes, seal_local_bytes
+    from freefall.stardive.dsl import parse_dsl_line
 
     # 1. Authenticated local encryption-at-rest + tamper detection
     key = b"k" * 32
@@ -824,8 +824,8 @@ def test_live_audio_commit_matches_vad_even_after_partial_append_or_takeover():
     import base64
     import json
 
-    from freefall.skydive.adapters.qwen_realtime import QwenRealtimeAdapter
-    from freefall.skydive.context import ContextManager
+    from freefall.stardive.adapters.qwen_realtime import QwenRealtimeAdapter
+    from freefall.stardive.context import ContextManager
 
     class Socket:
         def __init__(self):

@@ -35,6 +35,17 @@ enum CatalogRender {
                     try render(view.environment(\.onboardingStatic, true)
                                .environment(\.colorScheme, dark ? .dark : .light), appearance: appearance, to: file)
                 }
+                func savePair(_ name: String, _ phase: IslandPhase) throws {
+                    let session = IslandSession(state: state, preview: phase)
+                    let display = NSRect(x: 0, y: 0, width: 1440, height: 300)
+                    let pill = IslandPanel.position(size: session.size, visible: display)
+                    let card = CornerAnswerPanel.position(size: session.cornerSize, visible: display, pill: pill)
+                    try save(name, ZStack(alignment: .topLeading) {
+                        P.surfaceSunken
+                        AgentIsland(session: session).offset(x: pill.minX, y: display.maxY - pill.maxY)
+                        CornerAnswer(session: session).offset(x: card.minX, y: display.maxY - card.maxY)
+                    }.frame(width: display.width, height: display.height))
+                }
                 OnboardingRender.reset(state)
                 state.status = .connected
                 state.label = .idle
@@ -58,7 +69,8 @@ enum CatalogRender {
                 let originalPermissions = state.readPermissions
                 state.readPermissions = { .init(screenRecording: false, accessibility: true, microphone: .allowed) }
                 try save("settings-screen-permission", SettingsView(state: state))
-                try save("island-screen-permission", AgentIsland(state: state, preview: .problem))
+                try save("pill-screen-permission", AgentIsland(state: state, preview: .problem))
+                try save("island-screen-permission", CornerAnswer(session: IslandSession(state: state, preview: .problem)))
                 state.readPermissions = { .init(screenRecording: true, accessibility: true, microphone: .allowed) }
                 state.defaults.set(true, forKey: PermissionRepair.refusedKey)
                 try save("settings-screen-refused", SettingsView(state: state))
@@ -93,17 +105,6 @@ enum CatalogRender {
                 state.permissionRepairs = [.accessibility: .manual, .screenRecording: .failed]
                 try save("sheet-permission-repair", PermissionRepairSheet(state: state, missing: [.accessibility, .screenRecording]))
                 state.permissionRepairs = [:]
-                if let sampleTopology = DisplayTopology([
-                    ScreenEndpoint(id: 1, rect: CGRect(x: 0, y: 0, width: 1512, height: 982), scale: 2),
-                    ScreenEndpoint(id: 2, rect: CGRect(x: 1512, y: 0, width: 1920, height: 1080), scale: 2),
-                ], main: 1) {
-                    try save("sheet-display-selection", DisplaySelectionView(state: state, layout: sampleTopology, done: {}))
-                }
-                state.captureMode = .app
-                state.privateApp = ""
-                try save("sharing-missing-app", DisclosureView(state: state))
-                try save("onboarding-share-missing-app", OnboardingView(state: state, flow: .walked(to: .share), previewGrants: [true, true, true]))
-                state.captureMode = .screen
                 // Official edition (Raixis-only) full retention states
                 let officialSuite = suite + ".official"
                 if let officialStore = UserDefaults(suiteName: officialSuite) {
@@ -130,7 +131,7 @@ enum CatalogRender {
                     try save("official-onboarding-step2-all", OnboardingView(state: official, flow: .walked(to: .share), previewGrants: [true, true, true]))
                     official.settingsPane = .voice
                     try save("official-settings-voice", SettingsView(state: official))
-                    official.raixisStatus = .signedIn(.init(email: "lin@example.com", displayName: "林小满", credits: 2, skydiveAvailable: true))
+                    official.raixisStatus = .signedIn(.init(email: "lin@example.com", displayName: "林小满", credits: 2, stardiveAvailable: true))
                     try save("official-settings-voice-qwen", SettingsView(state: official))
                     official.wantsLive = true
                     try save("official-share-qwen", DisclosureView(state: official))
@@ -141,6 +142,20 @@ enum CatalogRender {
                     try save("official-settings-general-lowcredits", SettingsView(state: official))
                     official.settingsPane = .models
                     try save("official-settings-models-lowcredits", SettingsView(state: official))
+                    official.onboarded = true
+                    official.raixisStatus = .signedIn(.init(email: "lin@example.com", displayName: "林小满", credits: 30,
+                                                            stardiveAvailable: true, timedCredits: 30))
+                    official.consent = Disclosure.Consent(accepted: Set(official.recipients(includeLive: false)))
+                    official.needsDisclosure = true
+                    official.draft = tr("总结这段文字", "Summarize this text")
+                    try save("disclosure-draft", DisclosureView(state: official))
+                    official.draft = ""
+                    try save("disclosure-voice", DisclosureView(state: official))
+                    official.needsDisclosure = false
+                    for mode in [InputMode.drive, .background] {
+                        official.mode = mode
+                        try save("starter-\(mode.rawValue)", AgentIsland(state: official, preview: .listening))
+                    }
                 }
                 let sampleAppURL = URL(fileURLWithPath: "/Applications/StarDive.app")
                 let guideDrag = PermissionGuideViewModel(
@@ -192,24 +207,21 @@ enum CatalogRender {
                 #endif
                 try save("command", AgentIsland(state: state, preview: .ready))
                 try save("ready", AgentIsland(state: state, preview: .invitation))
-                state.captureMode = .app
-                state.privateApp = "Safari"
                 state.draft = tr("帮我找到上次会议的纪要", "Find the notes from our last meeting")
                 state.mode = .drive
                 try save("command-typing", AgentIsland(state: state, preview: .typing))
-                state.privateApp = tr("本机演示用的一个非常长的应用窗口名称", "An application with a very long window name")
                 state.live = true
                 state.arkFrameReady = true
                 state.liveReady = false
                 try save("command-long", AgentIsland(state: state, preview: .listening))
                 state.live = false
-                state.privateApp = "Safari"
                 state.arkFrameReady = false
                 state.status = .unreachable(tr("本机服务没有响应，请检查连接。", "The local service is unavailable. Check the connection."))
                 state.brainNote = tr("连接已断开。恢复后可继续输入。", "The connection dropped. Reconnect to continue.")
                 state.answer = state.brainNote
-                try save("command-offline", AgentIsland(state: state, preview: .problem))
-                try save("offline", AgentIsland(state: state, preview: .problem))
+                try savePair("corner-reconnect", .problem)
+                try save("command-offline", CornerAnswer(session: IslandSession(state: state, preview: .problem)))
+                try save("offline", CornerAnswer(session: IslandSession(state: state, preview: .problem)))
                 state.answer = nil
                 state.brainNote = nil
                 state.draft = ""
@@ -226,9 +238,10 @@ enum CatalogRender {
                 try save("command-working", AgentIsland(state: state, preview: .working))
                 state.answer = tr("搜索框在右上角。", "Search is in the upper right.")
                 state.turnProgress = .done
-                try save("command-done", AgentIsland(state: state, preview: .reply))
+                try save("command-done", CornerAnswer(session: IslandSession(state: state, preview: .reply)))
                 state.turnProgress = .idle
-                try save("command-live-reply", AgentIsland(state: state, preview: .reply))
+                try savePair("corner-reply", .reply)
+                try save("command-live-reply", CornerAnswer(session: IslandSession(state: state, preview: .reply)))
                 state.answer = nil
                 state.live = false
                 state.liveReady = false
@@ -236,32 +249,30 @@ enum CatalogRender {
                 state.label = .idle
                 state.mode = .background
                 state.answer = tr("找到了两份会议纪要。最新一份是周五的产品设计评审，另一份是周三的项目例会。", "I found two sets of meeting notes. The latest is Friday’s design review, followed by Wednesday’s project sync.")
-                try save("command-reply", AgentIsland(state: state, preview: .reply))
-                try save("reply", AgentIsland(state: state, preview: .reply))
+                try save("command-reply", CornerAnswer(session: IslandSession(state: state, preview: .reply)))
+                try save("reply", CornerAnswer(session: IslandSession(state: state, preview: .reply)))
                 state.answer = nil
-                state.privateApp = ""
-                state.captureMode = .screen
                 _ = Shots.sample()
                 state.arkFrameReady = true
                 try save("command-active", AgentIsland(state: state, preview: .working))
                 try save("history", HistoryView(state: state))
                 try save("activity", AgentIsland(state: state, preview: .working))
                 try save("compact", AgentIsland(state: state, preview: .working))
-                let prompt = tr("将「设计评审纪要」发送给林小满？", "Send the design review notes to Lin?")
+                let prompt = tr("要把「旧版设计稿」移到废纸篓吗？", "Move the old design draft to the Trash?")
                 state.live = true
                 state.liveReady = true
                 state.micBars = 2
                 state.overlay.model.requestConfirm(id: "live", summary: prompt, countdown: state.confirmationWait, voice: true)
-                try save("command-approval-live", AgentIsland(state: state, preview: .approval))
+                try savePair("corner-decision", .approval)
+                try save("command-approval-live", CornerAnswer(session: IslandSession(state: state, preview: .approval)))
                 state.overlay.model.answerConfirm(false)
                 state.live = false
                 state.liveReady = false
                 state.micBars = nil
                 state.overlay.model.requestConfirm(id: "preview", summary: prompt, countdown: 5)
-                try save("approve", AgentIsland(state: state, preview: .approval))
+                try save("approve", CornerAnswer(session: IslandSession(state: state, preview: .approval)))
                 state.overlay.model.requestConfirm(id: "long", summary: String(repeating: prompt + " ", count: 6), countdown: 5)
-                state.overlay.model.hoverConfirm(true)
-                try save("approval-long", AgentIsland(state: state, preview: .approval))
+                try save("approval-long", CornerAnswer(session: IslandSession(state: state, preview: .approval)))
                 state.overlay.model.answerConfirm(false)
                 try save("pointer", LandingPointer().padding(22).background(P.surfaceSunken))
                 let heading = tr("## 导出检索结果", "## Export your search results")
@@ -270,15 +281,13 @@ enum CatalogRender {
                 }
                 state.answer = ([heading] + lines).joined(separator: "\n")
                 try save("screen-answer", DrawShots.answer(([heading] + lines.prefix(3)).joined(separator: "\n")))
-                try save("long-answer", AgentIsland(state: state, preview: .reply))
+                try save("long-answer", CornerAnswer(session: IslandSession(state: state, preview: .reply)))
                 state.answer = nil
                 try save("stage", DemoStageView(card: DemoCard()).frame(width: 600, height: 360))
-                state.captureMode = .app
-                state.privateApp = tr("邮件", "Mail")
                 state.arkFrameReady = true
                 state.label = .waiting
                 state.overlay.model.requestConfirm(id: "app", summary: prompt, countdown: 10)
-                try save("desktop", AgentIsland(state: state, preview: .approval))
+                try save("desktop", CornerAnswer(session: IslandSession(state: state, preview: .approval)))
                 state.overlay.model.answerConfirm(false)
             }
         } catch {
@@ -340,7 +349,7 @@ private struct PointingPoster: View {
                 Rectangle().fill(ink.opacity(0.3)).frame(height: 1)
                 HStack(spacing: 18) {
                     Text(tr("前台模式", "Drive mode")).fontWeight(.bold)
-                    Text(tr("唤起小岛说出需求，或切至后台仅操作共享应用。", "Summon the island and speak, or switch to Background for the shared app."))
+                    Text(tr("唤起小岛说出需求，或切至后台不移动鼠标操作。", "Summon the island and speak, or switch to Background to keep your pointer free."))
                     Spacer()
                     Text(tr("随时接管。", "Take over anytime.")).foregroundStyle(accent).fontWeight(.semibold)
                 }

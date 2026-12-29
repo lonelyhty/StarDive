@@ -121,7 +121,80 @@ ORDINALS = {
     "第九": 9,
     "第十": 10,
     "最后": -1,
+    # Spoken English ordinals past ten. Numeric forms ("11th", "21st") are
+    # read by _ordinal_value for any positive number; compound words such as
+    # "twenty-first" are folded and read there as well.
+    "eleventh": 11,
+    "twelfth": 12,
+    "thirteenth": 13,
+    "fourteenth": 14,
+    "fifteenth": 15,
+    "sixteenth": 16,
+    "seventeenth": 17,
+    "eighteenth": 18,
+    "nineteenth": 19,
+    "twentieth": 20,
+    "thirtieth": 30,
+    "fortieth": 40,
+    "fiftieth": 50,
+    "sixtieth": 60,
+    "seventieth": 70,
+    "eightieth": 80,
+    "ninetieth": 90,
+    "hundredth": 100,
 }
+_EN_ORDINAL_RE = re.compile(r"([1-9][0-9]*)(st|nd|rd|th)")
+_TENS_WORDS = {
+    "twenty": 20,
+    "thirty": 30,
+    "forty": 40,
+    "fifty": 50,
+    "sixty": 60,
+    "seventy": 70,
+    "eighty": 80,
+    "ninety": 90,
+}
+_UNIT_ORDINALS = {
+    word: value for word, value in ORDINALS.items() if word.isascii() and word.isalpha() and 1 <= value <= 9
+}
+
+
+def _ordinal_value(token: str) -> int | None:
+    """Read an English ordinal: spelled ("twelfth", "twenty-first") or numeric ("12th")."""
+    token = token.casefold()
+    if token in ORDINALS:
+        return ORDINALS[token]
+    parts = re.split(r"[-\s]+", token)
+    if len(parts) == 2:
+        tens, unit = parts
+        if tens in _TENS_WORDS and unit in _UNIT_ORDINALS:
+            return _TENS_WORDS[tens] + _UNIT_ORDINALS[unit]
+        return None
+    match = _EN_ORDINAL_RE.fullmatch(token)
+    if not match:
+        return None
+    number = int(match[1])
+    if 11 <= number % 100 <= 13:
+        suffix = "th"
+    else:
+        suffix = {1: "st", 2: "nd", 3: "rd"}.get(number % 10, "th")
+    return number if match[2] == suffix else None
+
+
+def _fold_ordinal_tokens(toks: list[str]) -> list[str]:
+    """Join a tens word with a unit ordinal ("twenty first", "twenty-first")."""
+    out: list[str] = []
+    i = 0
+    while i < len(toks):
+        if i + 1 < len(toks) and toks[i] in _TENS_WORDS and toks[i + 1] in _UNIT_ORDINALS:
+            out.append(f"{toks[i]}-{toks[i + 1]}")
+            i += 2
+            continue
+        out.append(toks[i])
+        i += 1
+    return out
+
+
 # Spoken ordinals are not limited to one to ten: "第十二个" is twelve and
 # "第20个" is twenty, not the tenth and second controls. Read the whole
 # numeral after 第 so a longer number can never be mistaken for a shorter one.
@@ -351,6 +424,53 @@ _ZH_BUTTON_PREFIXES = tuple(
         key=lambda word: (-len(word), word),
     )
 )
+# Leading Chinese spatial qualifiers choose one control among several with
+# the same visible name ("左上角的关闭按钮", "最上面的保存按钮").
+_ZH_SPATIAL_DIRECTIONS: dict[str, str] = {
+    "左上角": "top-left",
+    "左上": "top-left",
+    "右上角": "top-right",
+    "右上": "top-right",
+    "左下角": "bottom-left",
+    "左下": "bottom-left",
+    "右下角": "bottom-right",
+    "右下": "bottom-right",
+    "最上面": "top",
+    "最上方": "top",
+    "最上": "top",
+    "顶部": "top",
+    "上面": "top",
+    "上边": "top",
+    "上侧": "top",
+    "最下面": "bottom",
+    "最下方": "bottom",
+    "最下": "bottom",
+    "底部": "bottom",
+    "下面": "bottom",
+    "下边": "bottom",
+    "下侧": "bottom",
+    "最左边": "left",
+    "最左侧": "left",
+    "最左": "left",
+    "左边": "left",
+    "左面": "left",
+    "左侧": "left",
+    "最右边": "right",
+    "最右侧": "right",
+    "最右": "right",
+    "右边": "right",
+    "右面": "right",
+    "右侧": "right",
+}
+_ZH_SPATIAL_WORDS = "|".join(re.escape(w) for w in sorted(_ZH_SPATIAL_DIRECTIONS, key=len, reverse=True))
+_ZH_SPATIAL_RE = re.compile(
+    r"^(?:(?:请你帮我|请帮我|麻烦你|麻烦|请你|帮我|你帮我|请))?"
+    r"(?:(?:点一下|点开|单击|点击|按一下|按下|打开|选择|选中|点|按))?"
+    r"(?:一下)?(?:那个|这个|这|那)?"
+    r"(" + _ZH_SPATIAL_WORDS + r")"
+    r"(?:那个|这个)?的?(.+)$"
+)
+
 INTERACTIVE = (
     TEXT_ROLES | BUTTON_ROLES | {"AXCell", "AXRow", "AXMenuBarItem", "AXDisclosureTriangle", "AXImage", "AXStaticText"}
 )
@@ -370,10 +490,13 @@ def words(text: str) -> list[str]:
     return out
 
 
-def _parse_query(target: str) -> tuple[list[str], int | None, set[str] | None, list[str]]:
-    """Extract (tokens, ordinal, roles, content) supporting both English and Chinese targets."""
-    toks = words(target)
-    ordinal = next((ORDINALS[t] for t in toks if t in ORDINALS), None)
+def _parse_query(target: str) -> tuple[list[str], int | None, set[str] | None, list[str], bool]:
+    """Extract (tokens, ordinal, roles, content, conflicting) supporting English and Chinese targets."""
+    toks = _fold_ordinal_tokens(words(target))
+    ordinals = [value for t in toks if (value := _ordinal_value(t)) is not None]
+    ordinal = ordinals[0] if ordinals else None
+    # "not the 11th, the 12th result" names two different rows; do not pick the first.
+    conflicting = len(set(ordinals)) > 1
     roles: set[str] | None = None
     content: list[str] = []
     for t in toks:
@@ -401,7 +524,7 @@ def _parse_query(target: str) -> tuple[list[str], int | None, set[str] | None, l
             if rest and rest not in {"个", "条", "项", "行", "按钮", "页面", "窗口", "列表"}:
                 content.append(rest)
             continue
-        if t not in STOP and t not in ORDINALS:
+        if t not in STOP and _ordinal_value(t) is None:
             content.append(t)
     # Also detect mixed ASCII+Chinese ordinals like "第2个按钮" where tokens split into "第", "2", "个按钮".
     if ordinal is None:
@@ -410,7 +533,7 @@ def _parse_query(target: str) -> tuple[list[str], int | None, set[str] | None, l
         if m_ord and value is not None:
             ordinal = value
             content = [c for c in content if c not in {"第", "倒数第", "倒数", str(abs(ordinal))}]
-    return toks, ordinal, roles, content
+    return toks, ordinal, roles, content, conflicting
 
 
 @dataclass(frozen=True)
@@ -495,8 +618,8 @@ def _split_role(name: str, candidates: list[dict]) -> tuple[str, str]:
 
 
 def _numbered_suffix(name: str) -> str | None:
-    match = re.fullmatch(r"[0-9]+(?:st|nd|rd|th) (.+)", name)
-    return match[1] if match else None
+    head, _, tail = name.partition(" ")
+    return tail if tail and _ordinal_prefix(head) else None
 
 
 def _ordinal_name(target: str, candidates: list[dict]) -> tuple[str, str] | None:
@@ -530,7 +653,7 @@ def _ordinal_name(target: str, candidates: list[dict]) -> tuple[str, str] | None
     name = name.casefold()
     # "7th link" and "7th result" are positions even if a label matches.
     terms = set(re.findall(r"\w+", name))
-    if not terms.difference(ORDINALS, ROLE_WORDS, STOP, {"result", "results"}):
+    if not {t for t in terms if _ordinal_value(t) is None}.difference(ROLE_WORDS, STOP, {"result", "results"}):
         return None
 
     roles = _position_roles(ROLE_WORDS.get(request.casefold(), set()))
@@ -543,7 +666,7 @@ def _ordinal_name(target: str, candidates: list[dict]) -> tuple[str, str] | None
     # Count only exact labels when the name repeats. A second attribute
     # such as "Download link" must not outrank the visible title "Download".
     position, _, label = name.partition(" ")
-    if request and position in ORDINALS and label in labels:
+    if request and _ordinal_value(position) is not None and label in labels:
         return f"{position} {request}", label
 
     # Two numbered names with the same suffix establish a series. If
@@ -563,9 +686,12 @@ def candidate_text(c: dict) -> str:
     return " ".join(str(c.get(k) or "") for k in ("title", "label", "placeholder", "id", "value"))
 
 
+def _visible_name(c: dict) -> str:
+    return next((c[k] for k in ("title", "label", "placeholder", "id") if c.get(k)), "")
+
+
 def describe(c: dict) -> str:
-    name = next((c[k] for k in ("title", "label", "placeholder", "id") if c.get(k)), "")
-    return f"{c.get('role', '')} '{name}'".strip()
+    return f"{c.get('role', '')} '{_visible_name(c)}'".strip()
 
 
 def score_candidate(target_words: list[str], roles: set[str] | None, c: dict, *, labels_only: bool = False) -> float:
@@ -628,7 +754,9 @@ def _direct_ax(
     if any(_zh_ordinal_value(m.group(1)) is not None for m in _ZH_ORDINAL_RE.finditer(requested)):
         return result
     terms = set(words(requested))
-    if terms.intersection(ORDINALS) or not terms.difference({"a", "an", "the", "click", "press", "tap", "please"}):
+    if any(_ordinal_value(t) is not None for t in terms) or not terms.difference(
+        {"a", "an", "the", "click", "press", "tap", "please"}
+    ):
         return result
     labels = _visible_names(result[0])
     if not any(words(name) for name in labels):
@@ -688,8 +816,129 @@ def _supports_button(requested: str, name: str, identifier: str) -> bool:
     return short.isascii() and label.isascii() and short.isalpha() and label.isalpha() and label.startswith(short)
 
 
+def _zh_position_name(target: str) -> str | None:
+    """The visible name in 第二个下载按钮 or 第2个下载按钮, empty for a bare position."""
+    text = " ".join(target.casefold().split()).rstrip(".!?。！？")
+    match = _ZH_ORDINAL_RE.search(text)
+    if not match or not _zh_ordinal_value(match[1]):
+        return None
+    role, label = _split_role(text[match.end() :].strip(), [])
+    if not role:
+        return None
+    prefix = _ZH_STOP_PREFIX.sub("", text[: match.start()].strip())
+    return (prefix + label).strip(" 的\"'“”‘’「」『』")
+
+
+def _conflicting_position(target: str, candidates: list[dict]) -> bool:
+    """Do not let a fallback silently renumber disabled rows or change the requested action."""
+    name = _zh_position_name(target)
+    if name is None:
+        return False
+    terms = words(name)
+    return any(not terms or score_candidate(terms, None, c) > 0 for c in candidates)
+
+
+def _strip_zh_spatial(target: str) -> tuple[str, str] | None:
+    """Return (target without the leading spatial word, direction) when present."""
+    text = " ".join(target.casefold().split())
+    match = _ZH_SPATIAL_RE.match(text)
+    if not match:
+        return None
+    rest = match[2].strip()
+    if not rest:
+        return None
+    return rest, _ZH_SPATIAL_DIRECTIONS[match[1]]
+
+
+def _spatial_point(
+    target: str, tied: list[dict], score: float, direction: str, roles: set[str] | None = None
+) -> tuple[dict, float] | Ambiguous | None:
+    """Pick the extreme control among equal-name candidates without guessing ties."""
+    if roles:
+        tied = [c for c in tied if c.get("role") in roles]
+        if not tied:
+            return None
+    tied = [c for c in tied if c.get("layer")] or tied
+    tied = [c for c in tied if c.get("enabled") is not False] or tied
+    if not all(_has_box(c) for c in tied):
+        return Ambiguous(target)
+    points: dict[tuple[int, int], list[dict]] = {}
+    for c in tied:
+        points.setdefault(_center(c), []).append(c)
+    if not points:
+        return None
+    if len(points) == 1:
+        return next(iter(points.values()))[0], score
+
+    def edge_rank(point: tuple[int, int]) -> tuple[int, ...]:
+        x, y = point
+        if direction == "top":
+            return (y,)
+        if direction == "bottom":
+            return (-y,)
+        if direction == "left":
+            return (x,)
+        return (-x,)
+
+    def same_row(a: dict, b: dict) -> bool:
+        # One pixel of vertical jitter must not split one visual row.
+        top, bottom = a["y"], a["y"] + a["h"]
+        other_top, other_bottom = b["y"], b["y"] + b["h"]
+        overlap = min(bottom, other_bottom) - max(top, other_top)
+        return overlap > 0 and overlap * 2 >= min(a["h"], b["h"])
+
+    if direction not in {"top-left", "top-right", "bottom-left", "bottom-right"}:
+        best = min(map(edge_rank, points))
+        winners = [point for point in points if edge_rank(point) == best]
+        if len(winners) != 1:
+            return Ambiguous(target)
+        return points[winners[0]][0], score
+
+    # A corner first groups controls into visual rows: one pixel of vertical
+    # difference must not outweigh the horizontal side. An extreme row or
+    # column shared by two controls stays ambiguous.
+    rows: list[list[tuple[int, int]]] = []
+    for point in sorted(points, key=lambda p: (p[1], p[0])):
+        for row in rows:
+            if any(same_row(points[point][0], points[other][0]) for other in row):
+                row.append(point)
+                break
+        else:
+            rows.append([point])
+    row_keys = [min(p[1] for p in row) for row in rows]
+    y_extreme = min(row_keys) if direction.startswith("top") else max(row_keys)
+    chosen = [row for row, key in zip(rows, row_keys) if key == y_extreme]
+    if len(chosen) != 1:
+        return Ambiguous(target)
+    row = chosen[0]
+    x_extreme = max(p[0] for p in row) if direction.endswith("right") else min(p[0] for p in row)
+    winners = [point for point in row if point[0] == x_extreme]
+    if len(winners) != 1:
+        return Ambiguous(target)
+    return points[winners[0]][0], score
+
+
 def _match_ax(
     target: str, candidates: list[dict], threshold: float = 0.5, *, allow_rows: bool = False
+) -> tuple[dict, float] | Ambiguous | None:
+    result = _match_ax_once(target, candidates, threshold, allow_rows=allow_rows, spatial=None)
+    if result is None or isinstance(result, Ambiguous):
+        parsed = _strip_zh_spatial(target)
+        if parsed:
+            stripped, direction = parsed
+            retry = _match_ax_once(stripped, candidates, threshold, allow_rows=allow_rows, spatial=direction)
+            if retry is not None:
+                return retry
+    return result
+
+
+def _match_ax_once(
+    target: str,
+    candidates: list[dict],
+    threshold: float = 0.5,
+    *,
+    allow_rows: bool = False,
+    spatial: str | None = None,
 ) -> tuple[dict, float] | Ambiguous | None:
     """Keep a tie distinct from a miss so later tiers cannot guess a point."""
     # A spoken Chinese given name can omit a surname. Count distinct
@@ -715,31 +964,49 @@ def _match_ax(
             return _one_point(target, exact or suffix, 1.0 if exact else 0.9)
         if contact:
             return None  # Never fuzzy-match a person's name against a field value or an unrelated label.
-    toks, ordinal, roles, content = _parse_query(target)
+    toks, ordinal, roles, content, conflicting = _parse_query(target)
     # A quoted name may itself contain an ordinal or a role. Parse the
     # request outside the name before deciding which rows to count.
-    positional = ordinal is not None and any(t.isascii() and t in ORDINALS for t in toks)
+    positional = ordinal is not None and any(t.isascii() and _ordinal_value(t) is not None for t in toks)
     named = _ordinal_name(target, candidates) if positional else None
     if named:
-        toks, ordinal, roles, content = _parse_query(named[0])
+        toks, ordinal, roles, content, conflicting = _parse_query(named[0])
         name = named[1]
         if not name:
             return None
         candidates = [c for c in candidates if name in _normalized_labels(c)]
         content.extend(words(name))
+    if conflicting:
+        return Ambiguous(target)
+    if spatial and ordinal is None:
+        # A spatial retry must name a visible control exactly once the
+        # qualifier and role are removed: a partial match ("下载" against
+        # "取消下载") would turn a miss into the opposite action. The role,
+        # when spoken, narrows the candidates before ranking.
+        name = " ".join(content)
+        if not name:
+            return None
+        roles = _position_roles(roles) if roles else None
+        candidates = [c for c in candidates if (not roles or c.get("role") in roles) and name in _normalized_labels(c)]
+        if not candidates:
+            return None
     # Count the requested control type across client role spellings. A
     # hidden automation ID must not add a row to "7th Download link".
-    explicit_role = positional and bool(roles)
-    if positional and roles:
+    explicit_role = (positional or ordinal is not None) and bool(roles)
+    if explicit_role and roles:
         roles = _position_roles(roles)
         candidates = [c for c in candidates if c.get("role") in roles]
+        if not positional and (requested := _zh_position_name(target)):
+            # Count 下载, not 取消下载. An internal identifier cannot supply the name.
+            candidates = [
+                c for c in candidates if any(_supports_button(requested, label, "") for label in _visible_names(c))
+            ]
+            content = words(requested)
     # Native Chinese ordinals also use visible text when counting labels.
     # So does an ordinaled Chinese name even without a role word ("第二个结果"):
     # a hidden id or value must not add a row or replace a visible result.
-    labels_only = (
-        explicit_role
-        or (ordinal is not None and bool(roles and content))
-        or (ordinal is not None and not positional and any(_is_cjk(t) for t in toks) and bool(content))
+    labels_only = explicit_role or (
+        ordinal is not None and not positional and any(_is_cjk(t) for t in toks) and bool(content)
     )
     scored = [(score_candidate(content, roles, c, labels_only=labels_only), c) for c in candidates]
     scored = [(s, c) for s, c in scored if s > 0]
@@ -758,13 +1025,17 @@ def _match_ax(
     if not named and not count_rows and len(tied) > 1:
         # Check all visible names before availability or ordinal counting.
         # A disabled Save must never redirect to an enabled Save As.
-        requested = set(content) or set(toks).difference(ROLE_WORDS, ORDINALS, {"a", "an", "the"})
+        requested = set(content) or {t for t in toks if _ordinal_value(t) is None}.difference(
+            ROLE_WORDS, {"a", "an", "the"}
+        )
         if requested:
             spoken = _spoken_parts(target)
             ranked = [(_visible_support(c, requested, spoken), c) for c in tied]
             strongest = max(n for n, _ in ranked)
             tied = [c for n, c in ranked if n == strongest]
     if ordinal is None:
+        if spatial:
+            return _spatial_point(target, tied, best, spatial, roles)
         return _one_point(target, tied, best)
     # Dropping an incomplete row would renumber all later matches. A list of
     # distinct rows can answer a ranking query, but never supply a Live point.
@@ -777,6 +1048,8 @@ def _match_ax(
         index = len(rows) + ordinal if ordinal < 0 else ordinal - 1
         if not 0 <= index < len(rows):
             return None
+        if content and not _same_action_series(rows[index:] if ordinal < 0 else rows[: index + 1]):
+            return Ambiguous(target)
         return rows[index], best
     if not explicit_role:
         # Prefer the most common role, counting each center once. If no
@@ -795,10 +1068,12 @@ def _match_ax(
         if len(leaders) > 1:
             return Ambiguous(target)
         tied = leaders[0]
-    return _at_position(target, tied, ordinal, best)
+    return _at_position(target, tied, ordinal, best, check_actions=bool(content))
 
 
-def _at_position(target: str, tied: list[dict], ordinal: int, score: float) -> tuple[dict, float] | Ambiguous | None:
+def _at_position(
+    target: str, tied: list[dict], ordinal: int, score: float, *, check_actions: bool = False
+) -> tuple[dict, float] | Ambiguous | None:
     """Count distinct centers. Each alias must put the requested point in the same position."""
 
     def order(c: dict) -> tuple[int, float]:
@@ -819,6 +1094,13 @@ def _at_position(target: str, tied: list[dict], ordinal: int, score: float) -> t
     # before this one starts, and every later group must start after it ends.
     # A conflict entirely above or below the requested row is harmless.
     chosen = groups[i]
+    # An ordinal counts one repeated action label. When the requested row
+    # crosses into a different action sharing the noun ("View result" vs
+    # "Remove result"), it is not the same series; decline it.
+    if check_actions:
+        series = [c for group in (groups[i:] if ordinal < 0 else groups[: i + 1]) for c in group]
+        if not _same_action_series(series):
+            return Ambiguous(target)
     first, last = order(chosen[0]), order(chosen[-1])
     if any(order(g[-1]) >= first for g in groups[:i]) or any(order(g[0]) <= last for g in groups[i + 1 :]):
         return Ambiguous(target)
@@ -829,15 +1111,39 @@ def _at_position(target: str, tied: list[dict], ordinal: int, score: float) -> t
     return min(chosen, key=lambda c: str(c.get("role", ""))), score
 
 
+def _action_shape(name: str) -> str:
+    """Visible label with row ordinals and numbers removed ("11th Result" -> "result")."""
+    text = _ZH_ORDINAL_RE.sub(" ", name.casefold())
+    toks = _fold_ordinal_tokens(words(text))
+    return " ".join(t for t in toks if _ordinal_value(t) is None and not t.isdecimal())
+
+
+def _same_action_series(controls: list[dict]) -> bool:
+    """True when every control can share one visible action label shape.
+
+    A title is the primary visible name. When every row has one, compare title
+    shapes only: a shared description ("Search result 11") must not hide a
+    different action title ("Remove result"). Rows without a title fall back to
+    the remaining visible names.
+    """
+    titles = [c.get("title") for c in controls]
+    if all(isinstance(title, str) and title.strip() for title in titles):
+        shapes = [{_action_shape(title)} for title in titles]
+    else:
+        shapes = [{_action_shape(name) for name in _normalized_labels(c)} for c in controls]
+    return not all(shapes) or bool(set.intersection(*shapes))
+
+
 def _counts_numbered_results(target: str, tied: list[dict]) -> bool | Ambiguous:
     """Keep literal name ranking unless a position is also a row label."""
     phrase = " ".join(target.casefold().split()).rstrip(".!?")
+    phrase = " ".join(_fold_ordinal_tokens(phrase.split()))
     query = re.fullmatch(
-        r"(?:please )?(?:(?:click|tap|press) )?(?:the )?([a-z0-9]+) results?"
+        r"(?:please )?(?:(?:click|tap|press) )?(?:the )?([a-z0-9]+(?:-[a-z0-9]+)?) results?"
         r"(?: link| button)?(?: in the list)?(?: please)?",
         phrase,
     )
-    if not query or query[1] not in ORDINALS:
+    if not query or _ordinal_value(query[1]) is None:
         return False
 
     names = [_visible_names(c) for c in tied]
@@ -858,7 +1164,7 @@ def _counts_numbered_results(target: str, tied: list[dict]) -> bool | Ambiguous:
 
 def _ordinal_prefix(word: str) -> bool:
     # A visible row can have a higher number than the positions Live accepts.
-    return word in ORDINALS or re.fullmatch(r"[0-9]+(?:st|nd|rd|th)", word) is not None
+    return _ordinal_value(word) is not None
 
 
 def _result_label(name: str) -> bool:
@@ -1003,8 +1309,12 @@ class Resolver:
             return None
         # Reading order, numbered, so "second" and "below X" are answerable.
         usable.sort(key=lambda c: (round(c.get("y", 0) / 8), c.get("x", 0)))
+        # Escape the visible name with repr so a name holding a quote
+        # ("Client's copy") or an empty name (a value-only field) still parses
+        # back unambiguously; the full option stays the answer key.
         options = [
-            f"{i + 1}. {describe(c)}" + (f" = {c['value'][:40]!r}" if c.get("value") else "")
+            f"{i + 1}. {c.get('role', '')} {_visible_name(c)!r}".strip()
+            + (f" = {c['value'][:40]!r}" if c.get("value") else "")
             for i, c in enumerate(usable)
         ]
         options.append("none of these")
@@ -1066,6 +1376,8 @@ class Resolver:
         # Saved AX controls have a complete identity check below. A point
         # from vision alone still needs the visible-name check.
         current = _match_ax(target, candidates) if saved.ax_key else _direct_ax(target, candidates)
+        if current is None and _conflicting_position(target, candidates):
+            return None
         if current is None and saved.via == "ax+choice" and saved.ax_key:
             # A chooser may have resolved "Continue" to "Next". Recheck the
             # actual AX name even when the original wording still misses.
@@ -1156,6 +1468,10 @@ class Resolver:
             self.stats["miss"] += 1
             report("contact_miss")
             return None
+        if not contact and cands and _conflicting_position(target, cands):
+            self.stats["ambiguous"] += 1
+            report("ambiguous")
+            return Ambiguous(target)
         if not contact and cands and self.chooser is not None:
             c = await self._choose(target, cands)
             if c is not None:
