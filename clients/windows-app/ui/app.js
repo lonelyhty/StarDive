@@ -117,6 +117,18 @@ function effectiveBaseUrl(p){
   if(official||p.provider==="raixis")return "";
   return (p.providerBaseUrls?.[p.provider]||"").trim();
 }
+function endpointHost(p){
+  // Never show userinfo, query parameters or paths in the recipient label.
+  try{
+    const url=new URL(effectiveBaseUrl(p));
+    return ["http:","https:"].includes(url.protocol)?url.host:"";
+  }catch{return "";}
+}
+function providerLabel(p){
+  const name=providers[p.provider];
+  if(!name||!effectiveBaseUrl(p))return name;
+  return (p.provider==="ollama"?"Ollama":name)+"（"+(endpointHost(p)||"请核对接口地址")+"）";
+}
 function cleanStringMap(value){
   if(!value||typeof value!=="object"||Array.isArray(value))return {};
   const out={};
@@ -2132,23 +2144,13 @@ function settings(){
     if($("providerKey").value.trim())return "请先保存或清空密钥";
     if(!effectiveModel(p))return "请输入模型 ID";
     if(keyOptional(p.provider)&&!effectiveBaseUrl(p))return "请填写接口地址";
-    if(effectiveBaseUrl(p)&&!setupHost())return "请检查接口地址";
+    if(effectiveBaseUrl(p)&&!endpointHost(p))return "请检查接口地址";
     if(isDirect(p.provider)&&!keyOptional(p.provider)&&!keySaved)return "请先保存密钥";
     return "";
   }
-  function setupHost(){
-    // Never show userinfo, query parameters or paths in the consent summary.
-    try{
-      const url=new URL(effectiveBaseUrl(p));
-      return ["http:","https:"].includes(url.protocol)?url.host:"";
-    }catch{return "";}
-  }
   function setupDisclosure(){
     const local=p.provider==="ollama"&&!effectiveBaseUrl(p);
-    let recipient=p.provider==="raixis"?"星图锐识":providers[p.provider]||"所选服务";
-    if(effectiveBaseUrl(p)){
-      recipient=(p.provider==="ollama"?"Ollama":recipient)+"（"+(setupHost()||"请核对接口地址")+"）";
-    }
+    const recipient=p.provider==="raixis"?"星图锐识":providerLabel(p)||"所选服务";
     const task=local?"本机 Ollama 处理指令、共享画面和控件信息。":
       "提交任务后，指令、共享画面和控件信息将发送给"+recipient+"。";
     let voice="语音在本机转写，转写文字随指令提交。";
@@ -2663,7 +2665,7 @@ function island(){
   const destination=p=>{
     const scope="单屏 "+(p.target==="pointer"?"鼠标所在屏":p.label);
     const mode=names[p.mode]+(!p.confirmRisky&&["drive","background"].includes(p.mode)?"直接执行":"");
-    const provider=p.provider==="raixis"?"锐识网关":providers[p.provider]||"请选择模型服务";
+    const provider=p.provider==="raixis"?"锐识网关":providerLabel(p)||"请选择模型服务";
     return [mode,provider,p.target?scope:"请选择共享范围"].join(" · ");
   };
   function ready(){
@@ -3185,7 +3187,7 @@ function island(){
     if(open){
       const info=$("destination");
       info.textContent=destination(editing);
-      info.title=info.textContent+(editing.provider==="ollama"?"。指令、画面和控件信息交给本机 Ollama 服务处理。":"。提交后共享指令、画面和控件信息。");
+      input.title=info.textContent+"。提交后共享指令、画面和控件信息。";
     }
     $("keyboard").innerHTML=svg(open?"M3 3l18 9-18 9 4-9zM7 12h14":"M2 5h20v14H2zM6 9h1m3 0h1m3 0h1m3 0h.1M6 12h1m3 0h1m3 0h1m3 0h.1M8 15h8");
     $("keyboard").title=open?"发送":"打开指令框";

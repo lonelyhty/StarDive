@@ -23,7 +23,7 @@ function island(prefs,reply,official=true,media={}){
     event:{listen(name,fn){events[name]=fn;}}
   };
   vm.runInNewContext(src,{
-    crypto:require("node:crypto"),requestAnimationFrame(){},setTimeout(){},clearTimeout(){},
+    crypto:require("node:crypto"),URL,requestAnimationFrame(){},setTimeout(){},clearTimeout(){},
     window:{__TAURI__:tauri},document:{getElementById},addEventListener(name,fn){events[name]=fn;},...media,
     localStorage:{getItem:key=>key===(official?"prefs":"prefs-oss")?JSON.stringify(prefs):null,setItem(){}}
   });
@@ -52,9 +52,11 @@ for(const provider of ["ollama","openai-compatible","ark","deepseek","bailian","
   assert.equal(tasks[0].model,undefined);
   assert.equal(tasks[0].baseUrl,undefined);
   assert.equal(tasks[0].text,"仅测试");
+  assert.match(ids.destination.textContent,/锐识网关/);
+  assert.doesNotMatch(ids.prompt.title,/proxy\.example/);
 }
 const expectedDestinations={
-  ollama:/本机 Ollama/,
+  ollama:/Ollama/,
   "openai-compatible":/自定义（OpenAI 兼容）/,
   ark:/火山方舟/,
   deepseek:/DeepSeek/,
@@ -62,19 +64,18 @@ const expectedDestinations={
   openai:/OpenAI/,
   anthropic:/Anthropic/,
   gemini:/Gemini/,
-  openrouter:/OpenRouter/,
-  raixis:/锐识/
+  openrouter:/OpenRouter/
 };
-for(const provider of ["ollama","openai-compatible","ark","deepseek","bailian","openai","anthropic","gemini","openrouter","raixis","unavailable"]){
-  const customModel=provider==="raixis"?"":`custom-${provider}`;
-  const customBaseUrl=provider==="raixis"?"":"https://proxy.example.test/v1";
+for(const provider of [...Object.keys(expectedDestinations),"unavailable"]){
+  const customModel=`custom-${provider}`;
+  const customBaseUrl="https://proxy.example.test:8443/private-path/v1?route=test";
   const {ids,tasks}=island(
     {
       ...p,
       provider,
       speech:"raixis-live",
-      providerModels:customModel?{[provider]:customModel}:{},
-      providerBaseUrls:customBaseUrl?{[provider]:customBaseUrl}:{}
+      providerModels:{[provider]:customModel},
+      providerBaseUrls:{[provider]:customBaseUrl}
     },
     null,false
   );
@@ -84,10 +85,35 @@ for(const provider of ["ollama","openai-compatible","ark","deepseek","bailian","
   if(provider==="unavailable"){assert.equal(tasks.length,0);continue;}
   assert.equal(tasks.length,1);
   assert.equal(tasks[0].provider,provider);
-  assert.equal(tasks[0].speech,provider==="raixis"?"raixis-live":"local");
-  assert.equal(tasks[0].model,provider==="raixis"?undefined:customModel);
-  assert.equal(tasks[0].baseUrl,provider==="raixis"?undefined:customBaseUrl);
+  assert.equal(tasks[0].speech,"local");
+  assert.equal(tasks[0].model,customModel);
+  assert.equal(tasks[0].baseUrl,customBaseUrl);
   assert.match(ids.destination.textContent,expectedDestinations[provider]);
+  for(const description of [ids.destination.textContent,ids.prompt.title]){
+    assert.match(description,/proxy\.example\.test:8443/);
+    assert.doesNotMatch(description,/本机 Ollama|private-path|route=test/);
+  }
+}
+// Old source preferences for the removed gateway now select the default local service.
+{
+  const {ids,tasks}=island({...p,speech:"raixis-live"},null,false);
+  ids.keyboard.onclick();
+  assert.match(ids.destination.textContent,/本机 Ollama/);
+  assert.match(ids.prompt.title,/本机 Ollama/);
+  ids.prompt.value="仅测试";
+  ids.prompt.onkeydown(enter);
+  assert.equal(tasks.length,1);
+  assert.equal(tasks[0].provider,"ollama");
+  assert.equal(tasks[0].model,"qwen3-vl:4b-instruct");
+  assert.equal(tasks[0].baseUrl,undefined);
+  assert.equal(tasks[0].speech,"local");
+}
+{
+  const {ids,tasks}=island({...p,provider:"ollama",providerBaseUrls:{ollama:"invalid address"}},null,false);
+  ids.keyboard.onclick();
+  assert.match(ids.destination.textContent,/请核对接口地址/);
+  assert.doesNotMatch(ids.prompt.title,/本机 Ollama|invalid address/);
+  assert.equal(tasks.length,0);
 }
 // Changing custom model or baseUrl while editor is open invalidates submission.
 {
