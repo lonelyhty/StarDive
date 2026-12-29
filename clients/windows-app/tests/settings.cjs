@@ -857,6 +857,25 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
     assert.match(await page.innerText("#keyNote"),/重新验证/);
     assert.equal(await page.evaluate(()=>calls.filter(op=>op.endsWith("_verify")).length),count+1);
   }
+  // A saved key does not provide a default URL for the custom service.
+  await page.fill("#providerKey","synthetic");
+  await page.click("#keySave");
+  await page.click("#keyVerify");
+  assert.match(await page.innerText("#keyNote"),/已保存的密钥.*可见当前模型/);
+  const verifyCount=await page.evaluate(()=>calls.filter(op=>op.endsWith("_verify")).length);
+  await page.fill("#providerBaseUrl","   ");
+  await page.press("#providerBaseUrl","Tab");
+  assert.equal(await page.isDisabled("#keyVerify"),true);
+  assert.match(await page.innerText("#keyNote"),/填写接口地址/);
+  await page.fill("#providerKey","unsaved");
+  assert.match(await page.innerText("#keyNote"),/先保存/);
+  await page.fill("#providerKey","");
+  assert.match(await page.innerText("#keyNote"),/填写接口地址/);
+  await page.fill("#providerBaseUrl","http://127.0.0.1:8000/v1");
+  assert.equal(await page.isEnabled("#keyVerify"),true);
+  assert.match(await page.innerText("#keyNote"),/重新验证/);
+  assert.equal(await page.evaluate(()=>calls.filter(op=>op.endsWith("_verify")).length),verifyCount);
+  await page.click("#keyRemove");
   for(const provider of ["ark","deepseek","bailian","openai","anthropic","gemini","openrouter"]){
     await page.click('[data-provider="'+provider+'"]');
     assert.equal(await page.isDisabled("#keyVerify"),true);
@@ -868,6 +887,10 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
     await page.click("#keySave");
     assert.equal(await page.inputValue("#providerKey"),"");
     assert.doesNotMatch(await page.evaluate(()=>JSON.stringify(localStorage)),/synthetic/);
+    await page.fill("#providerBaseUrl","");
+    await page.press("#providerBaseUrl","Tab");
+    assert.equal(await page.isEnabled("#keyVerify"),true);
+    await page.fill("#providerBaseUrl","https://proxy.example.test/"+provider+"/v1");
     await page.click("#keyVerify");
     assert.match(await page.innerText("#keyNote"),/已保存的密钥.*可见当前模型.*未验证推理权限/);
     assert.doesNotMatch(await page.innerText("#keyNote"),/密钥有效/);

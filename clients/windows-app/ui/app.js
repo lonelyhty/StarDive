@@ -1782,9 +1782,8 @@ function settings(){
       const draft=!!box.value.trim();
       const typedBaseUrl=$("providerBaseUrl").value.trim();
       const blocked=draft?"已输入新密钥，请先保存后再验证。"
-        :keySaved?""
-        :!keyOptional(p.provider)?"请先保存密钥后再验证。"
-        :!typedBaseUrl?"请填写接口地址后再验证。":"";
+        :!typedBaseUrl&&!defaultBaseUrls[p.provider]?"请填写接口地址后再验证。"
+        :!keySaved&&!keyOptional(p.provider)?"请先保存密钥后再验证。":"";
       $("keySave").disabled=keyBusy||!draft;
       $("keyVerify").disabled=keyBusy||!!blocked;
       $("keyRemove").disabled=keyBusy||!keySaved||draft;
