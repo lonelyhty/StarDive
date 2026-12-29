@@ -57,6 +57,18 @@ def percentile(values, q):
     return round(low + (high - low) * weight, 3)
 
 
+def planned_count(value):
+    # JSON true and 1.0 would otherwise compare equal to one recorded row.
+    if type(value) is not int or value < 1:
+        raise ValueError("invalid trial count")
+    return value
+
+
+def click_plan_size(trials, repeats):
+    # bench_click schedules every case for every provider on each repeat.
+    return len({r["case_id"] for r in trials}) * repeats
+
+
 def normalize(data, select=None, metric=None):
     rows = {}
     complete = True
@@ -101,18 +113,19 @@ def normalize(data, select=None, metric=None):
                 (r["frame_sha256"], r["intent"], r["family"], r["space"], r["scripted"]),
                 withheld=withheld,
             )
-        planned = data["summary"][select]["trials"]
-        repeats = data["runs"]
+        planned = planned_count(data["summary"][select]["trials"])
+        repeats = planned_count(data["runs"])
         complete = (
             len(rows) == planned
             and all(i <= repeats for _, i in rows)
-            and len({key for key, _ in rows}) * repeats == planned
+            and click_plan_size(data["trials"], repeats) == planned
         )
     elif "results" in data:
         kind = "speed"
         args = data["args"]
         if args.get("replay"):
             raise ValueError("endpoint-only reports have no task success flag")
+        repeats = planned_count(args["runs"])
         clock = metric or "action_ms"
         if clock not in ("feedback_ms", "pointer_ms", "action_ms", "answer_ms", "done_ms", "endpoint_ms"):
             raise ValueError("unsupported speed clock")
@@ -125,7 +138,7 @@ def normalize(data, select=None, metric=None):
         for name, trials in data["results"].items():
             if select and select != name:
                 continue
-            full = len(trials) == args["runs"] and all(r["run"] <= args["runs"] for r in trials)
+            full = len(trials) == repeats and all(r["run"] <= repeats for r in trials)
             complete &= full
             withheld = speed_click_timing(trials, complete=full) if name == "click" and clock == "action_ms" else None
             for r in trials:
@@ -164,7 +177,7 @@ def normalize(data, select=None, metric=None):
                     select,
                     "verified" if r["ok"] else "unverified",
                 )
-        complete = len(rows) == groups[select]
+        complete = len(rows) == planned_count(groups[select])
     else:
         raise ValueError("unrecognized report format")
     if not rows or metric and metric != clock:

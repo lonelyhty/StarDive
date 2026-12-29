@@ -20,10 +20,10 @@ from freefall.bench_live import RunResult
 
 if __package__:
     from .bench_click_timing import click_timing, speed_click_timing
-    from .bench_compare import REPLAY_CASES, SPEED_CASES
+    from .bench_compare import REPLAY_CASES, SPEED_CASES, click_plan_size
 else:
     from bench_click_timing import click_timing, speed_click_timing
-    from bench_compare import REPLAY_CASES, SPEED_CASES
+    from bench_compare import REPLAY_CASES, SPEED_CASES, click_plan_size
 
 TIMES = ("action_ms", "feedback_ms", "pointer_ms", "answer_ms", "done_ms", "endpoint_ms")
 SPEED_FIELDS = set(TIMES) | {
@@ -166,8 +166,7 @@ def summary(data, fixture_ids=False):
             groups[r["provider"]].append(r)
         require(groups.keys() == data["summary"].keys())
         if repeats is not None:
-            # bench_click schedules the same cases for every provider. add() rejects duplicate keys.
-            planned = len({r["case_id"] for r in data["trials"]}) * repeats
+            planned = click_plan_size(data["trials"], repeats)
             require(all(len(rows) == planned for rows in groups.values()))
         for provider, trials in groups.items():
             count = data["summary"][provider]["trials"]
