@@ -1731,8 +1731,7 @@ class Brain:
             timing.extra["error"] = "no_pointer"
             self.confirmed.append(f"{cmd.raw} (error: no pointer lane)")
             self.feedback.append(
-                "point is unavailable here: it is disabled in single-screen mode. "
-                "Use click/move/scroll lines instead."
+                "point is unavailable here: it is disabled in single-screen mode. Use click/move/scroll lines instead."
             )
             self._finish_timing(timing)
             return

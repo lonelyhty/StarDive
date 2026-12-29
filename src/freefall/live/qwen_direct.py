@@ -2268,6 +2268,7 @@ class QwenDirectLiveAgent:
             if getattr(self, "_bg_tasks", None) is not None:
                 self._track_bg_task(task)
             else:
+
                 def _consume(t: asyncio.Task[Any]) -> None:
                     if not t.cancelled():
                         with suppress(Exception):
@@ -3050,11 +3051,7 @@ class QwenDirectLiveAgent:
             await self.s.wait_for_frame_meta(raw_frame)
         if (
             raw_frame.meta.get("discarded")
-            or (
-                has_displays
-                and raw_frame.meta.get("meta_received")
-                and raw_frame.meta.get("display") not in displays
-            )
+            or (has_displays and raw_frame.meta.get("meta_received") and raw_frame.meta.get("display") not in displays)
             or self.s.frame_hold(raw_frame) is not None
         ):
             return False
@@ -4581,7 +4578,9 @@ class QwenDirectLiveAgent:
                     if index == 0 and self.duplex.active is not None and self.duplex.active.preview is not None:
                         preview_speech = self.duplex.active
                         preview_frame = getattr(preview_speech, "frame", None)
-                        if preview_frame is not None and not any(prev is preview_frame for prev in turn_uploaded_frames):
+                        if preview_frame is not None and not any(
+                            prev is preview_frame for prev in turn_uploaded_frames
+                        ):
                             turn_uploaded_frames.append(preview_frame)
                 step_native_turn = active_native_turn if index == 0 else None
                 step_native_ws_box[0] = step_native_turn
@@ -4602,12 +4601,18 @@ class QwenDirectLiveAgent:
                     native_discarded = (
                         getattr(step_native_turn, "frame_discarded", False)
                         or (hasattr(step_native_turn, "has_discarded_frame") and step_native_turn.has_discarded_frame())
-                        or (step_native_turn.raw_frame is not None and bool(step_native_turn.raw_frame.meta.get("discarded")))
+                        or (
+                            step_native_turn.raw_frame is not None
+                            and bool(step_native_turn.raw_frame.meta.get("discarded"))
+                        )
                     )
                     if (
                         native_discarded
                         or native_off_display
-                        or (step_native_turn.raw_frame is not None and self.s.frame_hold(step_native_turn.raw_frame) is not None)
+                        or (
+                            step_native_turn.raw_frame is not None
+                            and self.s.frame_hold(step_native_turn.raw_frame) is not None
+                        )
                     ):
                         step_native_turn.frame_discarded = True
                         if hasattr(step_native_turn, "cancel_event"):
@@ -5088,12 +5093,7 @@ class QwenDirectLiveAgent:
                 # The realtime audio path sends only explicit text on the first step.
                 step_text = (
                     turn_rec.user_text
-                    if (
-                        marker is not None
-                        or step_review
-                        or step_crop_active
-                        or bool(crop_hint)
-                    )
+                    if (marker is not None or step_review or step_crop_active or bool(crop_hint))
                     else pending_text
                 )
                 speech_cursor = None
@@ -5972,9 +5972,7 @@ class QwenDirectLiveAgent:
                         if _can_notify_frame_held():
                             outcome = "error"
                             turn_err = "frame_held"
-                            await self._reject_blocked(
-                                "frame_held", clear_ink=_index > 0, text_input=_text_input
-                            )
+                            await self._reject_blocked("frame_held", clear_ink=_index > 0, text_input=_text_input)
                         _record_step_timing()
 
                     if _step_frame_discarded():
@@ -6938,16 +6936,10 @@ class QwenDirectLiveAgent:
                         pass
                     elif (is_steering_barge or preserve_takeover_goal) and not revoked_mid_turn and not self._closed:
                         if not discarded_poisoned or getattr(self.adapter, "_ws", None) is not None:
-                            await self.adapter.retire_socket(
-                                abort=True, preserve_goal=not self._memory_revoked
-                            )
+                            await self.adapter.retire_socket(abort=True, preserve_goal=not self._memory_revoked)
                     elif self._interrupt_reason != "memory_revoked" or self.adapter._ws is turn_ws:
                         await self.adapter.close(abort=True)
-                elif (
-                    discarded_poisoned
-                    and not turn_discard_retired
-                    and _should_retire_for_discard()
-                ):
+                elif discarded_poisoned and not turn_discard_retired and _should_retire_for_discard():
                     await self.adapter.retire_socket(
                         abort=True,
                         preserve_goal=not revoked_mid_turn and not self._memory_revoked and not self._closed,

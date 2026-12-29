@@ -1026,9 +1026,9 @@ class SeedRealtimeAgent(LiveAgent):
                 continue
             if self.s.displays and not frame.meta.get("meta_received"):
                 ready = await ring.wait_for(
-                    lambda f, n=frame.seq: f.seq >= n
-                    and bool(f.meta.get("meta_received"))
-                    and not f.meta.get("discarded"),
+                    lambda f, n=frame.seq: (
+                        f.seq >= n and bool(f.meta.get("meta_received")) and not f.meta.get("discarded")
+                    ),
                     timeout=0.1,
                 )
                 newest = ring.newest()
@@ -1622,12 +1622,7 @@ class SeedRealtimeAgent(LiveAgent):
         frame = await ring.wait_for(
             lambda f: f.t > after + 0.1 and self._ready(f) and shows_after(f, after, client_t), timeout=1.2
         )
-        if (
-            not frame
-            or frame is not ring.newest()
-            or self.backend.response_id != reply
-            or self._superseded
-        ):
+        if not frame or frame is not ring.newest() or self.backend.response_id != reply or self._superseded:
             self._record("jev_effect", decision="no_frame")
             return unknown
         scope = self._scope()

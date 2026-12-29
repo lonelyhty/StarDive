@@ -86,13 +86,8 @@ impl WinRiskProbe {
                                     let _ = reply.send(AxReadOutcome::TimedOut);
                                     continue;
                                 }
-                                let _ = reply.send(read_focused(
-                                    &uia,
-                                    &cache,
-                                    target,
-                                    display_spec.as_deref(),
-                                    deadline,
-                                ));
+                                let _ =
+                                    reply.send(read_focused(&uia, &cache, target, display_spec.as_deref(), deadline));
                             }
                         }
                     }

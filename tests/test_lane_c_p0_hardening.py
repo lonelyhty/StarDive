@@ -462,15 +462,11 @@ def test_fast_lane_rejects_url_open_ambiguous_recall_and_non_browser_next_page()
         ("下一页", "Keynote"),
         ("上一页", "Microsoft PowerPoint"),
     ]:
-        intent, _ = match_fast_lane(
-            text, mode="drive", platform="macos", app=app, last_scroll=None, now=now
-        )
+        intent, _ = match_fast_lane(text, mode="drive", platform="macos", app=app, last_scroll=None, now=now)
         assert intent is None, f"should fall back to cloud model: {text!r} in {app!r}"
 
     # "下一页" inside a browser stays fast-lane!
-    intent_ok, _ = match_fast_lane(
-        "下一页", mode="drive", platform="macos", app="Safari", last_scroll=None, now=now
-    )
+    intent_ok, _ = match_fast_lane("下一页", mode="drive", platform="macos", app="Safari", last_scroll=None, now=now)
     assert intent_ok is not None
 
 

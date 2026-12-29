@@ -1652,11 +1652,8 @@ fn ensure_connected_session<'a>(
     if !reusable {
         *slot = None;
 
-        let mut backends = freefall_windows::win::backends_with_overlay(
-            mode == Mode::Background,
-            Some(overlay.clone()),
-            display_key,
-        )?;
+        let mut backends =
+            freefall_windows::win::backends_with_overlay(mode == Mode::Background, Some(overlay.clone()), display_key)?;
 
         if mode == Mode::Drive {
             backends.input = Box::new(freefall_windows::win::input::WinInput::desktop_with_display(

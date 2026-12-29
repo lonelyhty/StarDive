@@ -114,7 +114,8 @@ fn parse_options_for(args: &[String], supports_background: bool) -> Result<Optio
     Ok((!help).then_some(a))
 }
 
-pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT | --stay SECONDS] [--mode drive|background] [--seconds N] [--yes]";
+pub const USAGE: &str =
+    "usage: [--fake] [--brain URL] [--text TEXT | --stay SECONDS] [--mode drive|background] [--seconds N] [--yes]";
 pub const LINUX_USAGE: &str =
     "usage: [--fake] [--brain URL] [--text TEXT | --stay SECONDS] [--mode drive] [--seconds N] [--yes]";
 pub const LINUX_BACKGROUND_UNSUPPORTED: &str =
@@ -1996,7 +1997,9 @@ mod tests {
         // Linux parse_cli rejects unknown modes without advertising background,
         // uses LINUX_USAGE on unknown flags, and rejects `--mode background --help`.
         assert_eq!(
-            parse_cli(&s(&["--mode", "foo"]), "stardive-linux", "Linux", None).err().as_deref(),
+            parse_cli(&s(&["--mode", "foo"]), "stardive-linux", "Linux", None)
+                .err()
+                .as_deref(),
             Some("mode is drive")
         );
         let bad_flag = parse_cli(&s(&["--bogus"]), "stardive-linux", "Linux", None).unwrap_err();

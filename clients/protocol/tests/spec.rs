@@ -239,8 +239,20 @@ fn unknown_fields_and_wrong_directions_are_refused() {
     assert!(ClientEvent::decode("live.stop", json!({"x": 1})).is_err());
     // Single-screen-only protocol constraints: removed event and removed fields fail decoding.
     assert!(ClientEvent::decode("ax.elements", json!({"table": "t1", "frame_seq": 1, "frame": [10, 10]})).is_err());
-    assert!(ClientEvent::decode("session.create", json!({"mode": "drive", "modes": ["drive"], "capture": "app"})).is_err());
-    assert!(ClientEvent::decode("session.create", json!({"mode": "drive", "modes": ["drive"], "target_app": "Notes"})).is_err());
+    assert!(
+        ClientEvent::decode(
+            "session.create",
+            json!({"mode": "drive", "modes": ["drive"], "capture": "app"})
+        )
+        .is_err()
+    );
+    assert!(
+        ClientEvent::decode(
+            "session.create",
+            json!({"mode": "drive", "modes": ["drive"], "target_app": "Notes"})
+        )
+        .is_err()
+    );
     let off_display_state = ClientEvent::decode("client.state", json!({"held": [], "frontmost_app": null})).unwrap();
     assert!(matches!(off_display_state, ClientEvent::ClientState(st) if st.pointer.is_none()));
     let null_ptr_state = ClientEvent::decode("client.state", json!({"held": [], "pointer": null})).unwrap();

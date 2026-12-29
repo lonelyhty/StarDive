@@ -481,12 +481,7 @@ def _approved_frame(frame, latest, now):
 async def _refresh_click(session, frame, item, cmd, *, verify_live=False):
     history = getattr(session, "click_history", None)
     floor = getattr(session, "mapping_floor", None)
-    if (
-        cmd.verb != "click"
-        or history is None
-        or not isinstance(floor, int)
-        or (frame.seq >= floor and not verify_live)
-    ):
+    if cmd.verb != "click" or history is None or not isinstance(floor, int) or (frame.seq >= floor and not verify_live):
         return not verify_live and _refresh_windows_mapping(session, frame, item)
     verified = await history.verify_latest(session, frame, cmd.args["x"], cmd.args["y"])
     current_floor = getattr(session, "mapping_floor", None)

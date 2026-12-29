@@ -386,8 +386,13 @@ mod channel_tests {
     #[test]
     fn restriction_ends_both_modes_including_late_commands_and_frames() {
         use freefall_client_core::{
-            Client, ClientConfig, backend::Input, fakes, owner, plan::PlannedEvent, privacy::TargetBinding,
-            protocol::Mode, transport::{Incoming, Transport, mem_pair},
+            Client, ClientConfig,
+            backend::Input,
+            fakes, owner,
+            plan::PlannedEvent,
+            privacy::TargetBinding,
+            protocol::Mode,
+            transport::{Incoming, Transport, mem_pair},
         };
         use serde_json::json;
 
@@ -467,9 +472,7 @@ mod channel_tests {
                         .unwrap()
                 };
                 assert!(client.capture_once().unwrap());
-                let command = |id: &str| {
-                    json!({"cmds":[{"cmd_id":id,"line": if mode == Mode::Background {"click 10 10"} else {"hold control"},"frame_seq":1,"mode":mode.as_str()}]})
-                };
+                let command = |id: &str| json!({"cmds":[{"cmd_id":id,"line": if mode == Mode::Background {"click 10 10"} else {"hold control"},"frame_seq":1,"mode":mode.as_str()}]});
                 say("computer.commands", command("normal"));
                 client.pump(timeout).unwrap();
                 assert!(!h.posted.borrow().is_empty());

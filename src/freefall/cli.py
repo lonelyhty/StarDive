@@ -2363,8 +2363,7 @@ def cmd_serve(args):
 
         try:
             print(
-                f"pointer lane: {cfg.pointer} at {pointer_url(cfg.pointer, cfg)} "
-                "(inactive in single-screen mode)",
+                f"pointer lane: {cfg.pointer} at {pointer_url(cfg.pointer, cfg)} (inactive in single-screen mode)",
                 flush=True,
             )
         except PointerError as exc:

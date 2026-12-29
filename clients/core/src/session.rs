@@ -169,12 +169,7 @@ fn refusal_hint(events: &[plan::PlannedEvent]) -> Option<&'static str> {
     }
 }
 
-fn frame_captured_at(
-    started: Instant,
-    grab_started: Instant,
-    post_grab: Instant,
-    reported: FrameCaptureTime,
-) -> f64 {
+fn frame_captured_at(started: Instant, grab_started: Instant, post_grab: Instant, reported: FrameCaptureTime) -> f64 {
     let pre_grab = grab_started.saturating_duration_since(started).as_secs_f64();
     match reported {
         FrameCaptureTime::Unsupported => pre_grab,
@@ -1352,10 +1347,7 @@ impl<T: Transport> Client<T> {
                 )?;
             }
             BrainEvent::FrameRequest(req) => {
-                if !self.stopped
-                    && self.b.capture.supports_frame_inspect()
-                    && (1280..=4096).contains(&req.max_edge)
-                {
+                if !self.stopped && self.b.capture.supports_frame_inspect() && (1280..=4096).contains(&req.max_edge) {
                     let valid_region = match req.region {
                         None => Some(None),
                         Some([rx, ry, rw, rh])
