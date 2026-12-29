@@ -54,7 +54,7 @@ const assets=path.resolve(__dirname,"../ui");
         if(op==="remove")store[provider]=false;
         if(op==="verify"&&provider==="openai-compatible"&&!req.baseUrl)throw Error("missing baseUrl");
         if(op==="verify"&&window.pendingVerify)await window.pendingVerify;
-        return {saved:!!store[provider],...(op==="verify"?{status:200,visible:true}:{})};
+        return {saved:!!store[provider],...(op==="verify"?window.verifyResponse??{status:200,visible:true}:{})};
       }
       if(req.op==="asr_model"){
         if(req.action==="install")window.downloaded=req.asrModel;
@@ -636,6 +636,20 @@ const assets=path.resolve(__dirname,"../ui");
   await page.click("#keyVerify");
   assert.match(await page.innerText("#keyNote"),/未填写模型 ID/);
   assert.doesNotMatch(await page.innerText("#keyNote"),/可见当前模型/);
+  await page.fill("#providerBaseUrl","");
+  assert.equal(await page.isDisabled("#keyVerify"),true);
+  assert.match(await page.innerText("#keyNote"),/填写接口地址/);
+  await page.fill("#providerBaseUrl","http://127.0.0.1:8000/v1");
+  assert.equal(await page.isEnabled("#keyVerify"),true);
+  assert.match(await page.innerText("#keyNote"),/重新验证/);
+  await page.evaluate(()=>{window.verifyResponse={status:401};});
+  await page.click("#keyVerify");
+  assert.match(await page.innerText("#keyNote"),/未携带密钥.*HTTP 401/);
+  await page.evaluate(()=>{window.verifyResponse={};});
+  await page.click("#keyVerify");
+  assert.match(await page.innerText("#keyNote"),/未携带密钥.*查询失败/);
+  assert.doesNotMatch(await page.innerText("#keyNote"),/HTTP|undefined/);
+  await page.evaluate(()=>{delete window.verifyResponse;});
   await page.fill("#providerModel","qwen3-vl:8b");
   // A reply for the previous endpoint must not describe the edited one or trigger a new request.
   for(const cancelled of [false,true]){
@@ -670,8 +684,11 @@ const assets=path.resolve(__dirname,"../ui");
     assert.doesNotMatch(await page.innerText("#keyNote"),/密钥有效/);
     if(provider==="ark"||provider==="deepseek")await snap("source-"+provider);
     await page.fill("#providerKey","unsaved");
-    assert.match(await page.innerText("#keyNote"),/重新验证/);
+    assert.equal(await page.isDisabled("#keyVerify"),true);
+    assert.match(await page.innerText("#keyNote"),/先保存/);
     await page.fill("#providerKey","");
+    assert.equal(await page.isEnabled("#keyVerify"),true);
+    assert.match(await page.innerText("#keyNote"),/重新验证/);
     await page.click("#keyRemove");
     assert.equal(await page.isDisabled("#keyVerify"),true);
     await page.fill("#providerKey","unsaved");

@@ -1366,15 +1366,13 @@ function settings(){
   // Keys are submitted only to the native settings channel. Never store them in preferences or task requests.
   let keyBusy=false, keySaved=false, lastCustomProvider="ollama";
   // keyBusy serializes requests. Editing a connection invalidates its displayed or pending result.
-  let catalogNoteActive=false;
-  function invalidateCatalogNote(){
-    if(!catalogNoteActive)return;
-    catalogNoteActive=false;
-    $("keyNote").textContent="连接设置已更改，请重新验证。";
-  }
+  let catalogNoteState="idle";
   function catalogNote({saved,status,visible},model){
-    if(status!==200)return "模型列表查询失败（HTTP "+status+"），请检查密钥、接口地址和账号权限。";
     const auth=saved?"本次查询使用已保存的密钥。":"本次查询未携带密钥。";
+    if(status!==200){
+      const code=Number.isInteger(status)&&status>=100&&status<=599?"（HTTP "+status+"）":"";
+      return auth+"模型列表查询失败"+code+"，请检查密钥、接口地址和账号权限。";
+    }
     if(!model)return auth+"已获取模型列表。未填写模型 ID，未核对具体模型。";
     return auth+(visible?"模型列表中可见当前模型。尚未验证推理权限。":"列表中未找到当前模型。请核对模型 ID 与权限。");
   }
@@ -1400,9 +1398,9 @@ function settings(){
     clearKey();
     field.disabled=true;
     for(const b of [...$("connectionMode").children,...$("providers").children])b.disabled=true;
-    catalogNoteActive=op==="verify";
+    catalogNoteState=op==="verify"?"current":"idle";
     const showNote=text=>{
-      if(op!=="verify"||catalogNoteActive)$("keyNote").textContent=text;
+      if(catalogNoteState!=="edited")$("keyNote").textContent=text;
     };
     showNote(op==="verify"?"等待确认并查询模型列表…":"正在读取本机设置…");
     try{
@@ -1426,16 +1424,18 @@ function settings(){
     if(p.provider&&p.provider!=="raixis")lastCustomProvider=p.provider;
     sourceModels.replaceWith(sourceModels.content.cloneNode(true));
     const box=$("providerKey");
-    for(const input of [box,$("providerModel"),$("providerBaseUrl")]){
-      input.addEventListener("input",invalidateCatalogNote);
-    }
-    box.oninput=()=>{
+    box.oninput=event=>{
+      if(event&&catalogNoteState==="current")catalogNoteState="edited";
       const draft=!!box.value.trim();
       const typedBaseUrl=$("providerBaseUrl").value.trim();
-      const canVerifyWithoutKey=keyOptional(p.provider)&&!!typedBaseUrl;
+      const blocked=draft?"已输入新密钥，请先保存后再验证。"
+        :keySaved?""
+        :!keyOptional(p.provider)?"请先保存密钥后再验证。"
+        :!typedBaseUrl?"请填写接口地址后再验证。":"";
       $("keySave").disabled=keyBusy||!draft;
-      $("keyVerify").disabled=keyBusy||draft||(!keySaved&&!canVerifyWithoutKey);
+      $("keyVerify").disabled=keyBusy||!!blocked;
       $("keyRemove").disabled=keyBusy||!keySaved||draft;
+      if(catalogNoteState==="edited")$("keyNote").textContent=blocked||"连接设置已更改，请重新验证。";
       syncSetup();
     };
     listen("cancel-recording",clearKey);
@@ -1456,7 +1456,7 @@ function settings(){
     $("ollamaBaseUrl").value=p.providerBaseUrls.ollama||"";
     $("ollamaBaseUrl").onchange=()=>syncCustomField("ollama",$("ollamaBaseUrl").value,"providerBaseUrls");
     $("providerModel").onchange=()=>{if(isDirect(p.provider))syncCustomField(p.provider,$("providerModel").value,"providerModels");};
-    $("providerBaseUrl").oninput=()=>box.oninput();
+    $("providerModel").oninput=$("providerBaseUrl").oninput=box.oninput;
     $("providerBaseUrl").onchange=()=>{if(isDirect(p.provider))syncCustomField(p.provider,$("providerBaseUrl").value,"providerBaseUrls");};
     function chooseProvider(next){
       if(keyBusy||!Object.hasOwn(providers,next)||p.provider===next)return;
