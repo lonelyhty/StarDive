@@ -5,6 +5,8 @@ provider, dry run, no real input."""
 import asyncio
 import json
 
+import pytest
+
 from freefall.providers.fake import FakeProvider
 from freefall.server.session import MAX_MEMORY_CHARS, MEMORY_END, MEMORY_START, insert_text, memory_hint
 
@@ -75,14 +77,18 @@ def test_memory_hint_is_capped_and_marked():
 FIELD_FOCUS = dict(held=[], frontmost_app=None, pointer=dict(x=1, y=1), ax_focus=dict(role="AXTextArea", title="Notes"))
 
 
-def test_insert_types_through_the_gate():
+def test_insert_types_through_the_gate(monkeypatch):
+    # Exercise the Mac app's AX focus reports on every runner.
+    as_brain_host(monkeypatch, "macos")
+
     async def run(focus):
         async with client() as (ws, s):
             if focus:
                 await send(ws, "client.state", **FIELD_FOCUS)
             await send(ws, "answer.insert", text="The meeting is at 3 pm.\nBring the slides.")
             await until(ws, "computer.safety.started")
-            await until(ws, "computer.safety.finished")
+            result = await until(ws, "computer.safety.finished")
+            assert result["outcome"] == ("allow" if focus else "confirm")
             if not focus:
                 q = await until(ws, "confirm.request")
                 await send(ws, "confirm.reply", confirm_id=q["confirm_id"], approved=True)
@@ -115,16 +121,21 @@ def test_insert_dangerous_text_is_blocked_by_the_gate():
     asyncio.run(run())
 
 
-def test_insert_waits_for_the_user_when_the_gate_asks(monkeypatch):
-    from freefall.safety.gate import SafetyGate, Verdict
+@pytest.mark.parametrize("platform", ["macos", "windows"])
+def test_insert_waits_for_the_user_when_the_gate_asks(monkeypatch, platform):
+    from freefall.safety.gate import Verdict
+    from freefall.server.dispatch import WireGate
 
-    async def risky(self, cmd, frame=None, context="", under="", targets=(), held=(), app=None):
+    as_brain_host(monkeypatch, platform)
+
+    async def risky(self, cmd, *args, **kwargs):
         return Verdict("confirm", "risk 0.90 >= 0.6", 0.9)
 
-    monkeypatch.setattr(SafetyGate, "assess", risky)
+    # Windows owner sessions can assess locally without calling the base gate.
+    monkeypatch.setattr(WireGate, "assess", risky)
 
     async def run():
-        async with client("background") as (ws, s):
+        async with client("background", platform=platform) as (ws, s):
             await send(ws, "answer.insert", text="Pay the invoice now")
             assert (await until(ws, "computer.safety.finished"))["outcome"] == "confirm"
             q = await until(ws, "confirm.request")
