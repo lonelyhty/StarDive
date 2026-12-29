@@ -131,9 +131,13 @@ def summary(data, fixture_ids=False):
             set(data)
             <= {"schema", "suite_sha256", "prompt_sha256", "runs", "seed", "warmup", "timeout_s", "summary", "trials"}
         )
+        repeats = data.get("runs")
+        if "runs" in data:
+            require(type(repeats) is int and repeats > 0)
         groups = defaultdict(list)
         for r in data["trials"]:
             require(r["status"] in STATUSES)
+            require(type(r["repeat"]) is int and r["repeat"] > 0 and (repeats is None or r["repeat"] <= repeats))
             require(
                 set(r)
                 <= {
@@ -160,8 +164,14 @@ def summary(data, fixture_ids=False):
                 }
             )
             groups[r["provider"]].append(r)
-        require({k: len(rows) for k, rows in groups.items()} == {k: v["trials"] for k, v in data["summary"].items()})
+        require(groups.keys() == data["summary"].keys())
+        if repeats is not None:
+            # bench_click schedules the same cases for every provider. add() rejects duplicate keys.
+            planned = len({r["case_id"] for r in data["trials"]}) * repeats
+            require(all(len(rows) == planned for rows in groups.values()))
         for provider, trials in groups.items():
+            count = data["summary"][provider]["trials"]
+            require(type(count) is int and count == len(trials))
             eligible = click_timing(data, provider, trials) is None
             withheld += int(not eligible)
             for r in trials:

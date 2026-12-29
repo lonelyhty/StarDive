@@ -274,6 +274,50 @@ def test_a_negative_trial_does_not_contribute_a_click_clock():
     assert info["passed"] == 3 and info["timed_successes"] == 2 and info["median_ms"] == 11.5
 
 
+@pytest.mark.parametrize("defect", ["missing", "different"])
+def test_click_export_requires_the_same_cases_for_every_provider(tmp_path, capsys, defect):
+    doc = click_group("PRIVATE_A", "no_position_check")
+    other = click_group("PRIVATE_B", "no_position_check")
+    doc["summary"].update(other["summary"])
+    doc["trials"] += other["trials"]
+    doc["trials"][-1].update(status="miss", first_correct=False, first_hit_ms=None)
+    assert bench.summary(doc)["summary"]["failed"] == 1
+
+    # Recounting the surviving trials can hide a missing case from one provider.
+    if defect == "missing":
+        doc["trials"].pop()
+        doc["summary"]["PRIVATE_B"]["trials"] = 1
+    else:
+        doc["trials"][-1]["case_id"] = "PRIVATE_OTHER"
+    src, dest = tmp_path / "click.json", tmp_path / "summary.json"
+    src.write_text(json.dumps(doc), encoding="utf-8")
+    for action in (["--out", str(dest)], ["--match", "a" * 64]):
+        with pytest.raises(SystemExit) as exc:
+            bench.main([str(src), *action])
+        assert exc.value.code == 2
+        assert "PRIVATE" not in capsys.readouterr().err
+        assert not dest.exists()
+
+
+@pytest.mark.parametrize("runs,repeat", [(2, 1), (1, 2), (1, True), (True, 1)])
+def test_legacy_click_export_checks_declared_repeats(runs, repeat):
+    doc = click_group("p", "observed")
+    doc["summary"] = {"p": {"trials": 2}}
+    doc["runs"] = runs
+    doc["trials"][0]["repeat"] = repeat
+    with pytest.raises(ValueError):
+        bench.summary(doc)
+
+
+def test_click_export_without_runs_keeps_valid_trials_but_rejects_boolean_counts():
+    doc = {"schema": "click-v1", "summary": {"p": {"trials": 1}}}
+    doc["trials"] = [dict(provider="p", case_id="a", repeat=2, status="timeout")]
+    assert bench.summary(doc)["summary"]["failed"] == 1
+    doc["summary"]["p"]["trials"] = True
+    with pytest.raises(ValueError):
+        bench.summary(doc)
+
+
 def test_legacy_click_duration_must_be_nonnegative():
     doc = click_group("p", "no_passed_position_check")
     doc["summary"]["p"] = {"trials": 2}
