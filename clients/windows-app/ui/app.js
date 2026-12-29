@@ -2689,7 +2689,7 @@ function island(){
     say(gateway?"连续语音":"随时听候",destination(p));
   }
   let live=null;
-  async function liveCall(p){
+  async function liveCall(p,micProfile){
     if(!continuous(p)||p.provider!=="raixis")return;
     edit(false);
     let gateway=true;
@@ -2703,11 +2703,10 @@ function island(){
     clearOutput();
     const gen=++generation, stopSerialAtStart=stopSerial, id=crypto.randomUUID(), sources=new Set();
     startLog("session_start");
-    const current=()=>gen===generation&&live===call;
+    const current=()=>gen===generation&&live===call&&stopSerialAtStart===stopSerial;
     let submitted=false;
     let reply="";
     const mut_native = {active:false,unlisten:null,stopping:null};
-    let micProfile;
     let ctx, mic, signal, processor, connected=false, muted=false, pausedByIdleSilence=false, idlePauseTimer=null, idleDeadlineAt=0, sustainedVoiceFrames=0, togglingMic=false, unlisten, cursor=0, queued=0, tail=Promise.resolve();
     const flush=()=>{for(const s of sources){s.onended=null;s.stop();s.disconnect();}sources.clear();cursor=0;};
     function idleResumeSubtitle(ended=false){
@@ -2753,12 +2752,15 @@ function island(){
     }
     function syncMicButton(){
       if(live!==call)return;
-      view?.render();
-      $("mic").disabled=busy&&(!connected||!!call.pendingAudio);
+      const idleClosing=pausedByIdleSilence&&(!connected||call.pendingAudio==="pause");
+      $("mic").disabled=idleClosing?resumeAfterIdle:busy&&(!connected||!!call.pendingAudio);
       $("mic").classList.toggle("listening",connected&&!muted&&!call.pendingAudio);
-      if(connected){
+      if(idleClosing){
+        $("mic").title=resumeAfterIdle?"已请求开麦，正在等待关麦确认":"静默关麦中 · 点击请求重新开麦";
+      }else if(connected){
         $("mic").title=muted?(pausedByIdleSilence?"静默超时已静音 · "+idleResumeSubtitle():"麦克风已关（任务继续执行）· 点击恢复收音"):"暂停聆听（关闭麦克风，不影响当前任务继续执行）";
       }
+      view?.render();
     }
     function stopMicCapture(){
       sustainedVoiceFrames=0;
@@ -2888,20 +2890,28 @@ function island(){
     }
     // The shortcut can arrive before the host decides whether the idle call still has a task.
     let resumeAfterIdle=false;
+    function requestedResume(){
+      if(!resumeAfterIdle||!current()||!pausedByIdleSilence||!muted||activeConfirmId)return null;
+      const next=prefs();
+      if(next.micDevice!==p.micDevice||JSON.stringify(sessionOptions(next))!==JSON.stringify(sessionOptions(p)))return null;
+      return next;
+    }
     function resumeIfPaused(){
-      if(!resumeAfterIdle||togglingMic||call.pendingAudio)return;
+      if(!connected||togglingMic||call.pendingAudio)return;
+      const requested=requestedResume();
       resumeAfterIdle=false;
-      if(current()&&connected&&muted&&pausedByIdleSilence&&stopSerialAtStart===stopSerial)toggleMute();
+      if(requested)toggleMute();
     }
     async function toggleMute(opts={}){
       const byIdleSilence=Boolean(opts?.byIdleSilence);
-      if(!current()||!connected||stopSerialAtStart!==stopSerial)return;
-      if(muted&&pausedByIdleSilence&&!byIdleSilence&&(call.pendingAudio==="pause"||togglingMic)){
+      if(!current())return;
+      if(muted&&pausedByIdleSilence&&!byIdleSilence&&(!connected||call.pendingAudio==="pause"||togglingMic)){
         resumeAfterIdle=true;
-        say("正在确认静默关麦","通话仍在时将恢复收音");
+        syncMicButton();
+        say("已请求开麦","关麦确认后恢复收音或重新开始通话");
         return;
       }
-      if(togglingMic||call.pendingAudio)return;
+      if(!connected||togglingMic||call.pendingAudio)return;
       togglingMic=true;
       try{
         if(!muted){
@@ -2935,7 +2945,7 @@ function island(){
           syncMicButton();
           voiceSignal("loading");
           const ok=await attachMicCapture();
-          if(!ok||!current()||!connected||stopSerialAtStart!==stopSerial){
+          if(!ok||!current()||!connected){
             call.pendingAudio=null;
             muted=true;
             call.muted=true;
@@ -3017,7 +3027,7 @@ function island(){
         live.gateway=gateway;
         live.nativePlayback=m.nativePlayback===true&&!official;
       }else if(m.kind==="state"){
-        resumeAfterIdle=false;
+        if(m.on||m.error)resumeAfterIdle=false;
         connected=m.on;
         live.connected=connected;
         const resumed=connected&&call.pendingAudio==="resume";
@@ -3179,6 +3189,7 @@ function island(){
         cursor=Math.max(cursor,ctx.currentTime+.025);s.start(cursor);cursor+=buffer.duration;
       }
     }
+    let restart=null;
     live=call;state(true);panel("clear");stopSpeech();
     voiceSignal("loading");say("正在加载语音",destination(p));
     try{
@@ -3187,7 +3198,11 @@ function island(){
       if(!current())return;
       submitted=true;
       const end=await request("live",{...p,micProfile,stream:id,journalId});
-      if(current()){
+      // An off event alone cannot authorize a new call. Wait for the host and capture to finish.
+      if(end?.muted===true&&!end.error&&resumeAfterIdle&&(!mut_native.stopping||await mut_native.stopping)){
+        restart=requestedResume();
+      }
+      if(current()&&!restart){
         if(end?.muted){
           if(live?.lastAnswer)say("回复",live.lastAnswer,"answer_visible");
           else if(pausedByIdleSilence)say("静默超时已关麦",idleResumeSubtitle(true));
@@ -3208,6 +3223,7 @@ function island(){
       close(true);
       if(submitted)localStorage.setItem("raixisBalanceRefresh",String(Date.now()));
     }
+    if(restart)void liveCall(restart,micProfile);
   }
   addEventListener("storage",e=>{
     if(e.key===prefKey()&&live)live.rescheduleIdlePause?.();
@@ -3346,11 +3362,7 @@ function island(){
     say("发出第一条指令","点麦克风说话，或点键盘打字");
   });
   listen("voice-toggle",async ()=>{
-    if(live?.connected)return live.toggleMute();
-    if(live?.pausedByIdleSilence){
-      say("正在结束语音共享","结束后请再按快捷键重新开麦");
-      return;
-    }
+    if(live?.connected||live?.pausedByIdleSilence)return live.toggleMute();
     if(live){
       panel("stop");
       return;
@@ -3489,7 +3501,7 @@ function island(){
   }
   $("mic").onclick=async event=>{
     if(!event.isTrusted)return;
-    if(live?.connected){
+    if(live?.connected||live?.pausedByIdleSilence){
       await live.toggleMute();
       return;
     }

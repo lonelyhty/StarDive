@@ -229,7 +229,7 @@ function createIslandView({snapshot,edit,send,submit,changeMode,pause,close}){
     more.title=names[p.mode]+" · 更多操作";
     $("foldIsland").hidden=unified||!idle;
     $("stop").hidden=!(task||recording||live&&!connected||live?.pendingAudio);
-    mic.hidden=!!approval||task&&!connected||!!live&&!connected||!!editing&&!unified;
+    mic.hidden=!!approval||task&&!connected||!!live&&!connected&&!live.pausedByIdleSilence||!!editing&&!unified;
     mic.dataset.style=unified?(connected&&!muted?"on":"off"):"plain";
     mic.innerHTML=recording?svg("M12 2a10 10 0 1 0 .1 0M9 9h6v6H9z"):
       svg(unified&&(!connected||muted)?"M2 2l20 20M9 5a3 3 0 0 1 6 0v7M5 11a7 7 0 0 0 12 5M12 18v4m-4 0h8":"M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0zM5 11a7 7 0 0 0 14 0M12 18v4m-4 0h8");
